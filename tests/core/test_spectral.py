@@ -206,6 +206,49 @@ def test_identity_and_gaussian_references(reference):
     assert result.kernels["fast"] == reference
 
 
+def test_coupling_test_with_two_estimated_modalities_restores_the_data():
+    design = {**TWO, "third": (Gaussian(2.0, -2.0), 1.0, 10, 0.5)}
+    responses = {
+        **TWO_RESPONSES,
+        "third": Response(Gaussian(1.5, 0.0), bounds={"lag": (-9.0, 9.0), "width": (0.05, 20.0)}),
+    }
+    data = simulate(9, design)
+    # Each modality's surrogates must be built from the original data: a second modality
+    # tested after a first that was left randomized would be tested against a decoupled
+    # partner and lose its own evidence.
+    both = estimate_responses(model(responses), data, rounds=1, surrogates=19, random_state=0)
+    assert both.coupling["slow"]["p_value"] == pytest.approx(1 / 20)
+    assert both.coupling["third"]["p_value"] == pytest.approx(1 / 20)
+    assert both.coupling["third"]["z"] < -2
+
+
+def test_surrogates_do_not_accumulate_or_leak_into_the_parts():
+    import multimodalsrm.spectral as spectral
+
+    rng = np.random.default_rng(0)
+    part = object.__new__(spectral._Part)
+    part.omega = np.linspace(0.1, 1.0, 12)
+    part.weighted = rng.normal(size=(2, 12, 3)) + 1j * rng.normal(size=(2, 12, 3))
+    original = part.weighted[1].copy()
+    first = part.weighted[0].copy()
+    for _ in range(3):
+        part.randomize(1, original, rng)
+        assert_allclose(np.abs(part.weighted[1]), np.abs(original))
+        assert not np.allclose(part.weighted[1], original)
+    assert_allclose(part.weighted[0], first)
+
+
+def test_participants_without_every_modality_are_used():
+    data = simulate(10, TWO, subjects=9)
+    del data["s7"]["run"]["slow"]
+    del data["s8"]["run"]["fast"]
+    result = estimate_responses(model(TWO_RESPONSES), data)
+    assert abs(result.kernels["slow"].lag - 3.0) < 0.25
+    complete = {s: runs for s, runs in data.items() if s not in ("s7", "s8")}
+    fewer = estimate_responses(model(TWO_RESPONSES), complete)
+    assert result.objective != fewer.objective
+
+
 def test_fixed_responses_hold_the_estimates():
     result = estimate_responses(model(TWO_RESPONSES), simulate(4, TWO), rounds=1)
     fixed = result.fixed_responses(TWO_RESPONSES)
@@ -234,6 +277,12 @@ def test_rejects_what_it_cannot_identify():
         estimate_responses(model({**TWO_RESPONSES, "absent": TWO_RESPONSES["slow"]}), data)
     with pytest.raises(ValueError, match="must be positive"):
         estimate_responses(model(TWO_RESPONSES), data, rounds=0)
+    with pytest.raises(ValueError, match="rounds must be an integer"):
+        estimate_responses(model(TWO_RESPONSES), data, rounds=1.5)
+    with pytest.raises(ValueError, match="surrogates nonnegative"):
+        estimate_responses(model(TWO_RESPONSES), data, surrogates=-1)
+    with pytest.raises(ValueError, match="use fewer bands"):
+        estimate_responses(model(TWO_RESPONSES), data, noise_bands=20)
     short = simulate(5, TWO, subjects=4, duration=20.0)
     with pytest.raises(ValueError, match="too short to cross-fit"):
         estimate_responses(model(TWO_RESPONSES), short)

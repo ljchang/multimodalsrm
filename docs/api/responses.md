@@ -463,7 +463,7 @@ effect once the prior and the bounds are centred on it. Returns
 to merge into `BayesianPriors(filters=...)` beside any shape priors.
 ## estimate_responses
 
-`from multimodalsrm import estimate_responses` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L406)
+`from multimodalsrm import estimate_responses` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L422)
 
 ```python
 estimate_responses(
@@ -502,7 +502,8 @@ Returns a `SpectralResponses`. To use the estimates, fit with
 `MultimodalSRM(responses=result.fixed_responses(responses))`.
 
 Estimated responses must be shared across participants. A modality may have
-fewer features than the model has factors. Missing samples are set to the
+fewer features than the model has factors, and participants need not have
+every modality. Series are assumed regularly sampled within a run. Missing samples are set to the
 feature's mean, so heavy missingness biases the estimate toward no
 coupling. A family with three free parameters (onset, shape and scale)
 trades them against each other: compare `peak_delay` of the result, not
@@ -555,7 +556,8 @@ interpreted.
 
 `history` lists the estimated parameters after each round, `gains` and
 `noise` are nuisance estimates (noise as log variance per frequency
-band), and `notes` lists parameters that ended at a bound.
+band), and `notes` lists parameters that ended at a bound and modalities
+that are not regularly sampled.
 
 ### SpectralResponses.fixed_responses
 

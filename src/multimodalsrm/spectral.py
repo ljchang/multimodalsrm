@@ -100,7 +100,8 @@ class SpectralResponses:
 
     ``history`` lists the estimated parameters after each round, ``gains`` and
     ``noise`` are nuisance estimates (noise as log variance per frequency
-    band), and ``notes`` lists parameters that ended at a bound.
+    band), and ``notes`` lists parameters that ended at a bound and modalities
+    that are not regularly sampled.
     """
 
     kernels: dict
@@ -167,18 +168,17 @@ class _Part:
     """
 
     def __init__(self, model, runs, run, modalities, bands, delays):
-        subjects = [s for s in runs if all(m in runs[s].get(run, {}) for m in modalities)]
+        # Participants are taken per modality: the latent is shared, so someone recorded in
+        # one modality only still informs that modality's statistics.
+        subjects = {m: [s for s in runs if m in runs[s].get(run, {})] for m in modalities}
+        present = [m for m in modalities if subjects[m]]
+        series = {(s, m): runs[s][run][m] for m in present for s in subjects[m]}
         steps = {
-            m: float(np.median([np.median(np.diff(runs[s][run][m].times)) for s in subjects]))
-            for m in modalities
+            m: float(np.median([np.median(np.diff(series[s, m].times)) for s in subjects[m]]))
+            for m in present
         }
-        duration = max(
-            runs[s][run][m].times[-1] - runs[s][run][m].times[0] + steps[m]
-            for s in subjects
-            for m in modalities
-        )
-        start = max(runs[s][run][m].times[0] - delays[m] for s in subjects for m in modalities)
-        stop = min(runs[s][run][m].times[-1] - delays[m] for s in subjects for m in modalities)
+        start = max(ts.times[0] - delays[m] for (_, m), ts in series.items())
+        stop = min(ts.times[-1] - delays[m] for (_, m), ts in series.items())
         if stop - start < MINIMUM_SAMPLES * max(steps.values()):
             raise ValueError(
                 f"run {run!r} is too short for the response delays: after aligning the "
@@ -186,24 +186,39 @@ class _Part:
             )
         shape_grid = np.linspace(0, 1, 4097)
         shape = tukey(len(shape_grid), TAPER)
+        # Frequencies are spaced by the window every series shares, not by the longest series:
+        # a finer grid would only add frequencies the window cannot tell apart.
+        duration = stop - start
         count = int(np.floor(NYQUIST_FRACTION * duration / (2 * min(steps.values()))))
         self.omega = 2 * np.pi * np.arange(1, count + 1) / duration
         self.available = np.array(
-            [self.omega <= NYQUIST_FRACTION * np.pi / steps[m] for m in modalities], float
+            [
+                self.omega <= NYQUIST_FRACTION * np.pi / steps[m]
+                if m in steps
+                else np.zeros(count, bool)
+                for m in modalities
+            ],
+            float,
         )
-        factors = model.loadings_[subjects[0]][modalities[0]].shape[1]
+        self.irregular = tuple(
+            m
+            for m in present
+            if any(np.ptp(np.diff(series[s, m].times)) > 0.01 * steps[m] for s in subjects[m])
+        )
+        factors = model.loadings_[subjects[present[0]][0]][present[0]].shape[1]
         n_modalities, n_frequencies = len(modalities), len(self.omega)
         self.count = np.zeros(n_modalities)
         self.gram = np.zeros((n_modalities, factors, factors))
         self.weighted = np.zeros((n_modalities, n_frequencies, factors), complex)
         self.power = np.zeros((n_modalities, n_frequencies))
         for i, m in enumerate(modalities):
-            for s in subjects:
-                ts = runs[s][run][m]
+            for s in subjects[m]:
+                ts = series[s, m]
                 stats = model.preprocessing_[s][m]
                 loadings = np.asarray(model.loadings_[s][m], float)
+                # Guards against a scale that is rounding error of a constant feature.
                 usable = ~np.asarray(stats["constant_features"], bool) & (
-                    stats["scale"] > 1e-8 * (1 + np.abs(stats["mean"]))
+                    stats["scale"] > 1e-10 * (1 + np.abs(stats["mean"]))
                 )
                 values = np.zeros(ts.values.shape)
                 values[:, usable] = (ts.values[:, usable] - stats["mean"][usable]) / stats["scale"][
@@ -227,8 +242,13 @@ class _Part:
         self.weighted *= self.available[:, :, None]
         self.power *= self.available
         self.band = np.zeros((n_modalities, n_frequencies), int)
-        for i in range(n_modalities):
+        for i, m in enumerate(modalities):
             n = int(self.available[i].sum())
+            if 0 < n < 4 * bands:
+                raise ValueError(
+                    f"noise_bands={bands} leaves fewer than four frequencies per band for "
+                    f"{m!r} in run {run!r} ({n} frequencies): use fewer bands"
+                )
             self.band[i, :n] = np.minimum((np.arange(n) * bands) // max(n, 1), bands - 1)
 
     def thinned(self, stride):
@@ -251,8 +271,8 @@ class _Part:
         part.band = self.band[:, keep]
         return part
 
-    def randomize(self, i, rng):
-        """Give modality ``i`` an independent random phase at every frequency.
+    def randomize(self, i, original, rng):
+        """Set modality ``i`` to ``original`` with an independent random phase per frequency.
 
         That keeps the modality's spectrum and its agreement across participants and
         features, removes any phase relation to the other modalities, and introduces no
@@ -260,11 +280,7 @@ class _Part:
         the wrap-around jump to every surrogate: 182 of 400 uncoupled simulations then
         reached p <= 0.05.)
         """
-        self._saved = self.weighted[i].copy()
-        self.weighted[i] = self._saved * np.exp(2j * np.pi * rng.random(len(self.omega)))[:, None]
-
-    def restore(self, i):
-        self.weighted[i] = self._saved
+        self.weighted[i] = original * np.exp(2j * np.pi * rng.random(len(self.omega)))[:, None]
 
     def objective(self, directions, noise):
         """Negative log likelihood with the latent profiled out at every frequency.
@@ -437,7 +453,8 @@ def estimate_responses(
     ``MultimodalSRM(responses=result.fixed_responses(responses))``.
 
     Estimated responses must be shared across participants. A modality may have
-    fewer features than the model has factors. Missing samples are set to the
+    fewer features than the model has factors, and participants need not have
+    every modality. Series are assumed regularly sampled within a run. Missing samples are set to the
     feature's mean, so heavy missingness biases the estimate toward no
     coupling. A family with three free parameters (onset, shape and scale)
     trades them against each other: compare ``peak_delay`` of the result, not
@@ -445,8 +462,16 @@ def estimate_responses(
     """
     responses = model.responses
     estimated, reference = _validated(model, responses, reference)
-    if rounds < 1 or noise_bands < 1 or surrogates < 0 or lag_starts < 1:
-        raise ValueError("rounds, noise_bands and lag_starts must be positive")
+    counts = dict(
+        rounds=rounds, noise_bands=noise_bands, surrogates=surrogates, lag_starts=lag_starts
+    )
+    for name, value in counts.items():
+        if not isinstance(value, (int, np.integer)) or isinstance(value, bool):
+            raise ValueError(f"{name} must be an integer")
+        if value < (0 if name == "surrogates" else 1):
+            raise ValueError(
+                "rounds, noise_bands and lag_starts must be positive and surrogates nonnegative"
+            )
     data = normalize_data(data)
     notes = []
     present = {m for runs in data.values() for mods in runs.values() for m in mods}
@@ -489,6 +514,8 @@ def estimate_responses(
     ):
         if min(value - lo, hi - value) <= 1e-6 * max(1.0, hi - lo):
             notes.append(f"{name} at a bound")
+    for m in sorted({m for part in problem.parts for m in part.irregular}):
+        notes.append(f"{m} is not regularly sampled: its usable frequencies are approximate")
     coupling = None
     if surrogates:
         # Tested on the first round, whose loadings were fitted under the starting responses.
@@ -527,13 +554,14 @@ def _coupling(problem, modalities, estimated, fractions, surrogates, random_stat
     result = {}
     for m in estimated:
         i = modalities.index(m)
+        originals = [part.weighted[i].copy() for part in problem.parts]
         null = []
         for _ in range(surrogates):
-            for part in problem.parts:
-                part.randomize(i, rng)
+            for part, original in zip(problem.parts, originals):
+                part.randomize(i, original, rng)
             null.append(problem.solve(starts).fun)
-        for part in problem.parts:
-            part.restore(i)
+        for part, original in zip(problem.parts, originals):
+            part.weighted[i] = original
         null = np.array(null)
         spread = null.std()
         result[m] = dict(
