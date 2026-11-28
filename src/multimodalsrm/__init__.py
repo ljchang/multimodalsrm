@@ -27,6 +27,7 @@ from .selection import (
     nested_cross_validate,
     select_model,
 )
+from .spectral import SpectralResponses, estimate_responses, transfer_function
 from .validation import CrossValidationResult, LeaveOneRunOut, cross_validate
 
 __all__ = [
@@ -50,6 +51,9 @@ __all__ = [
     "scan_lags",
     "LagScan",
     "peak_delay",
+    "estimate_responses",
+    "SpectralResponses",
+    "transfer_function",
     "LeaveOneRunOut",
     "cross_validate",
     "CrossValidationResult",

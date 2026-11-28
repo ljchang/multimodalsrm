@@ -11,6 +11,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`estimate_responses(model, data)`: shared response kernels estimated in the
+  frequency domain.** `MultimodalSRM.fit` estimates responses jointly with the
+  latent, so the latent penalty takes part: in simulations with a true difference
+  of squared widths of 15 and a fixed reference, `fit` returned 14.7, 13.1 and
+  11.2 as `latent_ridge` went from 0.01 to 1 and `latent_timescale` from 2 to 8 s.
+  `estimate_responses` reads each response relative to a fixed reference modality
+  from the phase and amplitude of the modalities' shared signals across
+  frequencies, with the latent at every frequency left free, and returned 14.9 at
+  each of the same settings. Features are modelled directly, so a modality may
+  have fewer features than the model has factors: for a one-feature modality with
+  a true Gaussian width of 3 it returned 3.06 where `fit` returned 0.3, and for a
+  one-feature `Gamma` it recovered shape and scale where `fit` put the shape at its
+  bound. Gaussian, Gamma and Identity responses use closed forms and other
+  families are transformed numerically; modalities may differ in sampling rate,
+  and `noise_bands` lets noise levels differ across frequency bands. Loadings and
+  responses are estimated on different halves of each run, because loadings
+  fitted under an assumed lag otherwise carry that lag into the estimate when a
+  modality is weak. With `surrogates > 0` it also tests each estimated modality's
+  timing relation to the others against phase-randomized surrogates: all 300
+  coupled simulations were detected, and 159 of 2,000 uncoupled ones reached
+  `p <= 0.05` (8.0%, nominal 4.9%). Returns `SpectralResponses`, whose
+  `fixed_responses(responses)` gives responses to fit with. Validated on
+  simulations only; estimated responses must be shared across participants.
+  `transfer_function(kernel, omega)` exposes each family's Fourier transform.
+
 - **Warning and diagnostic for `MultimodalSRM` fits that stop at response bounds.**
   A response parameter resting at a bound no longer moves, so it passes the
   `kernel_tol` test however steeply the objective still falls outside the bound,

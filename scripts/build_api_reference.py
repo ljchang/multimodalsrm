@@ -32,6 +32,9 @@ PAGES = {
             "LagScan",
             "peak_delay",
             "lag_priors",
+            "estimate_responses",
+            "SpectralResponses",
+            "transfer_function",
         ],
     ),
     "configuration": (

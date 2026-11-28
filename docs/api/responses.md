@@ -461,3 +461,120 @@ their prior, not from the kernel's own lag, so a scanned lag only takes
 effect once the prior and the bounds are centred on it. Returns
 `{modality: {"lag": Prior}}` for every response with a free lag, ready
 to merge into `BayesianPriors(filters=...)` beside any shape priors.
+## estimate_responses
+
+`from multimodalsrm import estimate_responses` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L406)
+
+```python
+estimate_responses(
+    model,
+    data,
+    *,
+    reference=None,
+    rounds=3,
+    noise_bands=1,
+    surrogates=0,
+    lag_starts=5,
+    random_state=None,
+)
+```
+
+Estimate shared response kernels of a `MultimodalSRM` in the frequency domain.
+
+`model` is an unfitted `MultimodalSRM` whose `responses` mark what to
+estimate, exactly as for `fit`: free parameters, `fixed` values and
+`bounds` are all honoured. At least one modality must have a fixed
+response (`estimate=False`); `reference` names which one sets the
+scale, by default the first. The model itself is not modified or fitted.
+
+`rounds` is the number of times the loadings are refitted and the data
+re-windowed at the newly estimated responses. Each modality is windowed in
+latent time, shifted by its current delay, so the first round is biased
+toward the starting lags on short recordings and later rounds remove that;
+three is enough in simulations. `noise_bands` lets
+each modality's noise level differ across that many frequency bands, which
+matters when noise is autocorrelated. `surrogates` is the number of
+phase-randomized surrogates per estimated modality for the coupling test
+(0 skips it; 200 resolves `p` to 0.005). `lag_starts` is the number of
+starting lags tried across each lag's bounds.
+
+Returns a `SpectralResponses`. To use the estimates, fit with
+`MultimodalSRM(responses=result.fixed_responses(responses))`.
+
+Estimated responses must be shared across participants. A modality may have
+fewer features than the model has factors. Missing samples are set to the
+feature's mean, so heavy missingness biases the estimate toward no
+coupling. A family with three free parameters (onset, shape and scale)
+trades them against each other: compare `peak_delay` of the result, not
+the individual parameters.
+## SpectralResponses
+
+`from multimodalsrm import SpectralResponses` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L83)
+
+```python
+SpectralResponses(
+    kernels,
+    reference,
+    coupling,
+    history,
+    gains,
+    noise,
+    objective,
+    notes=tuple(),
+)
+```
+
+
+| Field | Type | Default |
+| --- | --- | --- |
+| `kernels` | `dict` | `required` |
+| `reference` | `str` | `required` |
+| `coupling` | `dict &#124; None` | `required` |
+| `history` | `tuple` | `required` |
+| `gains` | `dict` | `required` |
+| `noise` | `dict` | `required` |
+| `objective` | `float` | `required` |
+| `notes` | `tuple` | `tuple() (new per instance)` |
+
+Response kernels estimated in the frequency domain.
+
+`kernels` holds one kernel per modality; those that were not estimated
+are returned unchanged. They are relative to `reference`, whose response
+was held fixed: with two Gaussian responses, for example, only the lag
+difference and the difference of squared widths are determined by the
+data, so the reported width of the estimated modality depends on the
+width assumed for the reference.
+
+`coupling` is present when surrogates were requested. For each estimated
+modality it gives `p_value`, the share of phase-randomized surrogates
+that fit at least as well as the data, and `z`, the data's objective in
+standard deviations of the surrogates' (negative is better than
+surrogates). A large `p_value` means no timing relation between that
+modality and the others was detected, and its kernel should not be
+interpreted.
+
+`history` lists the estimated parameters after each round, `gains` and
+`noise` are nuisance estimates (noise as log variance per frequency
+band), and `notes` lists parameters that ended at a bound.
+
+### SpectralResponses.fixed_responses
+
+```python
+SpectralResponses.fixed_responses(responses)
+```
+
+`responses` with every modality's kernel fixed at its estimate.
+
+## transfer_function
+
+`from multimodalsrm import transfer_function` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L51)
+
+```python
+transfer_function(kernel, omega)
+```
+
+Fourier transform of a response kernel at angular frequencies `omega`.
+
+The scale is arbitrary: it differs between families and is absorbed by the
+gain every modality is given. Gaussian, Gamma and Identity use closed
+forms; other families are integrated numerically over their support.
