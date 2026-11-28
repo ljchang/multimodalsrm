@@ -274,8 +274,12 @@ def test_repeated_value_is_a_constant_feature_despite_rounding(value):
         assert np.abs(np.asarray(model.loadings_[subject]["a"])[0]).max() < 1e-12
 
 
-def test_small_but_real_variation_is_not_a_constant_feature():
-    values = 1e6 + 1e-3 * np.random.default_rng(0).normal(size=(500, 1))
-    mask = np.ones_like(values, bool)
-    scale = values.std(0)
-    assert not constant_features(values, mask, scale, mask.sum(0))[0]
+def test_any_real_variation_is_not_a_constant_feature():
+    mask = np.ones((1_000_000, 1), bool)
+    # Relative variation of 1e-11 over a million samples: far below any rounding-based
+    # tolerance that grows with the sample count, and still real.
+    values = np.where(np.arange(1_000_000)[:, None] % 2, 1000000.00001, 999999.99999)
+    assert not constant_features(values, mask, values.std(0))[0]
+    assert constant_features(np.full((1_000_000, 1), 1000000.1), mask, np.array([1.2e-10]))[0]
+    masked = np.array([[1.0], [5.0], [1.0]])
+    assert constant_features(masked, np.array([[True], [False], [True]]), np.array([0.0]))[0]

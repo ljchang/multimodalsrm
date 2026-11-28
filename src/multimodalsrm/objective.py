@@ -156,7 +156,7 @@ def fit_preprocessing(data, weights):
                 raise ValueError(f"no observed training values for feature in {s}/{m}")
             mean = np.where(mask, x, 0).sum(0) / count
             scale = np.sqrt(np.where(mask, (x - mean) ** 2, 0).sum(0) / count)
-            constant = constant_features(x, mask, scale, count)
+            constant = constant_features(x, mask, scale)
             scale[constant] = 1
             stats[s][m] = dict(mean=mean, scale=scale, constant_features=constant)
     return stats
