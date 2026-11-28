@@ -117,3 +117,32 @@ def test_factor_report_requires_a_fit():
 
     with pytest.raises(NotFittedError):
         MultimodalSRM(features=1, latent_dt=1.0).factor_report()
+
+
+def test_specificity_weights_participants_like_modality_share():
+    """With one factor nothing can rotate, so specificity must equal the share itself,
+    including when participants differ greatly in how many samples they contribute."""
+    from multimodalsrm import Identity, MultimodalSRM, Response, TimeSeries
+
+    rng = np.random.default_rng(1)
+    samples = 240
+    times = np.arange(samples, dtype=float)
+    latent = _smooth(rng, samples, 1)
+    data = {}
+    for index, subject in enumerate("abcd"):
+        gain_a, gain_b = (3.0, 0.3) if index == 0 else (0.3, 3.0)
+        a = latent @ (gain_a * rng.normal(size=(5, 1))).T + rng.normal(size=(samples, 5))
+        b = latent @ (gain_b * rng.normal(size=(5, 1))).T + rng.normal(size=(samples, 5))
+        keep = np.ones((samples, 5), bool)
+        if index:  # the three later participants contribute a tenth of the samples
+            keep[samples // 10 :] = False
+        data[subject] = {"run": {"a": TimeSeries(a, times, keep), "b": TimeSeries(b, times, keep)}}
+    responses = {m: Response(Identity(), estimate=False) for m in "ab"}
+    model = MultimodalSRM(
+        features=1, latent_dt=1.0, responses=responses, max_iter=60, random_state=0
+    ).fit(data)
+    report = model.factor_report()
+    for modality in "ab":
+        share = report["modality_share"][modality][0]
+        assert report["specificity"][modality]["most"] == pytest.approx(share, abs=1e-6)
+        assert report["specificity"][modality]["least"] == pytest.approx(share, abs=1e-6)

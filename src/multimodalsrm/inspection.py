@@ -177,7 +177,8 @@ def factor_report(model):
     ``u_k`` the latent factor passed through the response. Observations are
     standardized per feature, so ``mean_t (w_k u_k(t))**2`` over observed
     samples is the share of that feature's variance carried by factor ``k``
-    alone. Values are averaged over features, then over participants.
+    alone. Features are pooled within a participant, weighted by their number
+    of observed samples, and participants are then averaged with equal weight.
 
     Returns a dictionary:
 
@@ -198,9 +199,13 @@ def factor_report(model):
         explained variance that this modality can take under any rotation, and
         ``shares`` lists all of them in decreasing order. ``most`` near 1 with
         ``least`` near 0 means the fit contains both a factor specific to this
-        modality and one absent from it. They are exact when the filtered
-        factors are uncorrelated with equal variance within each modality, and
-        an approximation otherwise.
+        modality and one absent from it. Participants are weighted equally, as
+        in ``modality_share``. The values are exact when the filtered factors
+        are uncorrelated with equal variance within each modality. Otherwise
+        they are an approximation that can err in either direction, and a
+        fitted ``modality_share`` can then lie outside ``[least, most]``: read
+        them together with ``modality_share`` when factors are strongly
+        correlated after filtering.
 
     These are descriptive training-fit quantities, not held-out prediction.
     """
@@ -219,7 +224,7 @@ def factor_report(model):
             unwhiten = (vectors * np.sqrt(values)) @ vectors.T
     # (subject, modality) -> [per-factor sum of squares, samples per feature, complete sum of squares]
     own = {}
-    quadratic = {m: np.zeros((features, features)) for m in modalities}
+    quadratic = {}
     for block in model.observation_blocks_:
         key = (block.subject, block.modality)
         weights = loadings[block.subject][block.modality]
@@ -243,9 +248,9 @@ def factor_report(model):
                 vals, vecs = np.linalg.eigh(second[f])
                 root = (vecs * np.sqrt(np.maximum(vals, 0.0))) @ vecs.T
                 direction = root @ scaled[f]
-                quadratic[block.modality] += np.outer(direction, direction)
+                quadratic[key] = quadratic.get(key, 0.0) + np.outer(direction, direction)
     participants, by_modality, totals = {}, {m: [] for m in modalities}, {m: [] for m in modalities}
-    samples = {m: 0.0 for m in modalities}
+    normalized = {m: [] for m in modalities}
     for (subject, modality), (per_factor, n, complete) in own.items():
         # A feature's variance share is its summed squares over its sample count;
         # pooling numerator and denominator over features weights them by samples.
@@ -254,7 +259,8 @@ def factor_report(model):
         participants.setdefault(subject, {})[modality] = value.tolist()
         by_modality[modality].append(value)
         totals[modality].append(complete / denominator)
-        samples[modality] += denominator
+        if (subject, modality) in quadratic:
+            normalized[modality].append(quadratic[subject, modality] / denominator)
     explained = {m: np.mean(by_modality[m], axis=0) for m in modalities if by_modality[m]}
     summed = sum(explained.values())
     report = {
@@ -273,7 +279,8 @@ def factor_report(model):
     if unwhiten is not None and len(explained) > 1:
         from scipy.linalg import eigh
 
-        normalized = {m: quadratic[m] / samples[m] for m in explained}
+        # Participants weigh equally, as in ``explained_variance`` and ``modality_share``.
+        normalized = {m: np.mean(normalized[m], axis=0) for m in explained}
         everything = sum(normalized.values())
         scale = np.trace(everything) / features
         if scale > 0:
