@@ -51,6 +51,19 @@ def assert_preparation_equal(left, right):
             assert_array_equal(getattr(a, name), getattr(b, name))
 
 
+def test_repeated_value_is_constant_despite_rounding_in_its_deviation():
+    rng = np.random.default_rng(0)
+    values = rng.normal(size=(60, 3))
+    values[:, 1] = 0.3  # its computed standard deviation is about 1e-16, not zero
+    adapter = BayesianObservationAdapter(
+        features=1, latent_dt=1.0, responses={"a": Response(Identity(), estimate=False)}
+    )
+    adapter._prepare({"s": {"run": {"a": TimeSeries(values, np.arange(60.0))}}})
+    stats = adapter.preprocessing_["s"]["a"]
+    assert_array_equal(stats["constant_features"], [False, True, False])
+    assert stats["scale"][1] == 1.0
+
+
 @pytest.mark.parametrize("standardize", [False, True])
 def test_native_preparation_matches_reference_and_fixed_support(standardize):
     responses = {"signal": Response(Gaussian(0.25, 0.0), pooling="shared", estimate=False)}
