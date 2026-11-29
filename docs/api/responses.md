@@ -463,7 +463,7 @@ effect once the prior and the bounds are centred on it. Returns
 to merge into `BayesianPriors(filters=...)` beside any shape priors.
 ## estimate_responses
 
-`from multimodalsrm import estimate_responses` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L422)
+`from multimodalsrm import estimate_responses` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L527)
 
 ```python
 estimate_responses(
@@ -491,11 +491,17 @@ scale, by default the first. The model itself is not modified or fitted.
 re-windowed at the newly estimated responses. Each modality is windowed in
 latent time, shifted by its current delay, so the first round is biased
 toward the starting lags on short recordings and later rounds remove that;
-three is enough in simulations. `noise_bands` lets
+three is enough in simulations. Each response is also corrected for the
+window's mixing of neighbouring frequencies, which removes most of the bias
+toward narrow widths on short recordings; the correction assumes a flat
+latent spectrum in the first round and uses the spectrum fitted in the round
+before after that. `noise_bands` lets
 each modality's noise level differ across that many frequency bands, which
 matters when noise is autocorrelated. `surrogates` is the number of
 phase-randomized surrogates per estimated modality for the coupling test
-(0 skips it; 200 resolves `p` to 0.005). `lag_starts` is the number of
+(0 skips it; 200 resolves `p` to 0.005). The test is calibrated in
+simulations with two modalities, two factors, one run and complete
+participants. `lag_starts` is the number of
 starting lags tried across each lag's bounds.
 
 Returns a `SpectralResponses`. To use the estimates, fit with
@@ -510,7 +516,7 @@ trades them against each other: compare `peak_delay` of the result, not
 the individual parameters.
 ## SpectralResponses
 
-`from multimodalsrm import SpectralResponses` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L83)
+`from multimodalsrm import SpectralResponses` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L116)
 
 ```python
 SpectralResponses(
@@ -569,7 +575,7 @@ SpectralResponses.fixed_responses(responses)
 
 ## transfer_function
 
-`from multimodalsrm import transfer_function` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L51)
+`from multimodalsrm import transfer_function` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L84)
 
 ```python
 transfer_function(kernel, omega)

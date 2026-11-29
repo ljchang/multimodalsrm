@@ -28,10 +28,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `noise_bands` lets noise levels differ across frequency bands. Loadings and
   responses are estimated on different halves of each run, because loadings
   fitted under an assumed lag otherwise carry that lag into the estimate when a
-  modality is weak. With `surrogates > 0` it also tests each estimated modality's
-  timing relation to the others against phase-randomized surrogates: all 600
-  coupled simulation runs were detected, and 123 of 1,600 uncoupled ones reached
-  `p <= 0.05` (7.7%, nominal 4.9%). Returns `SpectralResponses`, whose
+  modality is weak. A window mixes neighbouring frequencies, which makes a wide
+  response on a short recording look narrower than it is, so each response is
+  taken as the part of its windowed signal coherent with the windowed latent:
+  width bias for a true width of 4 s fell from −0.11 to −0.04 at 300 s and from
+  −0.24 to −0.08 at 200 s, with lags unchanged. With `surrogates > 0` it also
+  tests each estimated modality's timing relation to the others against
+  phase-randomized surrogates: 131 of 2,400 uncoupled simulation runs reached
+  `p <= 0.05` (5.5%, nominal 4.9%), and 78 of 100 coupled runs with 0.5% shared
+  variance and 100 of 100 with 1% were detected. Returns `SpectralResponses`, whose
   `fixed_responses(responses)` gives responses to fit with. Validated on
   simulations only; estimated responses must be shared across participants.
   `transfer_function(kernel, omega)` exposes each family's Fourier transform.

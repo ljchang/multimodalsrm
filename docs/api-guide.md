@@ -162,20 +162,39 @@ What to know before relying on it:
 | Three free parameters | When onset, shape and scale are all free (a `Gamma` or `BatemanSCR` with nothing fixed), they trade against each other. Compare `peak_delay(result.kernels[m])`, which stays well determined, not the individual parameters. |
 | Limits | Estimated responses must be shared across participants (`pooling="shared"`); participant-specific responses stay with `fit`. Missing samples are replaced by the feature mean. |
 
-Evidence so far is from simulations only:
+Evidence so far is from simulations only. Accuracy, as the mean over 12 simulated datasets per row (8 to 10 participants, 300 to 400 s):
 
 | Check | Result |
 | --- | --- |
-| Difference of squared widths (true 15, fixed reference) at `latent_ridge` 0.01, 0.1, 1 with `latent_timescale` 2, 4, 8 s | 14.9 each time; `fit` returned 14.7, 13.1, 11.2 |
-| Lag (true 3 s) | 2.98; `fit` 3.00 |
-| `Gamma` response sampled every 2 s (true shape 6, scale 1) | shape 6.04, scale 0.99 |
-| One-feature modality with two or three factors, Gaussian (true width 3, lag 2) | width 3.06, lag 2.01 to 2.02; `fit` returned width 0.30 to 0.32 |
-| One-feature modality, `Gamma` (true shape 3, scale 1.5) | shape 3.1 to 3.3, scale 1.4 to 1.5; `fit` put the shape at its upper bound |
-| `DoubleGamma` sampled every 2 s, `BatemanSCR` with one feature (peak delay) | within 0.04 s of 5.00 and 0.02 s of 2.33 |
-| Coupled simulation runs detected at `p <= 0.05`, including a modality with 2% shared variance | 600 of 600 |
-| Uncoupled simulation runs reaching `p <= 0.05` | 123 of 1,600 (7.7%, nominal 4.9%) |
+| Difference of squared widths (true 15, fixed reference) at `latent_ridge` 0.01, 0.1, 1 with `latent_timescale` 2, 4, 8 s | 14.89, 14.88, 14.95 |
+| Lag (true 3 s) at the same settings | 3.00 each time |
+| `Gamma` response sampled every 2 s (true shape 6, scale 1) | shape 5.90, scale 1.03 |
+| One-feature modality with two or three factors, Gaussian (true width 3, lag 2) | width 2.96 and 2.93, lag 1.97 and 1.96 |
+| One-feature modality, `Gamma` (true shape 3, scale 1.5) | shape 3.13, scale 1.44 |
+| `DoubleGamma` sampled every 2 s (true peak delay 5.00 s) | 5.00 |
+| `BatemanSCR` with one feature (true peak delay 2.33 s) | 2.38 |
 
-The coupling test is therefore slightly liberal: treat a `p_value` near 0.05 as weak evidence. For participant-specific lags in a weak modality, `fit` with `pooling="partial"` was 10 to 30% more accurate than a frequency-domain variant, which is why that case is not offered here. On the one empirical recording tried (facial action units and continuous ratings), the test found no coupling.
+In an earlier set of simulations with the same true values, `fit` returned differences of squared widths of 14.7, 13.1 and 11.2 at the three penalty settings, a width of 0.30 to 0.32 for the one-feature Gaussian, and a shape at its upper bound for the one-feature `Gamma`.
+
+A window mixes neighbouring frequencies, so on a short recording a wide response looks more attenuated than it is and its width comes out too narrow. Each modality's response is therefore taken as the part of its windowed signal that is coherent with the windowed latent, with the latent's spectrum fitted from the previous round. Lags do not change. Width bias for a true width of 4 s, over 200 simulated datasets per length:
+
+| Recording length | Without the correction | With it |
+| --- | --- | --- |
+| 600 s | −0.02 | 0.00 |
+| 300 s | −0.11 | −0.04 |
+| 200 s | −0.24 | −0.08 |
+
+The coupling test, at `p <= 0.05` with 40 surrogates (nominal rate 4.9%):
+
+| Simulated data | Reached `p <= 0.05` |
+| --- | --- |
+| Uncoupled, two modalities | 131 of 2,400 (5.5%) |
+| Uncoupled, one-feature modality | 9 of 200 (4.5%) |
+| Coupled, 0.5% shared variance | 78 of 100 |
+| Coupled, 1% shared variance | 100 of 100 |
+| Coupled, one-feature modality with 2% shared variance | 31 of 35 |
+
+Each surrogate randomizes both halves of every run and re-pairs each half's loadings to its surrogate, because loadings fitted on one half pair the modalities' factors by that half's chance agreement. The test is not calibrated for more than two factors, more than three modalities, several runs, or participants missing a modality; it runs in those cases, but its false-positive rate there is unmeasured. For participant-specific lags in a weak modality, `fit` with `pooling="partial"` was 10 to 30% more accurate than a frequency-domain variant, which is why that case is not offered here. On the one empirical recording tried (facial action units and continuous ratings), an earlier version of the test found no coupling; it has not been rerun.
 
 ## Edge observations and response support
 

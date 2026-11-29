@@ -46,6 +46,39 @@ GAIN_BOUNDS = (-12.0, 12.0)
 NOISE_BOUNDS = (-30.0, 30.0)
 # The coupling test uses every second frequency: see _Part.thinned.
 TEST_STRIDE = 2
+# The window's squared transform is taken this many frequency bins either side, at this spacing.
+KERNEL_REACH = 4.0
+KERNEL_RESOLUTION = 0.25
+# Log-likelihood gain over no latent power that a fitted latent spectrum must reach to be used.
+SPECTRUM_EVIDENCE = 6.0
+
+
+def _window(name, grid):
+    """Window shape on [0, 1]: ``"tukey"`` for estimation, ``"sine"`` for the coupling test.
+
+    Estimation uses the Tukey window, which tapers only the outer half. The sine window
+    was no less biased, but in 40 simulated one-feature Bateman responses it sent one
+    decay to its bound and had a root-mean-square peak error of 0.33 s against 0.26 s.
+    The test uses the sine window: see ``_Part.thinned``.
+    """
+    if name == "tukey":
+        return tukey(len(grid), TAPER)
+    return np.sin(np.pi * grid)
+
+
+def _window_kernel(name):
+    """Offsets in frequency bins and the window's squared transform there, summing to one."""
+    grid = np.linspace(0, 1, 4097)
+    offsets = np.arange(-KERNEL_REACH, KERNEL_REACH + 0.5 * KERNEL_RESOLUTION, KERNEL_RESOLUTION)
+    transform = (_window(name, grid)[None, :] * np.exp(-2j * np.pi * np.outer(offsets, grid))).sum(
+        axis=1
+    )
+    weight = np.abs(transform) ** 2
+    return offsets, weight / weight.sum()
+
+
+def _matern_like(scale, exponent):
+    return lambda omega: (1 + (np.asarray(omega) * scale) ** 2) ** (-exponent)
 
 
 def transfer_function(kernel, omega):
@@ -167,9 +200,10 @@ class _Part:
     (``weighted``), ``sum_s |y_sm(w)|^2`` (``power``) and ``sum_s W_sm' W_sm`` (``gram``).
     """
 
-    def __init__(self, model, runs, run, modalities, bands, delays):
+    def __init__(self, model, runs, run, modalities, bands, delays, window="tukey"):
         # Participants are taken per modality: the latent is shared, so someone recorded in
         # one modality only still informs that modality's statistics.
+        self.delays = np.array([delays[m] for m in modalities], float)
         subjects = {m: [s for s in runs if m in runs[s].get(run, {})] for m in modalities}
         present = [m for m in modalities if subjects[m]]
         series = {(s, m): runs[s][run][m] for m in present for s in subjects[m]}
@@ -185,10 +219,12 @@ class _Part:
                 "modalities, too little of each half is shared"
             )
         shape_grid = np.linspace(0, 1, 4097)
-        shape = tukey(len(shape_grid), TAPER)
+        shape = _window(window, shape_grid)
         # Frequencies are spaced by the window every series shares, not by the longest series:
         # a finer grid would only add frequencies the window cannot tell apart.
         duration = stop - start
+        bins, self.kernel = _window_kernel(window)
+        self.offsets = 2 * np.pi * bins / duration
         count = int(np.floor(NYQUIST_FRACTION * duration / (2 * min(steps.values()))))
         self.omega = 2 * np.pi * np.arange(1, count + 1) / duration
         self.available = np.array(
@@ -256,11 +292,12 @@ class _Part:
 
         A window makes neighbouring frequencies correlated. Surrogates with an
         independent phase at every frequency lack that correlation, so chance agreement
-        in the data looks like a lag: uncoupled simulations reached p <= 0.05 in 9.5% of
-        400 at every frequency and 16% with a full Hann window. At every second
-        frequency the rate is 7.7% of 1,600 (nominal 4.9%); wider spacing does not lower
-        it further (7.5% and 9.0% of 400 at every third and fourth), so the remainder has
-        another cause that is not yet understood.
+        in the data looks like a lag. The test therefore windows the data with a sine
+        window: its square is a Hann window, whose transform vanishes two or more
+        frequencies away, so for a flat spectrum every second frequency is uncorrelated
+        with the others kept. With the Tukey window 7.9% of 2,400 uncoupled simulations
+        reached p <= 0.05 and with the sine window 6.8% (nominal 4.9%); ``_coupling``
+        explains the rest.
         """
         part = copy.copy(self)
         keep = slice(None, None, stride)
@@ -271,16 +308,38 @@ class _Part:
         part.band = self.band[:, keep]
         return part
 
-    def randomize(self, i, original, rng):
-        """Set modality ``i`` to ``original`` with an independent random phase per frequency.
+    def direction(self, i, family, parameters, template, spectrum):
+        """Modality ``i``'s response at this part's frequencies.
 
-        That keeps the modality's spectrum and its agreement across participants and
-        features, removes any phase relation to the other modalities, and introduces no
-        discontinuity in time. (Randomizing phases of the unwindowed series instead adds
-        the wrap-around jump to every surrogate: 182 of 400 uncoupled simulations then
-        reached p <= 0.05.)
+        With ``spectrum`` None this is the transfer function. Otherwise it is the part of
+        the modality's windowed coefficient that is coherent with the latent's own
+        windowed coefficient. A window mixes neighbouring frequencies, so the coefficient
+        at ``w`` is an average of the response near ``w``, weighted by the window's squared
+        transform and the latent's power there, with the phase the modality's shifted
+        window adds. For a response that changes within the window's bandwidth (a wide
+        kernel on a short recording) the plain transfer function overstates the
+        attenuation and widths come out too narrow. ``spectrum`` is ``"flat"`` or a
+        function of angular frequency.
         """
-        self.weighted[i] = original * np.exp(2j * np.pi * rng.random(len(self.omega)))[:, None]
+        if spectrum is None:
+            return _transfer(family, parameters, self.omega, template)
+        omega = self.omega[:, None] + self.offsets[None, :]
+        transfer = _transfer(family, parameters, omega.ravel(), template).reshape(omega.shape)
+        weight = self.kernel[None, :] * (1.0 if spectrum == "flat" else spectrum(omega))
+        phase = np.exp(1j * self.offsets * self.delays[i])[None, :]
+        return (weight * phase * transfer).sum(axis=1) / weight.sum(axis=1)
+
+    def latent_power(self, directions, noise):
+        """Per frequency, the fitted latent's power and the part of it that noise contributes."""
+        variance = np.exp(np.take_along_axis(noise, self.band, axis=1))
+        directions = directions * self.available
+        r = np.einsum("mf,mfk->fk", np.conj(directions) / variance, self.weighted)
+        q = np.einsum("mf,mkl->fkl", np.abs(directions) ** 2 / variance, self.gram)
+        values, vectors = np.linalg.eigh(q)
+        coordinates = np.einsum("fkl,fk->fl", np.conj(vectors), r)
+        keep = values > 1e-10 * values[:, -1:]
+        inverse = keep / np.where(keep, values, 1.0)
+        return (np.abs(coordinates) ** 2 * inverse**2).sum(axis=1), inverse.sum(axis=1)
 
     def objective(self, directions, noise):
         """Negative log likelihood with the latent profiled out at every frequency.
@@ -319,6 +378,8 @@ class _Problem:
         self.n_kernel = len(self.bounds)
         self.n_gain = len(modalities) - 1
         self.gain_index = [i for i in range(len(modalities)) if i != self.reference]
+        # Latent spectrum for coherent directions: None, "flat" or a function (see _Part.direction).
+        self.spectrum = None
 
     def all_bounds(self):
         return (
@@ -351,24 +412,68 @@ class _Problem:
         level = np.log(sum(p.power.sum(axis=1) for p in self.parts) / np.maximum(count, 1))
         return np.concatenate([theta, np.repeat(level, self.bands)])
 
+    def _unpack(self, theta):
+        gains = np.zeros(len(self.modalities))
+        gains[self.gain_index] = theta[self.n_kernel : self.n_kernel + self.n_gain]
+        noise = theta[self.n_kernel + self.n_gain :].reshape(len(self.modalities), self.bands)
+        return self.parameters(theta), gains, noise
+
+    def _directions(self, part, parameters, gains):
+        return np.array(
+            [
+                np.exp(g) * part.direction(i, type(k), p, k, self.spectrum)
+                for i, (g, k, p) in enumerate(zip(gains, self.kernels, parameters))
+            ]
+        )
+
     def objective(self, theta):
         try:
-            parameters = self.parameters(theta)
-            gains = np.zeros(len(self.modalities))
-            gains[self.gain_index] = theta[self.n_kernel : self.n_kernel + self.n_gain]
-            noise = theta[self.n_kernel + self.n_gain :].reshape(len(self.modalities), self.bands)
+            parameters, gains, noise = self._unpack(theta)
             total = 0.0
             for part in self.parts:
-                directions = np.array(
-                    [
-                        np.exp(g) * _transfer(type(k), p, part.omega, k)
-                        for g, k, p in zip(gains, self.kernels, parameters)
-                    ]
-                )
-                total += part.objective(directions, noise)
+                total += part.objective(self._directions(part, parameters, gains), noise)
         except ValueError:  # a parameter combination the family rejects
             return np.inf
         return total if np.isfinite(total) else np.inf
+
+    def fit_spectrum(self, theta):
+        """Scale and exponent of the latent's power ``(1 + (w * scale)^2)^-exponent``, or None.
+
+        The power is the profiled latent's at ``theta``, with the noise it carries
+        added to the model as a known floor.
+        """
+        parameters, gains, noise = self._unpack(theta)
+        omega, raw, floor = [], [], []
+        for part in self.parts:
+            power, trace = part.latent_power(self._directions(part, parameters, gains), noise)
+            used = part.available[self.reference] > 0
+            omega.append(part.omega[used]), raw.append(power[used]), floor.append(trace[used])
+        omega, raw, floor = map(np.concatenate, (omega, raw, floor))
+
+        def loss(x):
+            mean = np.exp(x[0]) * (1 + (omega * np.exp(x[1])) ** 2) ** (-x[2]) + floor
+            return float(np.sum(np.log(mean) + raw / mean))
+
+        # The floor grows without limit where the responses pass little, so the mean excess
+        # over it can be negative with a strong latent; the largest excess cannot.
+        amplitude = max(float(np.max(raw - floor)), 1e-12)
+        best = None
+        for scale in (1.0, 4.0, 15.0):
+            x0 = np.array([np.log(amplitude), np.log(scale), 1.5])
+            result = minimize(
+                loss,
+                x0,
+                method="L-BFGS-B",
+                bounds=[(-40, 40), (np.log(0.05), np.log(200.0)), (0.0, 6.0)],
+            )
+            if best is None or result.fun < best.fun:
+                best = result
+        # Without latent power above the noise floor the shape is not identified and the
+        # optimizer returns its start: the caller then keeps a flat spectrum.
+        without = float(np.sum(np.log(floor) + raw / floor))
+        if not np.isfinite(best.fun) or without - best.fun < SPECTRUM_EVIDENCE:
+            return None
+        return float(np.exp(best.x[1])), float(best.x[2])
 
     def lag_coordinates(self):
         index, i = [], 0
@@ -442,11 +547,17 @@ def estimate_responses(
     re-windowed at the newly estimated responses. Each modality is windowed in
     latent time, shifted by its current delay, so the first round is biased
     toward the starting lags on short recordings and later rounds remove that;
-    three is enough in simulations. ``noise_bands`` lets
+    three is enough in simulations. Each response is also corrected for the
+    window's mixing of neighbouring frequencies, which removes most of the bias
+    toward narrow widths on short recordings; the correction assumes a flat
+    latent spectrum in the first round and uses the spectrum fitted in the round
+    before after that. ``noise_bands`` lets
     each modality's noise level differ across that many frequency bands, which
     matters when noise is autocorrelated. ``surrogates`` is the number of
     phase-randomized surrogates per estimated modality for the coupling test
-    (0 skips it; 200 resolves ``p`` to 0.005). ``lag_starts`` is the number of
+    (0 skips it; 200 resolves ``p`` to 0.005). The test is calibrated in
+    simulations with two modalities, two factors, one run and complete
+    participants. ``lag_starts`` is the number of
     starting lags tried across each lag's bounds.
 
     Returns a ``SpectralResponses``. To use the estimates, fit with
@@ -483,7 +594,10 @@ def estimate_responses(
     kernels = {m: r.initial_kernel() for m, r in responses.items()}
     fractions = np.linspace(0, 1, lag_starts + 2)[1:-1]
     history, problem, best, first = [], None, None, None
-    for _ in range(rounds):
+    # Directions are coherent with the windowed latent (see _Part.direction). The latent's
+    # spectrum is taken flat in the first round and fitted to the previous round after that.
+    spectrum, owns, tested = "flat", [], []
+    for number in range(rounds):
         fixed = {
             m: replace(r, kernel=kernels[m], estimate=False, fixed=None)
             for m, r in responses.items()
@@ -491,11 +605,29 @@ def estimate_responses(
         parts, delays = [], {m: _delay(kernels[m]) for m in modalities}
         for fitted_on, held_out in ((0, 1), (1, 0)):
             half = clone(model).set_params(responses=fixed, lag_init=None).fit(halves[fitted_on])
+            if surrogates and first is None:
+                # The coupling test windows the data its own way (see _Part.thinned) and
+                # also needs each fit with the half it was fitted on.
+                own = []
+                for fold, group in ((held_out, tested), (fitted_on, own)):
+                    for run in dict.fromkeys(r for runs in halves[fold].values() for r in runs):
+                        group.append(
+                            _Part(half, halves[fold], run, modalities, noise_bands, delays, "sine")
+                        )
+                owns.append(own)
             for run in dict.fromkeys(r for runs in halves[held_out].values() for r in runs):
                 parts.append(_Part(half, halves[held_out], run, modalities, noise_bands, delays))
         problem = _Problem(parts, modalities, responses, kernels, reference, noise_bands)
-        first = first or problem
+        problem.spectrum = spectrum
+        if first is None:
+            # The test uses plain transfer functions: coherent ones did not change its rates.
+            first = _Problem(
+                tested or parts, modalities, responses, kernels, reference, noise_bands
+            )
         best = problem.solve(fractions)
+        if number + 1 < rounds:
+            fitted = problem.fit_spectrum(best.x)
+            spectrum = "flat" if fitted is None else _matern_like(*fitted)
         parameters = problem.parameters(best.x)
         kernels = {
             **kernels,
@@ -521,7 +653,9 @@ def estimate_responses(
         # Tested on the first round, whose loadings were fitted under the starting responses.
         # Later rounds fit loadings under responses estimated from these same data, which
         # favours the data over surrogates.
-        coupling = _coupling(first, modalities, estimated, fractions, surrogates, random_state)
+        coupling = _coupling(
+            first, owns, modalities, estimated, fractions, surrogates, random_state
+        )
     gains = np.zeros(len(modalities))
     gains[problem.gain_index] = best.x[problem.n_kernel : problem.n_kernel + problem.n_gain]
     noise = best.x[problem.n_kernel + problem.n_gain :].reshape(len(modalities), noise_bands)
@@ -537,31 +671,85 @@ def estimate_responses(
     )
 
 
-def _coupling(problem, modalities, estimated, fractions, surrogates, random_state):
+def _alignment(owns, i, kernels, phases):
+    """Rotation that re-pairs modality ``i``'s factors with the others' under a surrogate.
+
+    ``owns`` are one cross-fit direction's loadings with the run halves they were fitted
+    on and ``phases`` the surrogate phases of those halves. The fit paired the modalities'
+    factors by their in-sample cross-covariance; given the surrogate instead it would
+    have paired them by the surrogate's. That refit is approximated by the orthogonal
+    polar factor of the surrogate's cross-covariance ``C``: loadings ``W`` become
+    ``W @ R`` with ``C @ R`` symmetric and positive semidefinite.
+    """
+    factors = owns[0].gram.shape[1]
+    cross = np.zeros((factors, factors))
+    for own, phase in zip(owns, phases):
+        transfer = [_transfer(type(k), k.parameters, own.omega, k) for k in kernels]
+        turned = np.conj(own.weighted[i] * np.exp(2j * np.pi * phase)[:, None])
+        for m in range(len(kernels)):
+            if m != i:
+                # Both modalities estimate the latent as conj(response) times their projected
+                # transform; this is the real part of the product of those two estimates.
+                weight = np.conj(transfer[m]) * transfer[i] * own.available[m] * own.available[i]
+                cross += np.real(np.einsum("f,fj,fl->jl", weight, own.weighted[m], turned))
+    # Where the surrogate says nothing about a pairing (a cross-covariance of deficient rank),
+    # the small multiple of the identity keeps the fitted pairing instead of an arbitrary one.
+    scale = np.linalg.norm(cross, 2)
+    u, _, vt = np.linalg.svd(cross + 1e-8 * scale * np.eye(factors))
+    return vt.T @ u.T
+
+
+def _coupling(problem, owns, modalities, estimated, fractions, surrogates, random_state):
     """Phase-randomization test of each estimated modality's timing relation to the rest.
 
     A surrogate multiplies one modality's projected transform by an independent
     random phase at every frequency. That keeps the modality's spectrum and its
     agreement across participants and factors, removes any phase relation to the
-    other modalities, and introduces no discontinuity in time. The data and
-    every surrogate are refitted in full from the same starts.
+    other modalities, and introduces no discontinuity in time. (Randomizing phases
+    of the unwindowed series instead adds the wrap-around jump to every surrogate:
+    182 of 400 uncoupled simulations then reached p <= 0.05.)
+
+    Both halves of every run are randomized, and each cross-fit direction's loadings
+    are re-paired to the surrogate of the half they were fitted on (``_alignment``).
+    Loadings pair the modalities' factors by their half's chance cross-covariance,
+    and the two directions exchange halves, so without coupling the two directions'
+    statistics are positively correlated. Surrogates that randomize only the held-out
+    halves leave the loadings as they are and lose that correlation, which made the
+    test liberal: 6.8% of 2,400 uncoupled simulations at p <= 0.05, against 5.5% with
+    re-pairing (nominal 4.9%).
+
+    ``problem.parts`` holds the first direction's runs and then the second's;
+    ``owns[d][r]`` is direction ``d``'s loadings with the half of run ``r`` they were
+    fitted on, which is the half the other direction holds out, so the two share a
+    frequency grid and a phase sequence. The data and every surrogate are refitted
+    in full from the same starts.
     """
     rng = np.random.default_rng(random_state)
     starts = fractions[:: max(1, len(fractions) // 3)]
     problem = copy.copy(problem)
     problem.parts = [part.thinned(TEST_STRIDE) for part in problem.parts]
     observed = problem.solve(starts).fun
+    runs = len(problem.parts) // 2
     result = {}
     for m in estimated:
         i = modalities.index(m)
         originals = [part.weighted[i].copy() for part in problem.parts]
+        grams = [part.gram for part in problem.parts]
         null = []
         for _ in range(surrogates):
-            for part, original in zip(problem.parts, originals):
-                part.randomize(i, original, rng)
+            phases = [[rng.random(len(own.omega)) for own in owns[d]] for d in (0, 1)]
+            for d in (0, 1):
+                rotation = _alignment(owns[d], i, problem.kernels, phases[d])
+                for r in range(runs):
+                    part = problem.parts[d * runs + r]
+                    turn = np.exp(2j * np.pi * phases[1 - d][r][::TEST_STRIDE])[:, None]
+                    part.weighted[i] = (originals[d * runs + r] * turn) @ rotation
+                    part.gram = grams[d * runs + r].copy()
+                    part.gram[i] = rotation.T @ part.gram[i] @ rotation
             null.append(problem.solve(starts).fun)
-        for part, original in zip(problem.parts, originals):
+        for part, original, gram in zip(problem.parts, originals, grams):
             part.weighted[i] = original
+            part.gram = gram
         null = np.array(null)
         spread = null.std()
         result[m] = dict(

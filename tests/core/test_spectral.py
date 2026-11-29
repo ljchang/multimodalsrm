@@ -162,7 +162,8 @@ def test_modality_with_fewer_features_than_factors(factors):
     data = simulate(6, design, subjects=10, duration=400.0, factors=factors)
     result = estimate_responses(model(responses, factors=factors), data)
     assert not result.notes
-    assert abs(result.kernels["eda"].lag - 2.0) < 0.3
+    # Over eight seeds the one-feature lag scatters by about 0.17 around the truth.
+    assert abs(result.kernels["eda"].lag - 2.0) < 0.45
     assert abs(result.kernels["eda"].width - 3.0) < 0.6
     assert abs(result.kernels["slow"].lag - 3.0) < 0.2
 
@@ -222,20 +223,113 @@ def test_coupling_test_with_two_estimated_modalities_restores_the_data():
     assert both.coupling["third"]["z"] < -2
 
 
-def test_surrogates_do_not_accumulate_or_leak_into_the_parts():
+def test_surrogate_alignment_is_the_polar_rotation_of_the_cross_covariance():
     import multimodalsrm.spectral as spectral
 
     rng = np.random.default_rng(0)
+    kernels = [Gaussian(1.0, 0.0), Gamma(3.0, 1.5, 0.5)]
+    owns, phases = [], []
+    for count in (12, 9):
+        own = object.__new__(spectral._Part)
+        own.omega = np.linspace(0.1, 1.0, count)
+        own.available = np.ones((2, count))
+        own.weighted = rng.normal(size=(2, count, 3)) + 1j * rng.normal(size=(2, count, 3))
+        own.gram = np.tile(np.eye(3), (2, 1, 1))
+        owns.append(own)
+        phases.append(rng.random(count))
+    rotation = spectral._alignment(owns, 1, kernels, phases)
+    assert_allclose(rotation @ rotation.T, np.eye(3), atol=1e-12)
+    cross = np.zeros((3, 3))
+    for own, phase in zip(owns, phases):
+        first, second = (transfer_function(k, own.omega) for k in kernels)
+        turned = own.weighted[1] * np.exp(2j * np.pi * phase)[:, None]
+        cross += np.real(
+            np.einsum("f,fj,fl->jl", np.conj(first) * second, own.weighted[0], turned.conj())
+        )
+    aligned = cross @ rotation
+    assert_allclose(aligned, aligned.T, atol=1e-6)
+    assert np.linalg.eigvalsh(aligned).min() > -1e-6
+    # Rotating the factors of the tested modality rotates the answer the same way.
+    turn = np.linalg.qr(rng.normal(size=(3, 3)))[0]
+    for own in owns:
+        own.weighted[1] = own.weighted[1] @ turn
+    assert_allclose(turn @ spectral._alignment(owns, 1, kernels, phases), rotation, atol=1e-6)
+
+
+def test_surrogate_alignment_keeps_the_fitted_pairing_where_the_surrogate_is_silent():
+    import multimodalsrm.spectral as spectral
+
+    rng = np.random.default_rng(1)
+    kernels = [Gaussian(1.0, 0.0), Gaussian(2.0, 1.0)]
+    own = object.__new__(spectral._Part)
+    own.omega = np.linspace(0.1, 1.0, 12)
+    own.available = np.ones((2, 12))
+    own.gram = np.tile(np.eye(3), (2, 1, 1))
+    own.weighted = np.zeros((2, 12, 3), complex)
+    assert_allclose(spectral._alignment([own], 1, kernels, [rng.random(12)]), np.eye(3))
+    # Only the first factor of each modality carries anything: the other two stay as fitted.
+    own.weighted[:, :, 0] = rng.normal(size=(2, 12)) + 1j * rng.normal(size=(2, 12))
+    rotation = spectral._alignment([own], 1, kernels, [rng.random(12)])
+    assert_allclose(np.abs(rotation), np.eye(3), atol=1e-6)
+    assert_allclose(rotation[1:, 1:], np.eye(2), atol=1e-6)
+
+
+def test_latent_spectrum_is_not_fitted_without_latent_power():
+    data = simulate(12, TWO, coupled=False)
+    for runs in data.values():
+        for m, series in runs["run"].items():
+            noise = np.random.default_rng(len(m)).normal(size=series.values.shape)
+            runs["run"][m] = TimeSeries(noise, series.times)
+    result = estimate_responses(model(TWO_RESPONSES), data, rounds=2)
+    assert np.isfinite(result.objective)
+
+
+def test_coherent_direction_is_the_transfer_function_where_the_response_is_flat():
+    import multimodalsrm.spectral as spectral
+
     part = object.__new__(spectral._Part)
-    part.omega = np.linspace(0.1, 1.0, 12)
-    part.weighted = rng.normal(size=(2, 12, 3)) + 1j * rng.normal(size=(2, 12, 3))
-    original = part.weighted[1].copy()
-    first = part.weighted[0].copy()
-    for _ in range(3):
-        part.randomize(1, original, rng)
-        assert_allclose(np.abs(part.weighted[1]), np.abs(original))
-        assert not np.allclose(part.weighted[1], original)
-    assert_allclose(part.weighted[0], first)
+    part.omega = 2 * np.pi * np.arange(1, 40) / 200.0
+    bins, part.kernel = spectral._window_kernel("tukey")
+    part.offsets = 2 * np.pi * bins / 200.0
+    part.delays = np.array([0.0, 3.0])
+    assert_allclose(part.kernel.sum(), 1.0)
+    narrow = Gaussian(0.01, 0.0)
+    plain = part.direction(0, Gaussian, narrow.parameters, narrow, None)
+    assert_allclose(
+        part.direction(0, Gaussian, narrow.parameters, narrow, "flat"), plain, atol=1e-6
+    )
+    # A pure delay equal to the window's shift is a constant phase within the window.
+    delayed = Gaussian(0.01, 3.0)
+    plain = part.direction(1, Gaussian, delayed.parameters, delayed, None)
+    assert_allclose(
+        part.direction(1, Gaussian, delayed.parameters, delayed, "flat"), plain, atol=1e-6
+    )
+    # A wide response is attenuated less than its transfer function says.
+    wide = Gaussian(6.0, 3.0)
+    plain = part.direction(1, Gaussian, wide.parameters, wide, None)
+    coherent = part.direction(1, Gaussian, wide.parameters, wide, "flat")
+    assert np.all(np.abs(coherent[5:]) > np.abs(plain[5:]))
+
+
+def test_coupling_test_with_several_runs_and_an_incomplete_participant():
+    data = simulate(11, TWO, duration=600.0)
+    split = {}
+    for s, runs in data.items():
+        for m, series in runs["run"].items():
+            early = series.times < 300.0
+            split.setdefault(s, {}).setdefault("a", {})[m] = TimeSeries(
+                series.values[early], series.times[early]
+            )
+            split[s].setdefault("b", {})[m] = TimeSeries(
+                series.values[~early], series.times[~early]
+            )
+    del split["s7"]["b"]["slow"]
+    result = estimate_responses(
+        model(TWO_RESPONSES), split, rounds=1, surrogates=19, random_state=0
+    )
+    again = estimate_responses(model(TWO_RESPONSES), split, rounds=1, surrogates=19, random_state=0)
+    assert result.coupling == again.coupling
+    assert result.coupling["slow"]["p_value"] == pytest.approx(1 / 20)
 
 
 def test_participants_without_every_modality_are_used():
