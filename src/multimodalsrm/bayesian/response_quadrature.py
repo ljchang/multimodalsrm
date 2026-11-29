@@ -30,8 +30,10 @@ def gamma_tail():
     """Unit-scale gamma 1-1e-8 quantile, with its implicit shape derivative."""
     jax, jnp, jsp, _ = runtime()
 
-    @jax.custom_jvp
-    def quantile(shape):
+    # Compiled once. Called outside a compiled function, a loop whose body is a new
+    # closure is compiled again on every call, which prediction makes once per draw.
+    @jax.jit
+    def bisect(shape):
         def step(_, bounds):
             lo, hi = bounds
             mid = (lo + hi) / 2
@@ -43,6 +45,10 @@ def gamma_tail():
         )
         return (lo + hi) / 2
 
+    @jax.custom_jvp
+    def quantile(shape):
+        return bisect(shape)
+
     @quantile.defjvp
     def derivative(primals, tangents):
         (shape,), (tangent,) = primals, tangents
@@ -52,6 +58,26 @@ def gamma_tail():
         return value, d_shape / pdf
 
     return quantile
+
+
+@lru_cache(None)
+def _pair_map(batch):
+    """Weighted Matérn sums over a vector of time differences, compiled once per batch size.
+
+    ``RuleSet.pair`` is called outside compiled functions by prediction and latent
+    inference, once per posterior draw; mapping a new closure there would compile it
+    again on every call.
+    """
+    jax, jnp, _, _ = runtime()
+
+    @jax.jit
+    def run(flat, u, wa, v, wb, length):
+        def one(d):
+            return jnp.sum(wa * weighted_matern(d - u, -v[::-1], wb[::-1], length))
+
+        return jax.lax.map(one, flat, batch_size=batch)
+
+    return run
 
 
 def rule(order, edges):
@@ -190,9 +216,6 @@ class ResponseQuadrature:
         flat = jnp.asarray(delta).reshape(-1)
         length = self.length if length_scale is None else length_scale
 
-        def one(d):
-            return jnp.sum(wa * weighted_matern(d - u, -v[::-1], wb[::-1], length))
-
         # jaxlib 0.11's CPU fusion runtime puts intermediates of at most 64 KiB on
         # the 544 KiB stack of an XLA worker thread, several deep. Batch-by-node
         # float64 buffers just under that limit (32 x 256 nodes) overflow it and
@@ -208,7 +231,7 @@ class ResponseQuadrature:
         if 0 < count % batch < rows:
             repeats = jnp.broadcast_to(flat[-1], (rows - count % batch,))
             flat = jnp.concatenate([flat, repeats])
-        result = jax.lax.map(one, flat, batch_size=batch)[:count]
+        result = _pair_map(batch)(flat, u, wa, v, wb, length)[:count]
         return result.reshape(delta.shape)
 
     def covariance(self, x, times_a, modalities_a, times_b, modalities_b, *, length_scale=None):
