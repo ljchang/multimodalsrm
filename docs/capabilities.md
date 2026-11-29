@@ -11,6 +11,8 @@ MAP is an estimation method. `linear_algebra` selects a GP computational backend
 | R-MSRM regularized fit | Shared latent grid (`latent_dt`), individual mappings, fixed or estimated parametric responses; fit, infer, target-excluded prediction and calibration | Regularization and response constraints influence identifiability; no posterior uncertainty claim |
 | GP MAP, `linear_algebra="dense"` or `"grouped"` | Continuous Matérn GP; analytic Identity/Gaussian; explicit quadrature for Gamma/DoubleGamma/BatemanSCR | Grouped algebra preserves the modeled likelihood; it is not a different prior |
 | GP MAP, `linear_algebra="state_space"` | Explicit opt-in Identity, Gaussian, fixed integer-shape Gamma/DoubleGamma, and learned BatemanSCR; independent noise | Response approximations and restored tails need the declared covariance error tolerance; no state-space posterior sampling |
+| R-MSRM `estimate_responses` | Shared response kernels relative to a fixed reference modality, estimated in the frequency domain with the latent left free at every frequency; every response family; modalities with fewer features than factors; participants missing a modality; phase-randomization coupling test | Simulations only. The coupling test's false-positive rate is measured for two modalities, two factors, one run and complete participants. Missing samples are replaced by the feature mean. Not for participant-specific responses |
+| GP `whittle_estimate` | Peak delay and relative width of shared responses from a debiased, coherent Whittle likelihood; white or white-plus-slow private noise; nested sampling rates; inverse-Hessian or parametric-bootstrap standard errors; coupling test and a status | Simulations only. A block of missing samples biases widths upward and makes the Hessian standard errors too small. Every modality must be on a regular grid and present in every run. It estimates timing, not predictions or latent trajectories |
 | GP `linear_algebra="spectral"` | Explicit finite-basis approximation retained from the source implementation | Rank/padding and boundary errors need separate qualification; not the full supported posterior workflow below |
 | Full GP posterior training and joint updates | Dense/grouped; independent observation noise; no run baselines; fixed unit GP variance; fixed or learned single shared GP timescale | No sampled-kernel posterior, participant response pooling, factor-specific timescales or state-space sampling |
 | Joint posterior trajectories | `sample_latent` on supported training, donor-update, calibrated and independent-participant posterior models | Request all times for a joint calculation together; separate calls do not preserve cross-call correlation |
@@ -30,6 +32,8 @@ The [grouped filtering guide](grouped-state-space.md) describes the numerical
 method, configuration and performance checks.
 
 A learned `length_scale` uses a bounded physical `Prior` with finite, strictly positive bounds. One timescale is shared across factors and runs; loadings set amplitude while GP variance stays one. Learning the timescale changes the inference target and requires new convergence/identification checks. MAP options outside the full posterior scope, such as fixed run-baseline priors, must not be assumed to carry over to joint posterior updates.
+
+`estimate_responses` and `whittle_estimate` are estimators of response timing, not backends: they are separate from `linear_algebra="spectral"`, which approximates the exact GP likelihood on a finite basis. See [frequency-domain estimation](concepts.md#estimating-response-timing-in-the-frequency-domain).
 
 ## Responses and workflow semantics
 
@@ -53,6 +57,8 @@ Existing `.calibrate` and `.transform` APIs retain their MAP meanings. Do not in
 ## Response timing
 
 Both models estimate relative, not absolute, modality timing. `scan_lags` proposes starting lags and narrow bounds from the observations; `timing_report()` reports peak delays relative to a reference modality (by default the first), with the subtracted clock origin. The scan can fail at very low signal-to-noise and can alias by one period on a near-periodic signal; it reports both conditions, and its thresholds come from synthetic data. On the one empirical recording tested it found no reliable delay, and scan initialization then leaves the configured lags unchanged. A reported delay is a relative model quantity, not a physiological latency.
+
+The two frequency-domain estimators report a coupling test with their timing. A lag whose test does not reach significance is not evidence of a small lag: it is the best-fitting lag of noise. Treat `p_value` (R-MSRM) and the `status` of each `Timing` (GP-MSRM) as part of the estimate.
 
 ## Interpreting outputs
 

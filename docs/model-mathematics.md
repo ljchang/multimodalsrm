@@ -125,6 +125,97 @@ MAP adds the negative log prior and finds a parameter point. Posterior inference
 
 `linear_algebra` chooses how these calculations are carried out. Dense and grouped paths target the same chosen covariance; state-space and spectral paths have explicitly documented response/approximation restrictions. Choosing a backend is independent of choosing MAP versus posterior inference.
 
+## Frequency-domain estimation of responses
+
+Both estimators work with windowed Fourier coefficients of each series. Write $H_m(\omega)=\int h_m(u)e^{-i\omega u}\,du$ for the transfer function of modality $m$'s response. A delay $d$ contributes the factor $e^{-i\omega d}$ and a Gaussian of width $s$ the factor $e^{-s^2\omega^2/2}$, which is why timing and smoothing are separable across frequencies.
+
+### R-MSRM: `estimate_responses`
+
+Each run is split in two. The model is fitted with every response held fixed on one half, giving loadings $\widehat W_{im}$, and the response is estimated on the other half; then the halves are exchanged. Loadings of a weakly coupled modality are regressions on a latent built under the assumed responses, so estimating on the same data would carry the assumed lag into the estimate.
+
+Let $y_{im}(\omega)$ be the windowed transform of participant $i$'s standardized features in modality $m$ on the held-out half. The model at each frequency is
+
+$$
+y_{im}(\omega)=a_m(\omega)\,\widehat W_{im}\,z(\omega)+\varepsilon_{im}(\omega),
+\qquad a_m(\omega)=g_m\,\widetilde H_m(\omega),
+$$
+
+with one latent vector $z(\omega)$ shared by everyone, a gain $g_m$ per modality and noise of variance $v_m$ (one per frequency band with `noise_bands`). The latent has a free covariance at every frequency and is profiled out. With
+
+$$
+r(\omega)=\sum_m\frac{\overline{a_m}}{v_m}\sum_i\widehat W_{im}^{\mathsf T}y_{im}(\omega),
+\qquad
+Q(\omega)=\sum_m\frac{|a_m|^2}{v_m}\sum_i\widehat W_{im}^{\mathsf T}\widehat W_{im},
+$$
+
+and the fitted latent's standardized energy $e(\omega)=r^{\mathsf H}Q^{+}r$, the objective minimized over response parameters, gains and noise levels is
+
+$$
+\sum_\omega\left[\sum_m n_m\log v_m+\sum_{i,m}\frac{\lVert y_{im}(\omega)\rVert^2}{v_m}
++\rho\bigl(e(\omega)\bigr)\right],
+\qquad
+\rho(e)=\begin{cases}\log e+1-e,&e>1\\0,&e\le 1,\end{cases}
+$$
+
+where $n_m$ counts modality $m$'s features over participants. Nothing is inverted per modality, so a modality may have fewer features than the model has factors. The reference modality's response and gain are fixed, which is what makes the others identified.
+
+A window mixes neighbouring frequencies, so the coefficient at $\omega$ carries the response near $\omega$, not at it. $\widetilde H_m$ is therefore the part of the windowed coefficient that is coherent with the windowed latent,
+
+$$
+\widetilde H_m(\omega)=
+\frac{\sum_j|G(\delta_j)|^2\,S(\omega+\delta_j)\,e^{i\delta_jd_m}\,H_m(\omega+\delta_j)}
+{\sum_j|G(\delta_j)|^2\,S(\omega+\delta_j)},
+$$
+
+with $G$ the window's transform, $d_m$ the delay by which modality $m$'s window is shifted and $S$ the latent's spectrum, taken flat in the first round and fitted from the previous round after that. Without this a wide response on a short recording is estimated too narrow.
+
+### GP-MSRM: `whittle_estimate`
+
+For series $a$ with window $g_a$ and $n$ samples, let $J_a(\omega_k)=n^{-1/2}\sum_t g_a(t)\,x_a(t)\,e^{-i\omega_kt}$. The exact likelihood treats all observations of a run jointly. The Whittle approximation treats coefficients at different frequencies as independent, so the negative log likelihood is a sum over frequencies,
+
+$$
+\sum_k\left[\log\bigl|\Gamma(\omega_k)\bigr|
++\bigl(J(\omega_k)-\mu(\omega_k)\bigr)^{\mathsf H}\Gamma(\omega_k)^{-1}\bigl(J(\omega_k)-\mu(\omega_k)\bigr)\right],
+$$
+
+to which the same priors as the MAP objective are added. $\mu$ is each series' offset times its window's transform. Three choices define $\Gamma$.
+
+**Debiased moments.** The second moments are those of the finite, windowed, possibly masked record, not the continuous spectrum:
+
+$$
+\operatorname E\bigl[J_a(\omega_k)\overline{J_b(\omega_k)}\bigr]
+=\sum_\tau C_{ab}(\tau)\,r_{ab}(\tau)\,e^{-i\omega_k\tau},
+\qquad
+r_{ab}(\tau)=\frac1{\sqrt{n_an_b}}\sum_t g_a(t+\tau)g_b(t),
+$$
+
+where $C_{ab}$ is the model's time-domain covariance from the section above. Windows, missing samples and aliasing therefore cost no bias in the moments themselves.
+
+**Alias sets.** A modality sampled every $R$ steps of the finest clock has coefficients that repeat in the frequency index, so coefficients that alias onto one another are modelled jointly as one set and different sets are treated as independent. This requires the slowest sampling interval to be a whole multiple of every other.
+
+**Coherent signal moments.** On a finite record the signal's cross-moments are not of rank one per latent factor: a response that changes within one resolution bandwidth leaves a remainder that a per-frequency Gaussian reads as an extra shared component, which creates a second optimum with inflated loadings and a wide response. Each signal moment is replaced by its part coherent with the latent's own finite-record coefficient $J_z$,
+
+$$
+\Gamma^{\text{sig}}_{bc}\;\longrightarrow\;
+\frac{\Gamma_{bz}\,\overline{\Gamma_{cz}}}{\Gamma_{zz}},
+$$
+
+which removes that optimum for complete data. A large block of missing samples brings it back.
+
+Private noise is white, or with `noise="diag_ou"` white plus one Ornstein–Uhlenbeck process per feature, with a variance per participant and modality and a length scale per modality.
+
+Standard errors come from the inverse Hessian at the estimate with the factor rotations, along which the objective is flat, removed. Peak delay and relative width follow by the delta method. The relative width of modality $m$ is $\operatorname{sign}(\Delta)\sqrt{|\Delta|}$ with $\Delta=s_m^2-s_{\text{ref}}^2$ the difference of squared response spreads; its error is taken from $\Delta$'s and is undefined where the spreads are equal.
+
+### The coupling test
+
+Both estimators test each estimated modality against phase-randomized surrogates. A surrogate multiplies that modality's coefficients by $e^{i\varphi(\omega)}$ with an independent uniform phase per frequency, which keeps its spectrum and its agreement across participants and features and removes any phase relation to the other modalities. The data and every surrogate are refitted in full, and
+
+$$
+p=\frac{1+\#\{\text{surrogate objectives}\le\text{observed objective}\}}{S+1}
+$$
+
+for $S$ surrogates, so at least 19 are needed to reach $p=0.05$. The GP test randomizes around each series' fitted mean on the untapered likelihood. The R-MSRM test uses a sine window, every second frequency, and surrogates of both halves of each run with each half's loadings re-paired to its surrogate, because loadings pair the modalities' factors by their half's chance agreement.
+
 ## Connect the math to a modeling decision
 
 | Scientific or computational choice | API setting | What changes |
