@@ -1,0 +1,406 @@
+import numpy as np
+import pytest
+from numpy.testing import assert_allclose
+
+from multimodalsrm import (
+    BatemanSCR,
+    DoubleGamma,
+    Gamma,
+    Gaussian,
+    Identity,
+    MultimodalSRM,
+    Response,
+    TimeSeries,
+    peak_delay,
+)
+from multimodalsrm.spectral import SpectralResponses, estimate_responses, transfer_function
+
+pytestmark = pytest.mark.filterwarnings("ignore::sklearn.exceptions.ConvergenceWarning")
+
+FINE = 0.1
+
+
+def latent(rng, duration, factors, timescale=4.0, reach=60.0):
+    times = np.arange(-reach, duration + reach, FINE)
+    rho = np.exp(-FINE / timescale)
+    noise = rng.normal(size=(len(times), factors))
+    path = np.empty_like(noise)
+    path[0] = noise[0]
+    for i in range(1, len(times)):
+        path[i] = rho * path[i - 1] + np.sqrt(1 - rho**2) * noise[i]
+    # A second pass makes the path differentiable, like a Matern-3/2 process.
+    smooth = np.empty_like(path)
+    smooth[0] = path[0]
+    for i in range(1, len(times)):
+        smooth[i] = rho * smooth[i - 1] + (1 - rho) * path[i]
+    return times, (smooth - smooth.mean(0)) / smooth.std(0)
+
+
+def respond(kernel, fine_times, path, times):
+    if isinstance(kernel, Identity):
+        return np.stack([np.interp(times, fine_times, column) for column in path.T], axis=1)
+    lo, hi = kernel.support
+    lags = np.arange(lo, hi + FINE, FINE)
+    weights = kernel.evaluate(lags) * FINE
+    source = times[:, None] - lags[None, :]
+    return np.stack([np.interp(source, fine_times, column) @ weights for column in path.T], axis=1)
+
+
+def simulate(seed, design, *, subjects=8, duration=300.0, factors=2, coupled=True):
+    """design: {modality: (kernel, sampling period, features, shared variance fraction)}."""
+    rng = np.random.default_rng(seed)
+    fine_times, shared = latent(rng, duration, factors)
+    data = {}
+    for m, (kernel, step, features, fraction) in design.items():
+        path = shared if coupled else latent(rng, duration, factors)[1]
+        times = np.arange(step / 2, duration, step)
+        response = respond(kernel, fine_times, path, times)
+        for s in range(subjects):
+            signal = response @ rng.normal(size=(features, factors)).T
+            values = np.sqrt(fraction) * signal / signal.std(0) + np.sqrt(
+                1 - fraction
+            ) * rng.normal(size=signal.shape)
+            data.setdefault(f"s{s}", {}).setdefault("run", {})[m] = TimeSeries(values, times)
+    return data
+
+
+def model(responses, ridge=0.1, factors=2):
+    return MultimodalSRM(
+        features=factors,
+        latent_dt=1.0,
+        responses=responses,
+        modality_weights={m: 1 / len(responses) for m in responses},
+        init="hybrid",
+        max_iter=200,
+        tol=1e-6,
+        random_state=0,
+        latent_timescale=4.0,
+        latent_ridge=ridge,
+    )
+
+
+TWO = {
+    "fast": (Gaussian(1.0, 0.0), 1.0, 12, 0.4),
+    "slow": (Gaussian(4.0, 3.0), 1.0, 10, 0.6),
+}
+TWO_RESPONSES = {
+    "fast": Response(Gaussian(1.0, 0.0), estimate=False),
+    "slow": Response(Gaussian(2.0, 0.0), bounds={"lag": (-9.0, 9.0), "width": (0.05, 20.0)}),
+}
+
+
+def test_gaussian_lag_and_width_do_not_depend_on_the_latent_ridge():
+    data = simulate(0, TWO)
+    estimates = []
+    for ridge in (0.01, 1.0):
+        configured = model(TWO_RESPONSES, ridge)
+        result = estimate_responses(configured, data)
+        assert not hasattr(configured, "loadings_")
+        assert isinstance(result, SpectralResponses)
+        assert result.reference == "fast" and result.coupling is None
+        assert len(result.history) == 3 and not result.notes
+        estimates.append(result.kernels["slow"])
+    for kernel in estimates:
+        assert abs(kernel.lag - 3.0) < 0.2
+        assert abs(kernel.width - 4.0) < 0.4
+    assert abs(estimates[0].lag - estimates[1].lag) < 0.05
+    assert abs(estimates[0].width - estimates[1].width) < 0.1
+    assert result.kernels["fast"] == Gaussian(1.0, 0.0)
+
+
+def test_gamma_response_at_a_slower_sampling_rate():
+    design = {**TWO, "bold": (Gamma(6.0, 1.0, 0.0), 2.0, 14, 0.5)}
+    responses = {
+        **TWO_RESPONSES,
+        "bold": Response(
+            Gamma(4.0, 2.0, 0.0),
+            fixed={"lag": 0.0},
+            bounds={"shape": (1.0, 20.0), "scale": (0.1, 10.0)},
+        ),
+    }
+    result = estimate_responses(model(responses), simulate(1, design, duration=400.0))
+    bold = result.kernels["bold"]
+    assert bold.lag == 0.0
+    assert abs((bold.shape - 1) * bold.scale - 5.0) < 0.4
+    assert abs(bold.shape * bold.scale - 6.0) < 0.4
+    assert abs(result.kernels["slow"].lag - 3.0) < 0.2
+
+
+def test_coupling_test_separates_coupled_from_uncoupled_modalities():
+    coupled = estimate_responses(
+        model(TWO_RESPONSES), simulate(2, TWO), surrogates=39, random_state=0
+    )
+    assert coupled.coupling["slow"]["p_value"] == pytest.approx(1 / 40)
+    assert coupled.coupling["slow"]["z"] < -2
+    uncoupled = estimate_responses(
+        model(TWO_RESPONSES), simulate(2, TWO, coupled=False), surrogates=39, random_state=0
+    )
+    assert uncoupled.coupling["slow"]["p_value"] > 0.1
+    assert uncoupled.coupling["slow"]["surrogates"] == 39
+
+
+def test_missing_samples_and_noise_bands():
+    data = simulate(3, TWO)
+    rng = np.random.default_rng(0)
+    for runs in data.values():
+        series = runs["run"]["slow"]
+        mask = rng.random(series.values.shape) > 0.05
+        runs["run"]["slow"] = TimeSeries(series.values, series.times, mask)
+    result = estimate_responses(model(TWO_RESPONSES), data, noise_bands=4)
+    assert abs(result.kernels["slow"].lag - 3.0) < 0.25
+    assert all(len(levels) == 4 for levels in result.noise.values())
+    assert result.gains["fast"] == 1.0
+
+
+@pytest.mark.parametrize("factors", [2, 3])
+def test_modality_with_fewer_features_than_factors(factors):
+    design = {**TWO, "eda": (Gaussian(3.0, 2.0), 1.0, 1, 0.5)}
+    responses = {
+        **TWO_RESPONSES,
+        "eda": Response(Gaussian(2.0, 0.0), bounds={"lag": (-9.0, 9.0), "width": (0.05, 20.0)}),
+    }
+    data = simulate(6, design, subjects=10, duration=400.0, factors=factors)
+    result = estimate_responses(model(responses, factors=factors), data)
+    assert not result.notes
+    # Over eight seeds the one-feature lag scatters by about 0.17 around the truth.
+    assert abs(result.kernels["eda"].lag - 2.0) < 0.45
+    assert abs(result.kernels["eda"].width - 3.0) < 0.6
+    assert abs(result.kernels["slow"].lag - 3.0) < 0.2
+
+
+@pytest.mark.parametrize(
+    "truth, start, options",
+    [
+        (
+            DoubleGamma(peak_scale=0.9, lag=0.5),
+            DoubleGamma(peak_scale=1.2, lag=0.0),
+            dict(
+                fixed={
+                    "peak_shape": 6.0,
+                    "undershoot_shape": 16.0,
+                    "undershoot_scale": 1.0,
+                    "undershoot_ratio": 1 / 6,
+                },
+                bounds={"lag": (-5.0, 5.0), "peak_scale": (0.4, 2.0)},
+            ),
+        ),
+        (
+            BatemanSCR(0.7, 3.0, 1.0),
+            BatemanSCR(0.7, 2.0, 0.0),
+            dict(fixed={"rise": 0.7}, bounds={"decay": (0.8, 10.0), "lag": (-5.0, 5.0)}),
+        ),
+    ],
+)
+def test_numerically_transformed_families_recover_peak_delay(truth, start, options):
+    design = {"fast": TWO["fast"], "x": (truth, 1.0, 6, 0.5)}
+    responses = {"fast": TWO_RESPONSES["fast"], "x": Response(start, **options)}
+    result = estimate_responses(model(responses), simulate(7, design, subjects=10, duration=400.0))
+    assert abs(peak_delay(result.kernels["x"]) - peak_delay(truth)) < 0.4
+
+
+@pytest.mark.parametrize("reference", [Identity(), Gaussian(1.0, 0.0)])
+def test_identity_and_gaussian_references(reference):
+    design = {"fast": (reference, 1.0, 12, 0.4), "slow": TWO["slow"]}
+    responses = {**TWO_RESPONSES, "fast": Response(reference, estimate=False)}
+    result = estimate_responses(model(responses), simulate(8, design))
+    assert abs(result.kernels["slow"].lag - 3.0) < 0.25
+    assert result.kernels["fast"] == reference
+
+
+def test_coupling_test_with_two_estimated_modalities_restores_the_data():
+    design = {**TWO, "third": (Gaussian(2.0, -2.0), 1.0, 10, 0.5)}
+    responses = {
+        **TWO_RESPONSES,
+        "third": Response(Gaussian(1.5, 0.0), bounds={"lag": (-9.0, 9.0), "width": (0.05, 20.0)}),
+    }
+    data = simulate(9, design)
+    # Each modality's surrogates must be built from the original data: a second modality
+    # tested after a first that was left randomized would be tested against a decoupled
+    # partner and lose its own evidence.
+    both = estimate_responses(model(responses), data, rounds=1, surrogates=19, random_state=0)
+    assert both.coupling["slow"]["p_value"] == pytest.approx(1 / 20)
+    assert both.coupling["third"]["p_value"] == pytest.approx(1 / 20)
+    assert both.coupling["third"]["z"] < -2
+
+
+def test_surrogate_alignment_is_the_polar_rotation_of_the_cross_covariance():
+    import multimodalsrm.spectral as spectral
+
+    rng = np.random.default_rng(0)
+    kernels = [Gaussian(1.0, 0.0), Gamma(3.0, 1.5, 0.5)]
+    owns, phases = [], []
+    for count in (12, 9):
+        own = object.__new__(spectral._Part)
+        own.omega = np.linspace(0.1, 1.0, count)
+        own.available = np.ones((2, count))
+        own.weighted = rng.normal(size=(2, count, 3)) + 1j * rng.normal(size=(2, count, 3))
+        own.gram = np.tile(np.eye(3), (2, 1, 1))
+        owns.append(own)
+        phases.append(rng.random(count))
+    rotation = spectral._alignment(owns, 1, kernels, phases)
+    assert_allclose(rotation @ rotation.T, np.eye(3), atol=1e-12)
+    cross = np.zeros((3, 3))
+    for own, phase in zip(owns, phases):
+        first, second = (transfer_function(k, own.omega) for k in kernels)
+        turned = own.weighted[1] * np.exp(2j * np.pi * phase)[:, None]
+        cross += np.real(
+            np.einsum("f,fj,fl->jl", np.conj(first) * second, own.weighted[0], turned.conj())
+        )
+    aligned = cross @ rotation
+    assert_allclose(aligned, aligned.T, atol=1e-6)
+    assert np.linalg.eigvalsh(aligned).min() > -1e-6
+    # Rotating the factors of the tested modality rotates the answer the same way.
+    turn = np.linalg.qr(rng.normal(size=(3, 3)))[0]
+    for own in owns:
+        own.weighted[1] = own.weighted[1] @ turn
+    assert_allclose(turn @ spectral._alignment(owns, 1, kernels, phases), rotation, atol=1e-6)
+
+
+def test_surrogate_alignment_keeps_the_fitted_pairing_where_the_surrogate_is_silent():
+    import multimodalsrm.spectral as spectral
+
+    rng = np.random.default_rng(1)
+    kernels = [Gaussian(1.0, 0.0), Gaussian(2.0, 1.0)]
+    own = object.__new__(spectral._Part)
+    own.omega = np.linspace(0.1, 1.0, 12)
+    own.available = np.ones((2, 12))
+    own.gram = np.tile(np.eye(3), (2, 1, 1))
+    own.weighted = np.zeros((2, 12, 3), complex)
+    assert_allclose(spectral._alignment([own], 1, kernels, [rng.random(12)]), np.eye(3))
+    # Only the first factor of each modality carries anything: the other two stay as fitted.
+    own.weighted[:, :, 0] = rng.normal(size=(2, 12)) + 1j * rng.normal(size=(2, 12))
+    rotation = spectral._alignment([own], 1, kernels, [rng.random(12)])
+    assert_allclose(np.abs(rotation), np.eye(3), atol=1e-6)
+    assert_allclose(rotation[1:, 1:], np.eye(2), atol=1e-6)
+
+
+def test_latent_spectrum_is_not_fitted_without_latent_power():
+    data = simulate(12, TWO, coupled=False)
+    for runs in data.values():
+        for m, series in runs["run"].items():
+            noise = np.random.default_rng(len(m)).normal(size=series.values.shape)
+            runs["run"][m] = TimeSeries(noise, series.times)
+    result = estimate_responses(model(TWO_RESPONSES), data, rounds=2)
+    assert np.isfinite(result.objective)
+
+
+def test_coherent_direction_is_the_transfer_function_where_the_response_is_flat():
+    import multimodalsrm.spectral as spectral
+
+    part = object.__new__(spectral._Part)
+    part.omega = 2 * np.pi * np.arange(1, 40) / 200.0
+    bins, part.kernel = spectral._window_kernel("tukey")
+    part.offsets = 2 * np.pi * bins / 200.0
+    part.delays = np.array([0.0, 3.0])
+    assert_allclose(part.kernel.sum(), 1.0)
+    narrow = Gaussian(0.01, 0.0)
+    plain = part.direction(0, Gaussian, narrow.parameters, narrow, None)
+    assert_allclose(
+        part.direction(0, Gaussian, narrow.parameters, narrow, "flat"), plain, atol=1e-6
+    )
+    # A pure delay equal to the window's shift is a constant phase within the window.
+    delayed = Gaussian(0.01, 3.0)
+    plain = part.direction(1, Gaussian, delayed.parameters, delayed, None)
+    assert_allclose(
+        part.direction(1, Gaussian, delayed.parameters, delayed, "flat"), plain, atol=1e-6
+    )
+    # A wide response is attenuated less than its transfer function says.
+    wide = Gaussian(6.0, 3.0)
+    plain = part.direction(1, Gaussian, wide.parameters, wide, None)
+    coherent = part.direction(1, Gaussian, wide.parameters, wide, "flat")
+    assert np.all(np.abs(coherent[5:]) > np.abs(plain[5:]))
+
+
+def test_coupling_test_with_several_runs_and_an_incomplete_participant():
+    data = simulate(11, TWO, duration=600.0)
+    split = {}
+    for s, runs in data.items():
+        for m, series in runs["run"].items():
+            early = series.times < 300.0
+            split.setdefault(s, {}).setdefault("a", {})[m] = TimeSeries(
+                series.values[early], series.times[early]
+            )
+            split[s].setdefault("b", {})[m] = TimeSeries(
+                series.values[~early], series.times[~early]
+            )
+    del split["s7"]["b"]["slow"]
+    result = estimate_responses(
+        model(TWO_RESPONSES), split, rounds=1, surrogates=19, random_state=0
+    )
+    again = estimate_responses(model(TWO_RESPONSES), split, rounds=1, surrogates=19, random_state=0)
+    assert result.coupling == again.coupling
+    assert result.coupling["slow"]["p_value"] == pytest.approx(1 / 20)
+
+
+def test_participants_without_every_modality_are_used():
+    data = simulate(10, TWO, subjects=9)
+    del data["s7"]["run"]["slow"]
+    del data["s8"]["run"]["fast"]
+    result = estimate_responses(model(TWO_RESPONSES), data)
+    assert abs(result.kernels["slow"].lag - 3.0) < 0.25
+    complete = {s: runs for s, runs in data.items() if s not in ("s7", "s8")}
+    fewer = estimate_responses(model(TWO_RESPONSES), complete)
+    assert result.objective != fewer.objective
+
+
+def test_fixed_responses_hold_the_estimates():
+    result = estimate_responses(model(TWO_RESPONSES), simulate(4, TWO), rounds=1)
+    fixed = result.fixed_responses(TWO_RESPONSES)
+    assert all(not r.estimate and not r.free_parameters for r in fixed.values())
+    assert fixed["slow"].kernel == result.kernels["slow"]
+    fitted = model(fixed).fit(simulate(4, TWO))
+    assert fitted.subject_kernels_["s0"]["slow"].parameters == result.kernels["slow"].parameters
+    with pytest.raises(ValueError, match="Response objects"):
+        result.fixed_responses({"slow": Gaussian(1.0, 0.0)})
+
+
+def test_rejects_what_it_cannot_identify():
+    data = simulate(5, TWO, subjects=4, duration=120.0)
+    free = Response(Gaussian(2.0, 0.0), bounds={"lag": (-9.0, 9.0)})
+    with pytest.raises(ValueError, match="relative to a reference"):
+        estimate_responses(model({"fast": free, "slow": free}), data)
+    with pytest.raises(ValueError, match="fixed response"):
+        estimate_responses(model(TWO_RESPONSES), data, reference="slow")
+    with pytest.raises(ValueError, match="no response has parameters"):
+        fixed = {m: Response(Gaussian(1.0, 0.0), estimate=False) for m in TWO}
+        estimate_responses(model(fixed), data)
+    partial = {**TWO_RESPONSES, "slow": Response(Gaussian(2.0, 0.0), pooling="partial")}
+    with pytest.raises(ValueError, match="pooling='shared'"):
+        estimate_responses(model(partial), data)
+    with pytest.raises(ValueError, match="no data for modality"):
+        estimate_responses(model({**TWO_RESPONSES, "absent": TWO_RESPONSES["slow"]}), data)
+    with pytest.raises(ValueError, match="must be positive"):
+        estimate_responses(model(TWO_RESPONSES), data, rounds=0)
+    with pytest.raises(ValueError, match="rounds must be an integer"):
+        estimate_responses(model(TWO_RESPONSES), data, rounds=1.5)
+    with pytest.raises(ValueError, match="surrogates nonnegative"):
+        estimate_responses(model(TWO_RESPONSES), data, surrogates=-1)
+    with pytest.raises(ValueError, match="use fewer bands"):
+        estimate_responses(model(TWO_RESPONSES), data, noise_bands=20)
+    short = simulate(5, TWO, subjects=4, duration=20.0)
+    with pytest.raises(ValueError, match="too short to cross-fit"):
+        estimate_responses(model(TWO_RESPONSES), short)
+
+
+@pytest.mark.parametrize(
+    "kernel",
+    [
+        Gaussian(2.0, 1.5),
+        Gamma(4.0, 1.2, 0.5),
+        DoubleGamma(),
+    ],
+)
+def test_transfer_function_is_the_fourier_transform_up_to_scale(kernel):
+    omega = 2 * np.pi * np.linspace(0.005, 0.2, 40)
+    lo, hi = kernel.support
+    grid = np.arange(lo, hi, 0.002)
+    direct = (kernel.evaluate(grid)[None, :] * np.exp(-1j * np.outer(omega, grid))).sum(1) * 0.002
+    ratio = transfer_function(kernel, omega) / direct
+    assert_allclose(ratio, ratio[0], rtol=2e-3)
+    assert abs(ratio[0].imag) < 2e-3 * abs(ratio[0])
+
+
+def test_transfer_function_of_identity_and_bad_input():
+    assert_allclose(transfer_function(Identity(), [0.1, 1.0]), [1, 1])
+    with pytest.raises(ValueError, match="response kernel"):
+        transfer_function("gaussian", [0.1])

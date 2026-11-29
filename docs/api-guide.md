@@ -69,12 +69,13 @@ Import `MultimodalSRM` from `multimodalsrm`. `latent_dt` is required. The estima
 
 Delaying every modality's response by the same amount is absorbed by shifting the latent response in time. Only **differences** between modality delays are estimated; the common offset is set by where the lags start (R-MSRM) or by the lag priors (GP-MSRM). You do not have to fix one modality as a reference, and fixing one does not make the timing absolute.
 
-Three tools follow from this:
+Four tools follow from this:
 
 | Tool | What it does |
 | --- | --- |
 | `scan_lags(data)` | Estimates relative delays from the observations before any fit, by lagged canonical correlation between every pair of modalities. Returns a `LagScan` with one delay per modality, pairwise delays, and `notes` explaining when it is unreliable (no lag stands out, pairwise delays do not add up, best lag at the scan limit). It costs a small fraction of one fit. |
 | `LagScan.seed_responses(responses, margin=2.0)` | Returns responses whose free lags start at the scanned delays, with bounds of that lag ± `margin`. `MultimodalSRM(lag_init="scan")` does both steps at fit time. |
+| `estimate_responses(model, data)` | Estimates shared response kernels relative to a fixed reference modality in the frequency domain, without the latent penalty taking part, and can test whether any timing relation is detectable. See [below](#estimating-shared-responses-in-the-frequency-domain). |
 | `model.timing_report(reference=None)` | Reports fitted **peak delays**, pairwise differences, the clock origin that was subtracted, and lags resting at a bound. `reference` names the modality shown at zero. It only changes how delays are displayed: the fit and the pairwise differences are the same for every choice. By default it is the first modality whose lag is not estimated, or the first modality in `responses` when every lag is estimated. Available on both estimators with the same convention. |
 | `model.factor_report()` | R-MSRM only. For each factor, the share of each modality's variance that the factor's fitted signal explains (`explained_variance`), its split across modalities (`modality_share`), and the same values per participant. `specificity` gives the largest and smallest share a modality can take under any rotation of the factors: `most` near 1 with `least` near 0 means the fit holds both a factor specific to that modality and one absent from it. Loading sizes are not comparable across modalities with different responses; these values are. Descriptive of the training fit, not held-out prediction. |
 | `gp_model.timing_report(uncertainty="laplace")` | GP-MSRM MAP fits only. Adds `lag_standard_error`: model-based standard errors for each lag relative to the reference and for each pairwise lag difference. Off by default. See [standard errors for GP lags](#model-based-standard-errors-for-gp-lags). |
@@ -128,6 +129,74 @@ errors["pairwise_lag_difference"]["rating - face"]
 The scan locates a basin; it is not itself a timing estimate. It needs modalities that are measurably coupled within participants. When it finds no reliable delay, `lag_init="scan"` warns and leaves the configured lags and bounds unchanged, and a `LagScan` reports `reliable=False` with the reasons.
 
 The evidence is mixed and should set expectations. On synthetic recordings with large relative delays the scan turned silent wrong-optimum fits into correct ones. On the one empirical recording tested (five participants, one 8-minute film, 2 s sampling; brain parcels, facial action units and emotion ratings) it found no reliable delay for any pair of modalities, and ordinary fits reached the same lag from starts 12 s apart, so the scan was neither usable nor needed there. In that recording the fitted brain lag also changed with the number of factors (about 1.2 s after the face and rating streams at two, 6.9 s at four) while the objective differed by under 1% across lags from 0 to 12 s: report such lags with their sensitivity to model settings.
+
+### Estimating shared responses in the frequency domain
+
+`MultimodalSRM.fit` estimates response parameters jointly with the latent, and the latent penalty takes part in that trade: with free widths, the fitted difference between two modalities' widths shrinks as `latent_ridge` and `latent_timescale` grow. `estimate_responses` avoids this. A delay is a phase shift that grows with frequency and smoothing is an attenuation that grows with frequency, so it reads one modality's response relative to another from the phase and amplitude of their shared signals across frequencies, treating the latent's power at every frequency as unknown.
+
+```python
+from multimodalsrm import Gamma, Gaussian, MultimodalSRM, Response, estimate_responses
+
+responses = {
+    "face": Response(Gaussian(1.0, 0.0), estimate=False),  # the reference
+    "rating": Response(Gaussian(2.0, 0.0), bounds={"lag": (-10, 10), "width": (0.2, 15)}),
+    "bold": Response(
+        Gamma(4.0, 2.0, 0.0), fixed={"lag": 0.0}, bounds={"shape": (1, 20), "scale": (0.1, 10)}
+    ),
+}
+model = MultimodalSRM(features=3, latent_dt=1.0, responses=responses)
+result = estimate_responses(model, training, noise_bands=4, surrogates=200)
+result.kernels  # one kernel per modality, relative to the reference
+result.coupling  # per estimated modality: p_value, z, surrogates
+fitted = model.set_params(responses=result.fixed_responses(responses)).fit(training)
+```
+
+What to know before relying on it:
+
+| Point | Detail |
+| --- | --- |
+| A reference is required | At least one modality must have a fixed response. Only responses relative to it are identified: with two Gaussian responses the data determine the lag difference and the difference of squared widths, so the reported width depends on the width you give the reference. |
+| Check `coupling` before reading a kernel | With `surrogates > 0`, each estimated modality is tested against surrogates in which its phase is randomized at every frequency. A large `p_value` means no timing relation to the other modalities was detected; the kernel estimate is then noise, and lags scatter across their bounds. |
+| Loadings and responses use different halves | Each run is split in two; loadings are fitted on one half and the response is estimated on the other, both ways. Without this, loadings fitted under an assumed lag carry that lag into the estimate when a modality's shared signal is weak. Each half therefore needs enough data for a fit. |
+| `noise_bands` | Lets each modality's noise level differ across frequency bands. Use a few bands when noise is autocorrelated, as in smoothed or imputed series. One band assumes white noise. |
+| Low-feature modalities | A modality may have fewer features than the model has factors (one skin-conductance channel with three factors, for example). Features are modelled directly, so such a modality is one more set of equations. |
+| Three free parameters | When onset, shape and scale are all free (a `Gamma` or `BatemanSCR` with nothing fixed), they trade against each other. Compare `peak_delay(result.kernels[m])`, which stays well determined, not the individual parameters. |
+| Limits | Estimated responses must be shared across participants (`pooling="shared"`); participant-specific responses stay with `fit`. Missing samples are replaced by the feature mean. |
+
+Evidence so far is from simulations only. Accuracy, as the mean over 12 simulated datasets per row (8 to 10 participants, 300 to 400 s):
+
+| Check | Result |
+| --- | --- |
+| Difference of squared widths (true 15, fixed reference) at `latent_ridge` 0.01, 0.1, 1 with `latent_timescale` 2, 4, 8 s | 14.89, 14.88, 14.95 |
+| Lag (true 3 s) at the same settings | 3.00 each time |
+| `Gamma` response sampled every 2 s (true shape 6, scale 1) | shape 5.90, scale 1.03 |
+| One-feature modality with two or three factors, Gaussian (true width 3, lag 2) | width 2.96 and 2.93, lag 1.97 and 1.96 |
+| One-feature modality, `Gamma` (true shape 3, scale 1.5) | shape 3.13, scale 1.44 |
+| `DoubleGamma` sampled every 2 s (true peak delay 5.00 s) | 5.00 |
+| `BatemanSCR` with one feature (true peak delay 2.33 s) | 2.38 |
+
+In an earlier set of simulations with the same true values, `fit` returned differences of squared widths of 14.7, 13.1 and 11.2 at the three penalty settings, a width of 0.30 to 0.32 for the one-feature Gaussian, and a shape at its upper bound for the one-feature `Gamma`.
+
+A window mixes neighbouring frequencies, so on a short recording a wide response looks more attenuated than it is and its width comes out too narrow. Each modality's response is therefore taken as the part of its windowed signal that is coherent with the windowed latent, with the latent's spectrum fitted from the previous round. Lags do not change. Width bias for a true width of 4 s, over 200 simulated datasets per length:
+
+| Recording length | Without the correction | With it |
+| --- | --- | --- |
+| 600 s | −0.02 | 0.00 |
+| 300 s | −0.11 | −0.04 |
+| 200 s | −0.24 | −0.08 |
+
+The coupling test, at `p <= 0.05` with 40 surrogates (nominal rate 4.9%):
+
+| Simulated data | Reached `p <= 0.05` |
+| --- | --- |
+| Uncoupled, two modalities | 131 of 2,400 (5.5%) |
+| Uncoupled, one-feature modality | 9 of 200 (4.5%) |
+| Uncoupled, estimated response started at a 3 s lag | 12 of 300 (4.0%) |
+| Coupled, 0.5% shared variance | 78 of 100 |
+| Coupled, 1% shared variance | 100 of 100 |
+| Coupled, one-feature modality with 2% shared variance | 31 of 35 |
+
+Each surrogate randomizes both halves of every run and re-pairs each half's loadings to its surrogate, because loadings fitted on one half pair the modalities' factors by that half's chance agreement. The test is not calibrated for more than two factors, more than three modalities, several runs, or participants missing a modality; it runs in those cases, but its false-positive rate there is unmeasured. For participant-specific lags in a weak modality, `fit` with `pooling="partial"` was 10 to 30% more accurate than a frequency-domain variant, which is why that case is not offered here. On the one empirical recording tried (facial action units and continuous ratings), an earlier version of the test found no coupling; it has not been rerun.
 
 ## Edge observations and response support
 
