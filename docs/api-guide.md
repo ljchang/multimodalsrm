@@ -139,13 +139,14 @@ from multimodalsrm import Gamma, Gaussian, MultimodalSRM, Response, estimate_res
 responses = {
     "face": Response(Gaussian(1.0, 0.0), estimate=False),  # the reference
     "rating": Response(Gaussian(2.0, 0.0), bounds={"lag": (-10, 10), "width": (0.2, 15)}),
-    "bold": Response(Gamma(4.0, 2.0, 0.0), fixed={"lag": 0.0},
-                     bounds={"shape": (1, 20), "scale": (0.1, 10)}),
+    "bold": Response(
+        Gamma(4.0, 2.0, 0.0), fixed={"lag": 0.0}, bounds={"shape": (1, 20), "scale": (0.1, 10)}
+    ),
 }
 model = MultimodalSRM(features=3, latent_dt=1.0, responses=responses)
 result = estimate_responses(model, training, noise_bands=4, surrogates=200)
-result.kernels    # one kernel per modality, relative to the reference
-result.coupling   # per estimated modality: p_value, z, surrogates
+result.kernels  # one kernel per modality, relative to the reference
+result.coupling  # per estimated modality: p_value, z, surrogates
 fitted = model.set_params(responses=result.fixed_responses(responses)).fit(training)
 ```
 
