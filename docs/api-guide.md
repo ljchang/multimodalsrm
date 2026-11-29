@@ -2,8 +2,8 @@
 
 Start here when you know what you want to estimate but are unsure which arguments to use. The linked reference pages list every public export, constructor default, and public method defined on those classes. These pages follow the checked-out source; the installed release may have fewer options.
 
-!!! info "Changes in 0.2.0"
-    This reference follows the checked-out source. The [changelog](changelog.md) covers the 0.2.0 BachSCR removal and the opt-in `SearchConfig.r_init` option. Use `BatemanSCR` for SCR workflows.
+!!! info "Changes in 0.3.0"
+    This reference follows the checked-out source. Release 0.3.0 changes several defaults: `BayesianMultimodalSRM` fits a MAP estimate unless `inference="posterior"` is given, `Response` pooling is `"shared"`, edge observations are scored, and R-MSRM latent smoothness is set by `latent_timescale`. The [changelog](changelog.md) lists every change and how to keep the earlier behaviour.
 
 ## The choices at a glance
 

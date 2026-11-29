@@ -6,7 +6,7 @@
 
 Shared response models for observations measured across people, modalities and native sampling times.
 
-**Version `0.2.0`.** This package contains the extracted R-MSRM and GP-MSRM implementations. Software checks, fit convergence, uncertainty calibration and empirical recovery are separate claims.
+**Version `0.3.0`.** This package contains the extracted R-MSRM and GP-MSRM implementations. Software checks, fit convergence, uncertainty calibration and empirical recovery are separate claims.
 
 ## Models
 
@@ -22,9 +22,9 @@ Both use named native-time observations, masks and missing streams. They preserv
 Python 3.12 or later is required. Install the release from PyPI:
 
 ```sh
-python -m pip install "multimodalsrm==0.2.0"
+python -m pip install "multimodalsrm==0.3.0"
 # Optional Bayesian runtime:
-python -m pip install "multimodalsrm[bayesian]==0.2.0"
+python -m pip install "multimodalsrm[bayesian]==0.3.0"
 ```
 
 Enable float64 before using the Bayesian model (`JAX_ENABLE_X64=true`). See the [installation guide](https://ljchang.github.io/multimodalsrm/getting-started/) for environment setup.

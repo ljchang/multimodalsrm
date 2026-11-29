@@ -9,21 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- **Constant features that escaped detection.** A feature was treated as
-  constant only when its computed standard deviation was at most machine epsilon
-  (`2.2e-16`). A column holding one repeated value usually misses that: the mean
-  carries rounding error, so the deviation comes out near `1e-15` (for example
-  `1.1e-15` for 200 samples of `0.3`). Such a feature was then standardized by
-  that deviation, which turned rounding noise into a unit-variance signal that
-  received loadings in the fit, and scaled any new data for the feature by about
-  `1e15`. Of six constant values tried (`0.3`, `0.7`, `1.1`, `-2.3`, `5.123`,
-  `0.1`), only `0.1` was flagged. A feature now also counts as constant when its
-  largest and smallest observed values are equal, in both `MultimodalSRM` and
-  `BayesianMultimodalSRM` preprocessing. That test is exact, so a feature that
-  varies by any amount is kept. Fits without constant features are
-  unchanged.
+## [0.3.0] — 2026-11-29
 
 ### Added
 
@@ -268,6 +254,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Constant features that escaped detection.** A feature was treated as
+  constant only when its computed standard deviation was at most machine epsilon
+  (`2.2e-16`). A column holding one repeated value usually misses that: the mean
+  carries rounding error, so the deviation comes out near `1e-15` (for example
+  `1.1e-15` for 200 samples of `0.3`). Such a feature was then standardized by
+  that deviation, which turned rounding noise into a unit-variance signal that
+  received loadings in the fit, and scaled any new data for the feature by about
+  `1e15`. Of six constant values tried (`0.3`, `0.7`, `1.1`, `-2.3`, `5.123`,
+  `0.1`), only `0.1` was flagged. A feature now also counts as constant when its
+  largest and smallest observed values are equal, in both `MultimodalSRM` and
+  `BayesianMultimodalSRM` preprocessing. That test is exact, so a feature that
+  varies by any amount is kept. Fits without constant features are
+  unchanged.
+
 - **Grouped algebra returned wrong or infinite densities on long recordings with
   smooth covariance.** `linear_algebra="grouped"` factored the nonsymmetric
   `I + K D` (`K` the covariance over shared nodes, `D` their observation precision)
@@ -457,6 +457,7 @@ Test evidence belongs to the integration record and corresponding CI run; this
 changelog makes no calibration or recovery claim. Learned FIR responses remain
 deferred.
 
-[Unreleased]: https://github.com/ljchang/multimodalsrm/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/ljchang/multimodalsrm/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/ljchang/multimodalsrm/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/ljchang/multimodalsrm/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/ljchang/multimodalsrm/releases/tag/v0.1.0
