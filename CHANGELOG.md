@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`whittle_estimate(bootstrap=...)` failed on data with masked samples.** The
+  simulated datasets the bootstrap refits were built without the recording's
+  `TimeSeries` mask, so they no longer matched its layout and the fit stopped
+  with "data structure differs from the data the estimator was built with".
+  Any masked sample triggered it; data whose missing samples were removed
+  outright were unaffected, which is how the tests missed it. Replicates now
+  keep the recording's mask and feature columns.
+
 ## [0.3.0] — 2026-11-29
 
 ### Added
