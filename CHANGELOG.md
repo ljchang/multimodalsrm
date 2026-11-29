@@ -50,6 +50,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   simulations only. Returns `WhittleResult`; `WhittleEstimator` compiles once for
   repeated datasets and `exact_map` continues to the exact MAP.
 
+- **`estimate_responses(model, data)`: shared response kernels estimated in the
+  frequency domain.** `MultimodalSRM.fit` estimates responses jointly with the
+  latent, so the latent penalty takes part: in simulations with a true difference
+  of squared widths of 15 and a fixed reference, `fit` returned 14.7, 13.1 and
+  11.2 as `latent_ridge` went from 0.01 to 1 and `latent_timescale` from 2 to 8 s.
+  `estimate_responses` reads each response relative to a fixed reference modality
+  from the phase and amplitude of the modalities' shared signals across
+  frequencies, with the latent at every frequency left free, and returned 14.9 at
+  each of the same settings. Features are modelled directly, so a modality may
+  have fewer features than the model has factors: for a one-feature modality with
+  a true Gaussian width of 3 it returned 3.06 where `fit` returned 0.3, and for a
+  one-feature `Gamma` it recovered shape and scale where `fit` put the shape at its
+  bound. Gaussian, Gamma and Identity responses use closed forms and other
+  families are transformed numerically; modalities may differ in sampling rate,
+  and `noise_bands` lets noise levels differ across frequency bands. Loadings and
+  responses are estimated on different halves of each run, because loadings
+  fitted under an assumed lag otherwise carry that lag into the estimate when a
+  modality is weak. A window mixes neighbouring frequencies, which makes a wide
+  response on a short recording look narrower than it is, so each response is
+  taken as the part of its windowed signal coherent with the windowed latent:
+  width bias for a true width of 4 s fell from −0.11 to −0.04 at 300 s and from
+  −0.24 to −0.08 at 200 s, with lags unchanged. With `surrogates > 0` it also
+  tests each estimated modality's timing relation to the others against
+  phase-randomized surrogates: 131 of 2,400 uncoupled simulation runs reached
+  `p <= 0.05` (5.5%, nominal 4.9%), and 78 of 100 coupled runs with 0.5% shared
+  variance and 100 of 100 with 1% were detected. Returns `SpectralResponses`, whose
+  `fixed_responses(responses)` gives responses to fit with. Validated on
+  simulations only; estimated responses must be shared across participants.
+  `transfer_function(kernel, omega)` exposes each family's Fourier transform.
+
 - **`MultimodalSRM.factor_report()`.** Reports how much of each modality every
   fitted factor explains, to show whether a factor is shared across modalities or
   carried by one of them. It works on the fitted signal (latent passed through the
