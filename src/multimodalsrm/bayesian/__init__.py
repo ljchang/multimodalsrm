@@ -8,6 +8,7 @@ from .priors import BayesianPriors, Prior, lag_priors
 from .problem import BayesianProblem
 from .results import GaussianMixtureSeries, TrajectorySamples
 from .spectral import SpectralConfig
+from .whittle import Timing, WhittleEstimator, WhittleResult, whittle_estimate
 
 __all__ = [
     "Prior",
@@ -22,4 +23,8 @@ __all__ = [
     "TrajectorySamples",
     "SpectralConfig",
     "ParticipantCalibration",
+    "whittle_estimate",
+    "WhittleEstimator",
+    "WhittleResult",
+    "Timing",
 ]

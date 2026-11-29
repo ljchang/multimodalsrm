@@ -27,6 +27,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`whittle_estimate`: fast frequency-domain estimation of shared response timing
+  for the GP model.** The exact GP likelihood factorises every run's covariance,
+  which limits it to small problems. `multimodalsrm.bayesian.whittle_estimate`
+  takes the same `features`, `responses`, `priors` and `length_scale` and
+  maximises a likelihood written per frequency, so its cost grows linearly with
+  the number of samples. In simulations with 12 participants and 500 s per run a
+  two-modality fit with standard errors took 3 to 8 s, and a three-modality fit at
+  two sampling rates 64 to 82 s. On complete data (160 datasets) it found no wrong
+  optimum, and every estimate lay within 1.13 standard errors of the exact MAP
+  where that was computed. The likelihood keeps only the part of the signal that
+  is coherent with the latent's own finite-record coefficient; without that, a
+  second optimum with inflated loadings and a wide response appears. Response
+  families, mixed sampling rates and missing samples are supported, and private
+  noise can be white or white plus a slowly varying process per feature
+  (`noise="diag_ou"`). `surrogates > 0` tests each estimated modality's coupling
+  against phase-randomized surrogates: 15 of 270 uncoupled datasets reached
+  `p <= 0.05` (5.6%) and 43 of 43 coupled ones reached the smallest attainable
+  p-value. A lag is labelled established only when that test passes and no
+  response parameter rests on a bound. A contiguous block of missing samples is
+  the weak point: at 30% missing the relative width was biased by +0.16 and its
+  Hessian interval covered the truth 30% of the time, so the function warns when
+  samples are missing and offers bootstrap standard errors. Validated on
+  simulations only. Returns `WhittleResult`; `WhittleEstimator` compiles once for
+  repeated datasets and `exact_map` continues to the exact MAP.
+
 - **`estimate_responses(model, data)`: shared response kernels estimated in the
   frequency domain.** `MultimodalSRM.fit` estimates responses jointly with the
   latent, so the latent penalty takes part: in simulations with a true difference

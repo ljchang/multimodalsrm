@@ -126,6 +126,62 @@ errors["pairwise_lag_difference"]["rating - face"]
 
 **Cost and limits.** The Hessian takes one Hessian-vector product per parameter, computed 32 at a time to bound memory, then a dense eigendecomposition. With grouped algebra, 458 parameters (eight participants, three modalities, two factors, 9,600 observed values) took 6.4 s on the first call including compilation and 1.6 s on a repeat on a laptop CPU, and about four times that when the machine was busy. Dense and state-space algebra are slower per product: with 62 parameters and 1,200 observed values, dense took about 10 s and state-space tens of seconds. Fits with more than 2000 parameters raise an error. The option needs a MAP fit with dense, grouped or state-space algebra that has not been re-conditioned with `mode="frozen"`. Posterior fits raise an error because their draws already give a standard deviation in the default report.
 
+### Fast frequency-domain estimation of GP response timing
+
+`whittle_estimate` fits the same model as a GP-MSRM MAP fit with shared responses, but writes the likelihood one frequency at a time, so its cost grows linearly with the number of samples. It takes the same `features`, `responses`, `priors` and `length_scale`, and reports each estimated modality's timing relative to a reference modality.
+
+```python
+from multimodalsrm.bayesian import whittle_estimate
+
+result = whittle_estimate(
+    data,
+    features=2,
+    responses=responses,
+    priors=priors,
+    noise="diag_ou",
+    surrogates=19,
+)
+print(result.summary())
+result.peak_delay["rating"]  # Timing(value, se, status)
+result.relative_width["rating"]
+result.kernels["rating"]
+```
+
+| Argument or field | Meaning |
+| --- | --- |
+| `noise="diag_ou"` | Private noise is white plus one slowly varying process per feature, with a variance per participant and modality. `"white"` is the exact model's noise. |
+| `surrogates` | Number of phase-randomized surrogates for the coupling test of each estimated modality; 0 skips it. At least 19 are needed to reach `p = 0.05`. Every surrogate repeats the whole search. |
+| `bootstrap` | Number of parametric-bootstrap replicates for standard errors; 0 skips them. |
+| `peak_delay`, `relative_width` | A `Timing` per estimated modality. The peak delay is relative to `reference`; the relative width is the signed root of the difference of squared widths. Only these relative quantities are identified. |
+| `Timing.status` | `"established"` only when the coupling test was run and passed and none of that modality's response parameters rests on a bound. When the reference's response is estimated too, its test must also pass and its parameters must be off their bounds. Otherwise `"untested"`, `"at bound"` or `"not established (...)"`, and the standard error is conditional on a coupling that was not shown. |
+| `at_bounds`, `nonfinite`, `notes` | Parameters resting on a bound, rejected non-finite objective evaluations, and conditions that limit the estimate. |
+| `WhittleEstimator(data, ...).fit(other)` | Compiles once for datasets with identical participants, features and sample times. `exact_map(result)` continues to the exact MAP from the estimate. |
+
+Each modality's samples must lie on a regular grid within a run, and the slowest sampling interval must be a whole multiple of every other one (1 s with 2 s, not 2 s with 3 s). Every modality must be present in every run. Missing samples are simply absent. Responses are shared across participants.
+
+**What the validation showed.** All figures are from simulations with 12 participants and 500 s per run, 20 datasets per condition unless stated.
+
+| Condition | Result |
+| --- | --- |
+| Complete data, eight conditions (160 datasets) | No wrong optimum, no parameter at a bound. Where the exact MAP was also computed (100 datasets), every estimate lay within 1.13 standard errors of it. |
+| Accuracy on complete data | Peak delay: bias at most 0.03 s, standard deviation 0.04 to 0.10 s. Relative width: bias at most 0.06, standard deviation 0.05 to 0.20. The largest values are for a one-feature modality. |
+| 90% intervals on complete data, pooled | Covered the truth 88% (peak delay) and 91% (width) of the time from the Hessian, 91% and 90% from the bootstrap. Single conditions ranged from 75% to 100%. |
+| Coupling test on uncoupled data, 19 surrogates | 15 of 270 datasets reached `p <= 0.05` (5.6%) across near-unit-root noise, white noise, a 30% missing block, mixed missingness and two sampling rates. |
+| Coupling test on coupled data | The smallest attainable p-value in 43 of 43 tests. |
+| Time for search and standard errors, one laptop process | 3 to 8 s for two modalities, 60 s with missing samples, 64 to 82 s for three modalities at two rates. The coupling test took 35 to 120 s for two modalities and 28 to 43 minutes for three. |
+
+**Missing blocks are the weak point.** A contiguous block of missing samples biases the relative width upward and makes the Hessian standard errors too small. `whittle_estimate` warns whenever samples are missing.
+
+| Missing block | Width bias | Width error relative to the exact MAP | Width 90% coverage, Hessian / bootstrap |
+| --- | --- | --- | --- |
+| 15% | +0.06 | 2.4 times | 65% / 75% |
+| 30% | +0.16 | 4.0 times | 30% / 75% |
+| 50% | +0.48 | 5.5 times | 10% / 40% |
+
+Peak delays are much less affected (error 1.1 times the exact MAP's at 15% and 30%, 1.6 times at 50%), but their intervals still under-cover (65% to 85%). At a 50% block, 1 of 20 datasets ended in a wrong optimum with inflated loadings and a wide response. With missing blocks, use bootstrap standard errors, treat widths as unreliable, and prefer the exact MAP when it is affordable.
+
+**Not established by these runs.** Calibration of the coupling test with three or more modalities, more than two factors, a one-feature modality or sampling intervals that are not multiples of each other; power below 5% shared variance; the cost of `exact_map` at realistic sizes; and behaviour on empirical recordings, where the method has not been validated. A test that does not reject is not evidence of no coupling. The method does not choose the number of factors.
+
 The scan locates a basin; it is not itself a timing estimate. It needs modalities that are measurably coupled within participants. When it finds no reliable delay, `lag_init="scan"` warns and leaves the configured lags and bounds unchanged, and a `LagScan` reports `reliable=False` with the reasons.
 
 The evidence is mixed and should set expectations. On synthetic recordings with large relative delays the scan turned silent wrong-optimum fits into correct ones. On the one empirical recording tested (five participants, one 8-minute film, 2 s sampling; brain parcels, facial action units and emotion ratings) it found no reliable delay for any pair of modalities, and ordinary fits reached the same lag from starts 12 s apart, so the scan was neither usable nor needed there. In that recording the fitted brain lag also changed with the number of factors (about 1.2 s after the face and rating streams at two, 6.9 s at four) while the objective differed by under 1% across lags from 0 to 12 s: report such lags with their sensitivity to model settings.
@@ -319,6 +375,7 @@ The `Response` bounds truncate and renormalize the corresponding GP filter prior
 | Calibrate a new participant | `calibrate(data, reference=...)` | MAP `calibrate(...)` or supported joint `calibrate_posterior(...)` |
 | Decode each participant independently | Select R donor source for prediction | `transform(data, times=...)` for MAP; `condition_participants(...)` for supported posterior updates |
 | Draw a joint latent trajectory | Not available | `sample_latent(...)`; request all correlated query times in one call |
+| Estimate shared response timing quickly | `timing_report` after `fit` | `whittle_estimate(data, ...)`, a frequency-domain approximation with a coupling test ([details](#fast-frequency-domain-estimation-of-gp-response-timing)) |
 | Report relative response timing | `timing_report(reference=None)` | `timing_report(reference=None)`; MAP fits can add model-based (Laplace) lag standard errors with `uncertainty="laplace"`, which are too narrow under misspecification and exclude widths ([details](#model-based-standard-errors-for-gp-lags)) |
 | Inspect response curves | `kernel(...)`, `plot_kernels(...)` | Consult fitted parameters and posterior summaries; R inspection methods are not shared GP methods |
 

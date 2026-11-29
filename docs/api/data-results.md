@@ -226,6 +226,126 @@ ParticipantCalibration.transform(
 
 Independently transform this participant on new stimulus runs.
 
+## WhittleResult
+
+`from multimodalsrm.bayesian import WhittleResult` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L180)
+
+```python
+WhittleResult(
+    kernels,
+    parameters,
+    covariance,
+    peak_delay,
+    relative_width,
+    reference,
+    scan,
+    at_bounds,
+    noise,
+    loadings,
+    keys,
+    objective,
+    evaluations,
+    nonfinite,
+    hessian,
+    x,
+    seconds=dict(),
+    coupling=dict(),
+    bootstrap=dict(),
+    notes=list(),
+)
+```
+
+
+| Field | Type | Default |
+| --- | --- | --- |
+| `kernels` | `dict` | `required` |
+| `parameters` | `dict` | `required` |
+| `covariance` | `np.ndarray` | `required` |
+| `peak_delay` | `dict` | `required` |
+| `relative_width` | `dict` | `required` |
+| `reference` | `str` | `required` |
+| `scan` | `dict` | `required` |
+| `at_bounds` | `list` | `required` |
+| `noise` | `dict` | `required` |
+| `loadings` | `np.ndarray` | `required` |
+| `keys` | `list` | `required` |
+| `objective` | `float` | `required` |
+| `evaluations` | `int` | `required` |
+| `nonfinite` | `int` | `required` |
+| `hessian` | `dict` | `required` |
+| `x` | `np.ndarray` | `required` |
+| `seconds` | `dict` | `dict() (new per instance)` |
+| `coupling` | `dict` | `dict() (new per instance)` |
+| `bootstrap` | `dict` | `dict() (new per instance)` |
+| `notes` | `list` | `list() (new per instance)` |
+
+Estimate returned by `whittle_estimate`.
+
+Attributes
+----------
+kernels : dict
+    Modality to fitted response kernel.
+parameters : dict
+    `(modality, parameter)` to `(value, standard error)` for free response
+    parameters. `covariance` holds their joint covariance in the same order.
+peak_delay, relative_width : dict
+    Estimated modality to `Timing`, relative to `reference`. The relative
+    width is the signed root of the difference of squared widths.
+coupling : dict
+    Estimated modality to the surrogate test: `p`, `z`, the surrogates'
+    objectives and lags.
+at_bounds : list of str
+    Response and noise parameters resting on a bound.
+noise : dict
+    Modality to fitted noise components, medians over participants.
+loadings : ndarray
+    One row per entry of `keys` (participant, modality, feature).
+nonfinite : int
+    Objective evaluations that were not finite and were rejected.
+notes : list of str
+    Conditions that limit how far the estimate can be trusted.
+
+### WhittleResult.summary
+
+```python
+WhittleResult.summary()
+```
+
+## Timing
+
+`from multimodalsrm.bayesian import Timing` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L148)
+
+```python
+Timing(value, se, status="untested", se_bootstrap=None)
+```
+
+
+| Field | Type | Default |
+| --- | --- | --- |
+| `value` | `float` | `required` |
+| `se` | `float` | `required` |
+| `status` | `str` | `"untested"` |
+| `se_bootstrap` | `float &#124; None` | `None` |
+
+One relative timing quantity with its standard error and status.
+
+`status` is `"established"` only when the modality's coupling test was
+run and passed and none of its response parameters rests on a bound.
+Otherwise it is `"untested"`, `"at bound"` or `"not established (...)"`
+and the standard error is conditional on a coupling that was not shown.
+
+### Timing.established
+
+`Timing.established` (property)
+
+### Timing.interval
+
+```python
+Timing.interval(level=0.9)
+```
+
+Normal interval from the bootstrap standard error when present, else the Hessian's.
+
 ## CrossValidationResult
 
 `from multimodalsrm import CrossValidationResult` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/validation.py#L40)

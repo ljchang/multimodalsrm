@@ -590,3 +590,137 @@ training/calibration reference with only that participant's current batch;
 previous new-run batches are replaced. All parameter uncertainty is
 sampled jointly, and no other participant's new observations enter that
 target. Existing MAP `transform` remains a fixed-parameter operation.
+
+## whittle_estimate
+
+`from multimodalsrm.bayesian import whittle_estimate` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L844)
+
+```python
+whittle_estimate(
+    data,
+    *,
+    features,
+    responses,
+    priors,
+    noise="diag_ou",
+    length_scale=3.0,
+    reference=None,
+    surrogates=0,
+    bootstrap=0,
+    alpha=0.05,
+    random_state=0,
+    **options,
+)
+```
+
+Estimate shared response timing of the GP model in the frequency domain.
+
+A fast alternative to the exact MAP fit of `BayesianMultimodalSRM` for
+shared responses on regularly sampled data. See `WhittleEstimator` for the
+arguments, `WhittleEstimator.fit` for `surrogates`, `bootstrap` and
+`alpha`, and `WhittleResult` for what is returned.
+
+What it does not provide: absolute lags or widths, intervals with guaranteed
+coverage, reliable widths or standard errors when a block of samples is
+missing, or evidence of no coupling from a test that does not reject.
+## WhittleEstimator
+
+`from multimodalsrm.bayesian import WhittleEstimator` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L246)
+
+```python
+WhittleEstimator(
+    data,
+    *,
+    features,
+    responses,
+    priors,
+    noise="diag_ou",
+    length_scale=3.0,
+    reference=None,
+    scan_step=2.5,
+    scan_points=4,
+    response_quadrature_order=16,
+)
+```
+
+Compiled estimator for datasets that share `data`'s structure.
+
+Build once and call `fit` for each dataset with the same participants,
+modalities, features and sample times; `whittle_estimate` does both for one
+dataset. See the module documentation for the procedure.
+
+Parameters
+----------
+data : nested mapping
+    Participant to run to modality to `TimeSeries`. Each modality's samples
+    must lie on a regular grid within a run; missing samples are simply absent.
+features, responses, priors, length_scale
+    As for `BayesianMultimodalSRM`. Responses with free parameters are
+    estimated; a response that has none stays fixed.
+noise : {"diag_ou", "white"}
+    Private noise. `"diag_ou"` adds one Ornstein-Uhlenbeck process per
+    feature to white noise.
+reference : str, optional
+    Modality that timing is reported against. Defaults to the first modality
+    with a fixed response, or the first modality.
+scan_step : float
+    Largest spacing of the lag grid, in timestamp units.
+scan_points : int
+    Number of grid values for a scale parameter, spaced by ratio.
+response_quadrature_order : int
+    Quadrature order for response families without a closed form.
+
+### WhittleEstimator.simulate
+
+```python
+WhittleEstimator.simulate(v, rng, *, data=None, fine_dt=0.05)
+```
+
+One dataset drawn from the model at parameters `v` and the sample times of `data`.
+
+Generated in the time domain: a fresh Matern-3/2 latent per run passed
+through the responses, plus white and Ornstein-Uhlenbeck private noise.
+
+### WhittleEstimator.fit
+
+```python
+WhittleEstimator.fit(
+    data=None,
+    *,
+    surrogates=0,
+    bootstrap=0,
+    alpha=0.05,
+    random_state=0,
+)
+```
+
+Estimate one dataset; `data` defaults to the data the estimator was built with.
+
+Parameters
+----------
+surrogates : int
+    Phase-randomised surrogates per estimated modality for the coupling
+    test; 0 skips it. The smallest attainable p-value is
+    `1 / (surrogates + 1)`, so at least 19 are needed for `alpha=0.05`.
+    Each surrogate repeats the whole search.
+bootstrap : int
+    Parametric-bootstrap replicates for standard errors; 0 skips them.
+alpha : float
+    Level at which a coupling test establishes a modality's timing.
+random_state : int
+    Seed of the start, the surrogates and the bootstrap.
+
+### WhittleEstimator.exact_map
+
+```python
+WhittleEstimator.exact_map(result, data=None)
+```
+
+Maximise the exact posterior density from a frequency-domain estimate.
+
+The exact model has white private noise only, so this is the package's
+exact MAP reached from `result`, not a refinement under `"diag_ou"`.
+Its cost grows with the cube of a run's observations per participant
+group. Returns the fitted kernels, the exact objective, the parameter
+vector and the evaluation counts. `data` may be omitted only for the
+result of this estimator's latest `fit`.

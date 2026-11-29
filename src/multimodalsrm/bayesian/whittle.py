@@ -1,0 +1,882 @@
+"""Fast frequency-domain estimation of shared response timing for the GP model.
+
+``whittle_estimate`` takes what ``BayesianMultimodalSRM`` takes and maximises
+the coherent debiased Whittle posterior density of
+:mod:`multimodalsrm.bayesian.whittle_likelihood` instead of the exact one. The
+cost grows linearly with the number of samples.
+
+Procedure
+    1. Every series is multiplied by a Tukey window that tapers 10% at each end.
+       Without it, slowly varying private noise leaks across frequencies and
+       biases the response width.
+    2. From the package's data-based start, each estimated response's timing
+       parameter (its lag if free, otherwise its first free scale) is held at
+       grid values across its bounds while everything else is fitted.
+    3. Every parameter is released from the best grid fit; the lowest objective
+       over the scans is the estimate.
+    4. Standard errors come from the inverse Hessian, with the rotation of
+       factors held fixed, and by the delta method for peak delays and widths.
+       ``bootstrap`` adds parametric-bootstrap standard errors.
+    5. ``surrogates`` tests each estimated modality's coupling to the others:
+       its Fourier coefficients, minus the fitted mean, get one random phase per
+       frequency, steps 2 and 3 are repeated, and the p-value is the rank of the
+       real objective. The test uses the untapered likelihood.
+
+A shared latent identifies only relative timing: peak delays are reported
+relative to a reference modality, and widths as the signed root of the
+difference of squared widths.
+"""
+
+import time
+import warnings
+from dataclasses import dataclass, field
+
+import numpy as np
+from scipy.optimize import minimize
+from scipy.stats import norm
+
+from ..data import TimeSeries
+from ..kernels import Gaussian, Identity
+from ..lags import peak_delay
+from ._backend import runtime
+from .whittle_likelihood import NOISE, CoherentWhittle
+
+TAPER = 0.2
+SCALE_LIKE = ("scale", "peak_scale", "decay", "width")
+OPTIMIZER = dict(maxiter=3000, ftol=1e-12, gtol=1e-6, maxcor=50, maxls=40)
+BOUND_TOLERANCE = 1e-3
+MISSING_NOTE = (
+    "samples are missing: the inverse-Hessian standard errors are too small and a missing "
+    "block biases response widths upward; use bootstrap standard errors and treat widths "
+    "with caution"
+)
+
+
+def _spread(kernel):
+    """Temporal spread of a response: standard deviation of its absolute value as a density."""
+    if isinstance(kernel, Identity):
+        return 0.0
+    t = np.linspace(*kernel.support, 8193)
+    h = np.abs(kernel.evaluate(t))
+    mean = np.sum(t * h) / np.sum(h)
+    return float(np.sqrt(np.sum((t - mean) ** 2 * h) / np.sum(h)))
+
+
+def _matern32(rng, t, length_scale, count):
+    """Unit-variance Matern-3/2 paths on a regular grid through their two-state Markov form."""
+    rate = np.sqrt(3.0) / length_scale
+    dt = t[1] - t[0]
+    A = np.exp(-rate * dt) * np.array([[1 + rate * dt, dt], [-(rate**2) * dt, 1 - rate * dt]])
+    P = np.diag([1.0, rate**2])
+    L = np.linalg.cholesky(P - A @ P @ A.T + 1e-14 * np.eye(2))
+    state = rng.normal(size=(count, 2)) * np.sqrt(np.diag(P))
+    out = np.empty((len(t), count))
+    innovations = rng.normal(size=(len(t), count, 2))
+    for i in range(len(t)):
+        out[i] = state[:, 0]
+        state = state @ A.T + innovations[i] @ L.T
+    return out
+
+
+def _respond(kernel, latent, grid, times):
+    """The latent passed through a response and read at ``times``, by quadrature on ``grid``."""
+    columns = range(latent.shape[1])
+    if isinstance(kernel, Identity):
+        return np.stack([np.interp(times, grid, latent[:, j]) for j in columns], 1)
+    dt = grid[1] - grid[0]
+    lo, hi = kernel.support
+    delays = np.arange(lo, hi + dt, dt)
+    weights = kernel.evaluate(delays) * dt
+    source = times[:, None] - delays[None, :]
+    return np.stack([np.interp(source, grid, latent[:, j]) @ weights for j in columns], 1)
+
+
+def _interior(problem, x):
+    """Move parameters resting on a bound slightly inside it."""
+    x = np.array(x, float)
+    for j, (lo, hi) in enumerate(problem.bounds):
+        if np.isfinite(lo) and np.isfinite(hi):
+            x[j] = np.clip(x[j], lo + 1e-6 * (hi - lo), hi - 1e-6 * (hi - lo))
+        elif np.isfinite(lo):
+            x[j] = max(x[j], lo + 1e-10)
+        elif np.isfinite(hi):
+            x[j] = min(x[j], hi - 1e-10)
+    return x
+
+
+REJECTED = 1e300
+
+
+def _minimize(value_gradient, u0):
+    """One L-BFGS-B run. Non-finite evaluations are rejected and counted."""
+    count, bad = [0], [0]
+
+    def evaluate(u):
+        count[0] += 1
+        value, gradient = value_gradient(u)
+        value, gradient = float(value), np.asarray(gradient, float)
+        if not (np.isfinite(value) and np.isfinite(gradient).all()):
+            bad[0] += 1
+            return REJECTED, np.zeros(len(u))
+        return value, gradient
+
+    result = minimize(evaluate, u0, jac=True, method="L-BFGS-B", options=OPTIMIZER)
+    objective = float(result.fun)
+    return dict(
+        u=result.x,
+        objective=objective,
+        evaluations=count[0],
+        nonfinite=bad[0],
+        # A rejected evaluation has a zero gradient, so a search can stop on one.
+        failed=not np.isfinite(objective) or objective >= REJECTED,
+    )
+
+
+def _count(value, name):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+    return int(value)
+
+
+def _replicates(value, name):
+    if _count(value, name) == 1:
+        raise ValueError(f"{name} must be 0 or at least 2")
+    return int(value)
+
+
+@dataclass
+class Timing:
+    """One relative timing quantity with its standard error and status.
+
+    ``status`` is ``"established"`` only when the modality's coupling test was
+    run and passed and none of its response parameters rests on a bound.
+    Otherwise it is ``"untested"``, ``"at bound"`` or ``"not established (...)"``
+    and the standard error is conditional on a coupling that was not shown.
+    """
+
+    value: float
+    se: float
+    status: str = "untested"
+    se_bootstrap: float | None = None
+
+    @property
+    def established(self):
+        return self.status == "established"
+
+    def interval(self, level=0.90):
+        """Normal interval from the bootstrap standard error when present, else the Hessian's."""
+        se = self.se if self.se_bootstrap is None else self.se_bootstrap
+        half = norm.ppf(0.5 + level / 2) * se
+        return self.value - half, self.value + half
+
+    def __str__(self):
+        se = self.se if self.se_bootstrap is None else self.se_bootstrap
+        if self.established:
+            return f"{self.value:.3f} (SE {se:.3f})"
+        return f"[{self.value:.3f}] {self.status}; SE {se:.3f} is conditional on coupling"
+
+
+@dataclass
+class WhittleResult:
+    """Estimate returned by ``whittle_estimate``.
+
+    Attributes
+    ----------
+    kernels : dict
+        Modality to fitted response kernel.
+    parameters : dict
+        ``(modality, parameter)`` to ``(value, standard error)`` for free response
+        parameters. ``covariance`` holds their joint covariance in the same order.
+    peak_delay, relative_width : dict
+        Estimated modality to ``Timing``, relative to ``reference``. The relative
+        width is the signed root of the difference of squared widths.
+    coupling : dict
+        Estimated modality to the surrogate test: ``p``, ``z``, the surrogates'
+        objectives and lags.
+    at_bounds : list of str
+        Response and noise parameters resting on a bound.
+    noise : dict
+        Modality to fitted noise components, medians over participants.
+    loadings : ndarray
+        One row per entry of ``keys`` (participant, modality, feature).
+    nonfinite : int
+        Objective evaluations that were not finite and were rejected.
+    notes : list of str
+        Conditions that limit how far the estimate can be trusted.
+    """
+
+    kernels: dict
+    parameters: dict
+    covariance: np.ndarray
+    peak_delay: dict
+    relative_width: dict
+    reference: str
+    scan: dict
+    at_bounds: list
+    noise: dict
+    loadings: np.ndarray
+    keys: list
+    objective: float
+    evaluations: int
+    nonfinite: int
+    hessian: dict
+    x: np.ndarray
+    seconds: dict = field(default_factory=dict)
+    coupling: dict = field(default_factory=dict)
+    bootstrap: dict = field(default_factory=dict)
+    notes: list = field(default_factory=list)
+
+    def summary(self):
+        lines = [
+            f"objective {self.objective:.2f}; reference modality {self.reference}; "
+            f"{self.seconds['total']:.1f} s"
+        ]
+        for m in self.peak_delay:
+            test = self.coupling.get(m)
+            tested = f"p = {test['p']:.3f} ({test['surrogates']} surrogates)" if test else "not run"
+            lines.append(f"{m}: coupling test {tested}")
+            lines.append(f"  peak delay     {self.peak_delay[m]}")
+            lines.append(f"  relative width {self.relative_width[m]}")
+        if self.at_bounds:
+            lines.append("at bounds: " + ", ".join(self.at_bounds))
+        lines += [f"note: {note}" for note in self.notes]
+        return "\n".join(lines)
+
+
+class WhittleEstimator:
+    """Compiled estimator for datasets that share ``data``'s structure.
+
+    Build once and call ``fit`` for each dataset with the same participants,
+    modalities, features and sample times; ``whittle_estimate`` does both for one
+    dataset. See the module documentation for the procedure.
+
+    Parameters
+    ----------
+    data : nested mapping
+        Participant to run to modality to ``TimeSeries``. Each modality's samples
+        must lie on a regular grid within a run; missing samples are simply absent.
+    features, responses, priors, length_scale
+        As for ``BayesianMultimodalSRM``. Responses with free parameters are
+        estimated; a response that has none stays fixed.
+    noise : {"diag_ou", "white"}
+        Private noise. ``"diag_ou"`` adds one Ornstein-Uhlenbeck process per
+        feature to white noise.
+    reference : str, optional
+        Modality that timing is reported against. Defaults to the first modality
+        with a fixed response, or the first modality.
+    scan_step : float
+        Largest spacing of the lag grid, in timestamp units.
+    scan_points : int
+        Number of grid values for a scale parameter, spaced by ratio.
+    response_quadrature_order : int
+        Quadrature order for response families without a closed form.
+    """
+
+    def __init__(
+        self,
+        data,
+        *,
+        features,
+        responses,
+        priors,
+        noise="diag_ou",
+        length_scale=3.0,
+        reference=None,
+        scan_step=2.5,
+        scan_points=4,
+        response_quadrature_order=16,
+    ):
+        if noise not in NOISE:
+            raise ValueError(f"noise must be one of {NOISE}")
+        if not np.isfinite(scan_step) or scan_step <= 0:
+            raise ValueError("scan_step must be positive")
+        if _count(scan_points, "scan_points") < 2:
+            raise ValueError("scan_points must be at least 2")
+        self._spec = dict(
+            features=features,
+            responses=responses,
+            priors=priors,
+            length_scale=length_scale,
+            response_quadrature_order=response_quadrature_order,
+        )
+        self._data = data
+        self._fitted = None
+        self.problem = p = self._problem(data)
+        self.noise = noise
+        self.likelihood = CoherentWhittle(p, noise, taper=TAPER)
+        self._test_likelihood = None
+        self._gradient = None
+        self.free = {
+            (m, q): p.indices["filter", m, q]
+            for m, r in p.responses.items()
+            for q in r.free_parameters
+        }
+        self.estimated = [m for m, r in p.responses.items() if r.free_parameters]
+        if not self.estimated:
+            raise ValueError("no response has free parameters to estimate")
+        fixed = [m for m in p.modalities if m not in self.estimated]
+        if reference is not None and reference not in p.modalities:
+            raise ValueError("reference must name a modality")
+        self.reference = reference or (fixed[0] if fixed else p.modalities[0])
+        # The Gamma tail quantile has no second derivative in JAX.
+        self._finite_differences = any("shape" in q for _, q in self.free)
+        self.scans = {}
+        for m in self.estimated:
+            names = p.responses[m].free_parameters
+            q = "lag" if "lag" in names else next((s for s in SCALE_LIKE if s in names), None)
+            if q is None:
+                continue
+            lo, hi = p.bounds[self.free[m, q]]
+            if q == "lag":
+                count = max(3, int(np.ceil((hi - lo) / scan_step)))
+                grid = lo + (np.arange(count) + 0.5) * (hi - lo) / count
+            else:
+                steps = (np.arange(scan_points) + 0.5) / scan_points
+                grid = np.exp(np.log(lo) + steps * np.log(hi / lo))
+            self.scans[m, q] = grid
+
+    # ---- pieces --------------------------------------------------------------------------
+    def _problem(self, data):
+        """The package's own problem (parameter vector, priors, transforms) for ``data``."""
+        from .model import BayesianMultimodalSRM
+        from .persistence import _prepare
+
+        spec = self._spec
+        closed_form = all(
+            type(r.initial_kernel()) in (Identity, Gaussian) for r in spec["responses"].values()
+        )
+        model = BayesianMultimodalSRM(
+            features=spec["features"],
+            anchor=None,
+            factor_anchors=None,
+            responses=spec["responses"],
+            priors=spec["priors"],
+            length_scale=spec["length_scale"],
+            inference="map",
+            linear_algebra="grouped",
+            response_quadrature_order=None if closed_form else spec["response_quadrature_order"],
+            max_observations=np.iinfo(np.int64).max,
+            random_state=0,
+        )
+        model._config()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return _prepare(model, data)[1]
+
+    def _untapered(self):
+        if self._test_likelihood is None:
+            self._test_likelihood = CoherentWhittle(self.problem, self.noise, taper=0.0)
+        return self._test_likelihood
+
+    def _solve(self, lik, d, u0, pin=None):
+        _, jnp, _, _ = runtime()
+        if pin is None:
+            return _minimize(lambda u: lik.value_gradient(jnp.asarray(u), d), u0)
+        function = lik.pinned_value_gradient(pin[0])
+        values = jnp.asarray(np.asarray(pin[1], float))
+        return _minimize(lambda u: function(jnp.asarray(u), values, d), u0)
+
+    def _search(self, lik, d, x0):
+        """Pinned scans and releases. Returns the best released run, the scans and all runs."""
+        p = self.problem
+        runs, profiles, best = [], {}, None
+        start = np.concatenate([p.to_unconstrained(_interior(p, x0)), lik.start_extras()])
+        if not self.scans:
+            best = self._solve(lik, d, start)
+            runs.append(best)
+        for (m, q), grid in self.scans.items():
+            index = self.free[m, q]
+            pinned = [self._solve(lik, d, start, pin=([index], [value])) for value in grid]
+            k = int(np.argmin([r["objective"] for r in pinned]))
+            u = np.array(pinned[k]["u"])
+            v = lik.physical(u)
+            v[index] = grid[k]
+            u[: lik.n] = p.to_unconstrained(_interior(p, v[: lik.n]))
+            released = self._solve(lik, d, u)
+            runs += pinned + [released]
+            profiles[m, q] = dict(grid=grid.tolist(), objective=[r["objective"] for r in pinned])
+            if best is None or released["objective"] < best["objective"]:
+                best = released
+            start = best["u"]
+        return best, profiles, runs
+
+    def _hessian(self, v, d):
+        lik = self.likelihood
+        if not self._finite_differences:
+            return lik.hessian(v, d), "autodiff"
+        jax, jnp, _, _ = runtime()
+        if self._gradient is None:
+            self._gradient = jax.jit(jax.grad(lik.objective_physical))
+        v = jnp.asarray(v)
+        H = np.zeros((len(v), len(v)))
+        for i in range(len(v)):
+            h = 1e-5 * max(1.0, abs(float(v[i])))
+            upper = np.asarray(self._gradient(v.at[i].add(h), d))
+            lower = np.asarray(self._gradient(v.at[i].add(-h), d))
+            H[:, i] = (upper - lower) / (2 * h)
+        return H, "central differences"
+
+    def _rotations(self, v):
+        """Orthonormal basis of the factor rotations, which leave the objective unchanged."""
+        lik = self.likelihood
+        K, nk, vectors = lik.K, lik.nk, []
+        W = v[: nk * K].reshape(nk, K)
+        for a in range(K):
+            for b in range(a + 1, K):
+                direction = np.zeros(len(v))
+                block = np.zeros((nk, K))
+                block[:, a], block[:, b] = W[:, b], -W[:, a]
+                direction[: nk * K] = block.ravel()
+                vectors.append(direction)
+        if not vectors:
+            return None
+        # Only the directions the loadings actually span: a factor with no loadings has none.
+        basis, size, _ = np.linalg.svd(np.array(vectors).T, full_matrices=False)
+        basis = basis[:, size > 1e-10 * max(size.max(), 1e-300)]
+        return basis if basis.shape[1] else None
+
+    def _covariance(self, v, d, rtol=1e-9):
+        """Inverse-Hessian covariance of the free response parameters."""
+        H, method = self._hessian(v, d)
+        H = (H + H.T) / 2
+        Q = self._rotations(v)
+        if Q is not None:
+            H = H + (np.trace(H) / len(H)) * (Q @ Q.T)
+        values, vectors = np.linalg.eigh(H)
+        keep = values > rtol * values[-1]
+        rows = vectors[np.array(list(self.free.values()))][:, keep]
+        info = dict(method=method, dropped=int((~keep).sum()), negative=int((values < 0).sum()))
+        return (rows / values[keep]) @ rows.T, info
+
+    def _kernel(self, m, x):
+        r = self.problem.responses[m]
+        return r.initial_kernel().with_parameters(
+            **{q: float(x[self.free[m, q]]) for q in r.free_parameters}
+        )
+
+    def _derived(self, x, cov):
+        """Peak delay and relative width of each estimated modality, delta-method errors."""
+        names = list(self.free)
+
+        def quantities(xx):
+            kernels = {m: self._kernel(m, xx) for m in self.problem.modalities}
+            reference = kernels[self.reference]
+            out = []
+            for m in self.estimated:
+                d2 = _spread(kernels[m]) ** 2 - _spread(reference) ** 2
+                out += [peak_delay(kernels[m]) - peak_delay(reference), d2]
+            return np.array(out)
+
+        base = quantities(x)
+        G = np.zeros((len(base), len(names)))
+        for j, key in enumerate(names):
+            i = self.free[key]
+            lo, hi = self.problem.bounds[i]
+            h = min(1e-4 * max(1.0, abs(x[i])), 0.49 * (hi - lo))
+            a, b = min(x[i] + h, hi), max(x[i] - h, lo)
+            xa, xb = np.array(x), np.array(x)
+            xa[i], xb[i] = a, b
+            G[:, j] = (quantities(xa) - quantities(xb)) / (a - b)
+        se = np.sqrt(np.clip(np.einsum("qi,ij,qj->q", G, cov, G), 0, None))
+        # The relative width is the signed root of the difference of squared spreads. Its
+        # slope is unbounded where the spreads are equal, so its error comes from the
+        # difference's own error, and is not defined at zero.
+        indistinct = []
+        for j, m in enumerate(self.estimated):
+            d2, d2_se = base[2 * j + 1], se[2 * j + 1]
+            base[2 * j + 1] = np.sign(d2) * np.sqrt(abs(d2))
+            defined = abs(d2) > 1e-6 * d2_se
+            se[2 * j + 1] = d2_se / (2 * np.sqrt(abs(d2))) if defined else np.nan
+            if abs(d2) <= 1.96 * d2_se:
+                indistinct.append(m)
+        return base, se, indistinct
+
+    def _bounds(self, x, extras):
+        """Parameters resting on a bound, and the estimated modalities whose responses do."""
+        hits, modalities = [], set()
+        response = {i: key for key, i in self.free.items()}
+        for i, (lo, hi) in enumerate(self.problem.bounds):
+            if not (np.isfinite(lo) and np.isfinite(hi)):
+                continue
+            if min(x[i] - lo, hi - x[i]) < BOUND_TOLERANCE * (hi - lo):
+                if i in response:
+                    modalities.add(response[i][0])
+                    hits.append(f"{response[i][0]}.{response[i][1]}={x[i]:.4g}")
+                else:
+                    hits.append(f"{self.problem.names[i]}={x[i]:.4g}")
+        if "ell" in extras:
+            lo, hi = np.exp(self.likelihood.ell_lo), np.exp(self.likelihood.ell_hi)
+            for j, m in enumerate(self.problem.modalities):
+                if min(extras["ell"][j] / lo[j], hi[j] / extras["ell"][j]) < 1.02:
+                    hits.append(f"noise length scale[{m}]={extras['ell'][j]:.3g}")
+        return hits, modalities
+
+    def _noise(self, x, extras):
+        p = self.problem
+        white = np.array([x[p.indices["noise", s, m]] for s, m in p.groups])
+        out = {}
+        for j, m in enumerate(p.modalities):
+            g = self.likelihood.group_modality == j
+            out[m] = dict(white_variance=float(np.median(white[g])))
+            if "tau2" in extras:
+                out[m].update(
+                    ou_variance=float(np.median(extras["tau2"][g])),
+                    ou_length_scale=float(extras["ell"][j]),
+                )
+        return out
+
+    def _extras(self, lik, v):
+        _, jnp, _, _ = runtime()
+        return {k: np.asarray(a) for k, a in lik.extras(jnp.asarray(v[lik.n :])).items()}
+
+    def _surrogate(self, lik, d, modality, rng, offsets):
+        """Phase-randomise one modality's coefficients about its fitted mean.
+
+        One phase per frequency is shared by all its participants and features,
+        so its spectra and its own cross-spectra are kept and only its relation
+        to the other modalities is destroyed. The fitted offsets' contribution
+        (offset times the window's transform) is left in place: with a taper or a
+        mask the mean is spread over all frequencies, and scrambling it would give
+        every surrogate a component that no model can fit.
+        """
+        _, jnp, _, _ = runtime()
+        j = self.problem.modalities.index(modality)
+        out = {}
+        for run, st in lik.struct.items():
+            J = np.array(d[run]["J"])
+            nf = int(st.nf[j])
+            phase = rng.uniform(0, 2 * np.pi, nf)
+            phase[0] = 0.0
+            if st.n[j] % 2 == 0:
+                phase[-1] = np.pi * rng.integers(0, 2)
+            rows = np.flatnonzero(st.key_modality == j)
+            mean = (offsets[st.keys][:, None] * np.asarray(d[run]["window"]))[rows, :nf]
+            J[rows, :nf] = mean + (J[rows, :nf] - mean) * np.exp(1j * phase)[None, :]
+            out[run] = dict(d[run], J=jnp.asarray(J))
+        return out
+
+    def simulate(self, v, rng, *, data=None, fine_dt=0.05):
+        """One dataset drawn from the model at parameters ``v`` and the sample times of ``data``.
+
+        Generated in the time domain: a fresh Matern-3/2 latent per run passed
+        through the responses, plus white and Ornstein-Uhlenbeck private noise.
+        """
+        data = self._data if data is None else data
+        p, lik = self.problem, self.likelihood
+        K = lik.K
+        x = np.asarray(v[: lik.n])
+        extras = self._extras(lik, np.asarray(v))
+        W = x[: lik.nk * K].reshape(lik.nk, K)
+        kernels = {m: self._kernel(m, x) for m in p.modalities}
+        reach = 5.0 + max(
+            [abs(e) for k in kernels.values() if not isinstance(k, Identity) for e in k.support]
+            + [0.0]
+        )
+        rows = {}
+        for i, (s, m, _) in enumerate(p.keys):
+            rows.setdefault((s, m), []).append(i)
+        latent, out = {}, {}
+        for s, runs in data.items():
+            for run, modalities in runs.items():
+                if run not in latent:
+                    every = np.concatenate(
+                        [
+                            np.asarray(series.times)
+                            for q in data.values()
+                            for series in q.get(run, {}).values()
+                        ]
+                    )
+                    grid = np.arange(every.min() - reach, every.max() + reach, fine_dt)
+                    latent[run] = (grid, _matern32(rng, grid, float(p.gp_length_scale(x)), K))
+                for m, series in modalities.items():
+                    t = np.asarray(series.times, float)
+                    index, g, j = rows[s, m], p.groups.index((s, m)), p.modalities.index(m)
+                    offsets = x[[p.indices["offset", s, m, p.keys[i][2]] for i in index]]
+                    signal = _respond(kernels[m], latent[run][1], latent[run][0], t)
+                    values = signal @ W[index].T + offsets
+                    white = np.sqrt(x[p.indices["noise", s, m]])
+                    values = values + white * rng.normal(size=values.shape)
+                    if "tau2" in extras:
+                        rho = np.exp(-np.diff(t) / extras["ell"][j])
+                        e = np.empty_like(values)
+                        e[0] = rng.normal(size=len(index))
+                        for i in range(1, len(t)):
+                            innovation = rng.normal(size=len(index))
+                            e[i] = rho[i - 1] * e[i - 1] + np.sqrt(1 - rho[i - 1] ** 2) * innovation
+                        values = values + np.sqrt(extras["tau2"][g]) * e
+                    out.setdefault(s, {}).setdefault(run, {})[m] = TimeSeries(values, t)
+        return out
+
+    def _bootstrap(self, data, u, replicates, seed):
+        """Parametric bootstrap: simulated datasets, each refitted from the estimate."""
+        lik = self.likelihood
+        v = lik.physical(u)
+        rng = np.random.default_rng([seed, 11])
+        zero = np.zeros((len(self.free), len(self.free)))
+        draws, nonfinite = [], 0
+        for _ in range(replicates):
+            simulated = self.simulate(v, rng, data=data)
+            fit = self._solve(lik, lik.data_for(self._problem(simulated)), u)
+            nonfinite += fit["nonfinite"]
+            xb = lik.physical(fit["u"])[: lik.n]
+            free = [xb[i] for i in self.free.values()]
+            if not fit["failed"]:
+                draws.append(np.concatenate([free, self._derived(xb, zero)[0]]))
+        return np.array(draws), nonfinite
+
+    # ---- the procedure -------------------------------------------------------------------
+    def fit(self, data=None, *, surrogates=0, bootstrap=0, alpha=0.05, random_state=0):
+        """Estimate one dataset; ``data`` defaults to the data the estimator was built with.
+
+        Parameters
+        ----------
+        surrogates : int
+            Phase-randomised surrogates per estimated modality for the coupling
+            test; 0 skips it. The smallest attainable p-value is
+            ``1 / (surrogates + 1)``, so at least 19 are needed for ``alpha=0.05``.
+            Each surrogate repeats the whole search.
+        bootstrap : int
+            Parametric-bootstrap replicates for standard errors; 0 skips them.
+        alpha : float
+            Level at which a coupling test establishes a modality's timing.
+        random_state : int
+            Seed of the start, the surrogates and the bootstrap.
+        """
+        _, jnp, _, _ = runtime()
+        from .fitting import initial_points
+
+        surrogates = _replicates(surrogates, "surrogates")
+        bootstrap = _replicates(bootstrap, "bootstrap")
+        seed = _count(random_state, "random_state")
+        if not 0 < alpha < 1:
+            raise ValueError("alpha must lie strictly between 0 and 1")
+        started = time.perf_counter()
+        lik, p = self.likelihood, self.problem
+        if data is None:
+            data, problem, d = self._data, p, lik.data
+        else:
+            problem = self._problem(data)
+            d = lik.data_for(problem)
+        x0 = initial_points(problem, 1, seed)[0]
+        best, profiles, runs = self._search(lik, d, x0)
+        searched = time.perf_counter()
+        v = lik.physical(best["u"])
+        x = v[: lik.n]
+        extras = self._extras(lik, v)
+        names = list(self.free)
+        cov, info = self._covariance(v, d)
+        se = np.sqrt(np.clip(np.diag(cov), 0, None))
+        values, derived_se, indistinct = self._derived(x, cov)
+        at_bounds, bounded = self._bounds(x, extras)
+        notes = []
+        if lik.missing:
+            notes.append(MISSING_NOTE)
+            warnings.warn(MISSING_NOTE, UserWarning, stacklevel=2)
+        if info["negative"] or info["dropped"]:
+            notes.append(
+                "the Hessian is not positive definite at the estimate; standard errors are "
+                "unreliable"
+            )
+        if info["negative"]:
+            # Not a minimum: an error computed from the remaining directions would be too small.
+            se = np.full(len(se), np.nan)
+            derived_se = np.full(len(derived_se), np.nan)
+        for m in indistinct:
+            notes.append(
+                f"{m}: the spread is not distinguishable from the reference's, where the "
+                "relative width's standard error is unreliable"
+            )
+        if best["failed"]:
+            notes.append("the search ended on a non-finite objective; the estimate is unusable")
+        result = WhittleResult(
+            kernels={m: self._kernel(m, x) for m in p.modalities},
+            parameters={k: (float(x[self.free[k]]), float(se[i])) for i, k in enumerate(names)},
+            covariance=cov,
+            peak_delay={},
+            relative_width={},
+            reference=self.reference,
+            scan={
+                k: dict(
+                    grid=s["grid"],
+                    objective=(np.array(s["objective"]) - best["objective"]).tolist(),
+                )
+                for k, s in profiles.items()
+            },
+            at_bounds=at_bounds,
+            noise=self._noise(x, extras),
+            loadings=x[: lik.nk * lik.K].reshape(lik.nk, lik.K),
+            keys=list(p.keys),
+            objective=best["objective"],
+            evaluations=sum(r["evaluations"] for r in runs),
+            nonfinite=sum(r["nonfinite"] for r in runs),
+            hessian=info,
+            x=v,
+            notes=notes,
+        )
+        measured = time.perf_counter()
+        spread = np.full(len(names) + 2 * len(self.estimated), np.nan)
+        if bootstrap:
+            draws, bad = self._bootstrap(data, best["u"], bootstrap, seed)
+            if len(draws) >= 2:
+                spread = draws.std(axis=0, ddof=1)
+            if len(draws) < bootstrap:
+                result.notes.append(
+                    f"{bootstrap - len(draws)} of {bootstrap} bootstrap refits ended on a "
+                    "non-finite objective and were left out"
+                )
+            result.bootstrap = dict(
+                replicates=bootstrap,
+                used=len(draws),
+                nonfinite=bad,
+                se={k: float(spread[i]) for i, k in enumerate(names)},
+                mean={
+                    k: float(draws[:, i].mean()) if len(draws) else float("nan")
+                    for i, k in enumerate(names)
+                },
+            )
+        resampled = time.perf_counter()
+        if surrogates:
+            test = self._untapered()
+            dt = test.data_for(problem)
+            real, _, extra = self._search(test, dt, x0)
+            xt = test.physical(real["u"])[: test.n]
+            offsets = np.asarray(p.arrays(jnp.asarray(xt))[1])
+            for m in self.estimated:
+                rng = np.random.default_rng([seed, 7, p.modalities.index(m)])
+                fits = [
+                    self._search(test, self._surrogate(test, dt, m, rng, offsets), x0)
+                    for _ in range(surrogates)
+                ]
+                # A surrogate whose search failed would count as worse than the data.
+                unusable = sum(f[0]["failed"] for f in fits)
+                fits = [f for f in fits if not f[0]["failed"]]
+                if unusable:
+                    result.notes.append(
+                        f"{m}: {unusable} of {surrogates} surrogate searches ended on a "
+                        "non-finite objective and were left out"
+                    )
+                objectives = np.array([f[0]["objective"] for f in fits])
+                index = self.free.get((m, "lag"))
+                scatter = objectives.std() if len(fits) else 0.0
+                every = [r for f in fits for r in f[2]] + list(extra)
+                result.coupling[m] = dict(
+                    p=float((1 + np.sum(objectives <= real["objective"])) / (len(fits) + 1)),
+                    z=float((real["objective"] - objectives.mean()) / scatter)
+                    if scatter
+                    else np.nan,
+                    surrogates=len(fits),
+                    objective=real["objective"],
+                    objectives=objectives.tolist(),
+                    lags=None
+                    if index is None
+                    else [float(test.physical(f[0]["u"])[index]) for f in fits],
+                    nonfinite=sum(r["nonfinite"] for r in every),
+                    evaluations=sum(r["evaluations"] for r in every),
+                )
+        for j, m in enumerate(self.estimated):
+            # Timing is relative to the reference, so an estimated reference must pass too.
+            tested = [m] + [r for r in (self.reference,) if r in self.estimated and r != m]
+            failed = [q for q in tested if q in result.coupling and result.coupling[q]["p"] > alpha]
+            if bounded.intersection(tested):
+                status = "at bound"
+            elif m not in result.coupling:
+                status = "untested"
+            elif failed:
+                p_value = result.coupling[failed[0]]["p"]
+                status = f"not established ({failed[0]} coupling test p = {p_value:.2f})"
+            else:
+                status = "established"
+            extra_se = spread[len(names) + 2 * j :][:2] if bootstrap else (None, None)
+            for k, target in enumerate((result.peak_delay, result.relative_width)):
+                target[m] = Timing(
+                    float(values[2 * j + k]),
+                    float(derived_se[2 * j + k]),
+                    status,
+                    None if extra_se[k] is None else float(extra_se[k]),
+                )
+        self._fitted = (result, problem)
+        finished = time.perf_counter()
+        result.seconds = dict(
+            search=searched - started,
+            hessian=measured - searched,
+            bootstrap=resampled - measured,
+            coupling=finished - resampled,
+            total=finished - started,
+        )
+        return result
+
+    def exact_map(self, result, data=None):
+        """Maximise the exact posterior density from a frequency-domain estimate.
+
+        The exact model has white private noise only, so this is the package's
+        exact MAP reached from ``result``, not a refinement under ``"diag_ou"``.
+        Its cost grows with the cube of a run's observations per participant
+        group. Returns the fitted kernels, the exact objective, the parameter
+        vector and the evaluation counts. ``data`` may be omitted only for the
+        result of this estimator's latest ``fit``.
+        """
+        jax, jnp, _, _ = runtime()
+        if data is not None:
+            problem = self._problem(data)
+        elif self._fitted is not None and self._fitted[0] is result:
+            problem = self._fitted[1]
+        else:
+            raise ValueError(
+                "pass the data this result was fitted to: it is not the latest result of this "
+                "estimator's fit"
+            )
+        n = self.likelihood.n
+        value_gradient = jax.jit(
+            jax.value_and_grad(lambda u: problem.objective(problem.from_unconstrained(u)[0]))
+        )
+        start = problem.to_unconstrained(_interior(problem, result.x[:n]))
+        fit = _minimize(lambda u: value_gradient(jnp.asarray(u)), start)
+        x = np.asarray(problem.from_unconstrained(jnp.asarray(fit["u"]))[0])
+        return dict(
+            kernels={m: self._kernel(m, x) for m in problem.modalities},
+            objective=fit["objective"],
+            x=x,
+            evaluations=fit["evaluations"],
+            nonfinite=fit["nonfinite"],
+        )
+
+
+def whittle_estimate(
+    data,
+    *,
+    features,
+    responses,
+    priors,
+    noise="diag_ou",
+    length_scale=3.0,
+    reference=None,
+    surrogates=0,
+    bootstrap=0,
+    alpha=0.05,
+    random_state=0,
+    **options,
+):
+    """Estimate shared response timing of the GP model in the frequency domain.
+
+    A fast alternative to the exact MAP fit of ``BayesianMultimodalSRM`` for
+    shared responses on regularly sampled data. See ``WhittleEstimator`` for the
+    arguments, ``WhittleEstimator.fit`` for ``surrogates``, ``bootstrap`` and
+    ``alpha``, and ``WhittleResult`` for what is returned.
+
+    What it does not provide: absolute lags or widths, intervals with guaranteed
+    coverage, reliable widths or standard errors when a block of samples is
+    missing, or evidence of no coupling from a test that does not reject.
+    """
+    estimator = WhittleEstimator(
+        data,
+        features=features,
+        responses=responses,
+        priors=priors,
+        noise=noise,
+        length_scale=length_scale,
+        reference=reference,
+        **options,
+    )
+    return estimator.fit(
+        surrogates=surrogates, bootstrap=bootstrap, alpha=alpha, random_state=random_state
+    )
