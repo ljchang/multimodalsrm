@@ -560,6 +560,7 @@ class WhittleEstimator:
 
         Generated in the time domain: a fresh Matern-3/2 latent per run passed
         through the responses, plus white and Ornstein-Uhlenbeck private noise.
+        Samples masked in ``data`` are masked in the result.
         """
         data = self._data if data is None else data
         p, lik = self.problem, self.likelihood
@@ -604,7 +605,14 @@ class WhittleEstimator:
                             innovation = rng.normal(size=len(index))
                             e[i] = rho[i - 1] * e[i - 1] + np.sqrt(1 - rho[i - 1] ** 2) * innovation
                         values = values + np.sqrt(extras["tau2"][g]) * e
-                    out.setdefault(s, {}).setdefault(run, {})[m] = TimeSeries(values, t)
+                    # Keep the recording's layout: its feature columns and its mask, so a
+                    # replicate has the same missing samples as the data.
+                    columns = [p.keys[i][2] for i in index]
+                    full = np.zeros(np.asarray(series.values).shape)
+                    full[:, columns] = values
+                    out.setdefault(s, {}).setdefault(run, {})[m] = TimeSeries(
+                        full, t, np.asarray(series.mask, bool)
+                    )
         return out
 
     def _bootstrap(self, data, u, replicates, seed):

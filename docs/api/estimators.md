@@ -593,7 +593,7 @@ target. Existing MAP `transform` remains a fixed-parameter operation.
 
 ## whittle_estimate
 
-`from multimodalsrm.bayesian import whittle_estimate` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L844)
+`from multimodalsrm.bayesian import whittle_estimate` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L852)
 
 ```python
 whittle_estimate(
@@ -680,6 +680,7 @@ One dataset drawn from the model at parameters `v` and the sample times of `data
 
 Generated in the time domain: a fresh Matern-3/2 latent per run passed
 through the responses, plus white and Ornstein-Uhlenbeck private noise.
+Samples masked in `data` are masked in the result.
 
 ### WhittleEstimator.fit
 

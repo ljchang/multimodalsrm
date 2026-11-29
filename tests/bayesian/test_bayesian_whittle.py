@@ -345,6 +345,25 @@ def test_mixed_rate_gamma_with_coloured_noise_model_and_bootstrap():
     assert high - low == pytest.approx(2 * 1.6448536 * delay.se_bootstrap)
 
 
+def test_bootstrap_replicates_keep_masked_samples():
+    design = gaussian_design()
+    data = simulate(design, 3, participants=3, duration=80.0)
+    series = data["s0"]["run"]["fast"]
+    mask = np.ones(series.values.shape, bool)
+    mask[10:20, 1] = False  # one feature missing for a stretch
+    mask[40:45, :] = False  # every feature missing for a stretch
+    mask[:3, :] = False  # and at the start of the run
+    data["s0"]["run"]["fast"] = TimeSeries(series.values, series.times, mask)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        estimator = WhittleEstimator(data, noise="white", **spec(design))
+        result = estimator.fit(bootstrap=2)
+    replicate = estimator.simulate(result.x, np.random.default_rng(0))
+    assert np.array_equal(replicate["s0"]["run"]["fast"].mask, mask)
+    assert replicate["s0"]["run"]["fast"].values.shape == series.values.shape
+    assert result.bootstrap["used"] == 2 and result.peak_delay["slow"].se_bootstrap > 0
+
+
 def test_fit_rejects_data_with_another_structure(gaussian):
     design, data, estimator, _ = gaussian
     keep = np.ones(200, bool)
