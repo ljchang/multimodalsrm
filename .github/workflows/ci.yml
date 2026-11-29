@@ -80,7 +80,7 @@ jobs:
           for wheel in dist/*.whl; do python -m pip install "${wheel}[test]"; done
           python -m pip check
           python -I -m pytest -q tests/infrastructure/test_package.py
-          python scripts/run_model_tests.py core --jobs 2
+          python scripts/run_model_tests.py core --jobs 3
           python -I examples/r_quickstart.py
           python -I examples/r_frequency_domain.py
 
