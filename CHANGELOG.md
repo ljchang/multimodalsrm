@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Constant features that escaped detection.** A feature was treated as
+  constant only when its computed standard deviation was at most machine epsilon
+  (`2.2e-16`). A column holding one repeated value usually misses that: the mean
+  carries rounding error, so the deviation comes out near `1e-15` (for example
+  `1.1e-15` for 200 samples of `0.3`). Such a feature was then standardized by
+  that deviation, which turned rounding noise into a unit-variance signal that
+  received loadings in the fit, and scaled any new data for the feature by about
+  `1e15`. Of six constant values tried (`0.3`, `0.7`, `1.1`, `-2.3`, `5.123`,
+  `0.1`), only `0.1` was flagged. A feature now also counts as constant when its
+  largest and smallest observed values are equal, in both `MultimodalSRM` and
+  `BayesianMultimodalSRM` preprocessing. That test is exact, so a feature that
+  varies by any amount is kept. Fits without constant features are
+  unchanged.
+
 ### Added
 
 - **`whittle_estimate`: fast frequency-domain estimation of shared response timing
@@ -33,6 +49,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   samples are missing and offers bootstrap standard errors. Validated on
   simulations only. Returns `WhittleResult`; `WhittleEstimator` compiles once for
   repeated datasets and `exact_map` continues to the exact MAP.
+
+- **`MultimodalSRM.factor_report()`.** Reports how much of each modality every
+  fitted factor explains, to show whether a factor is shared across modalities or
+  carried by one of them. It works on the fitted signal (latent passed through the
+  response, times loadings), because loading sizes are not comparable across
+  modalities whose responses have different gain. The result holds per-factor
+  explained variance for each modality and participant, each factor's split
+  across modalities, and, with one shared latent, a `specificity` range that does
+  not depend on the rotation of the factors. On one recording of facial action
+  units and ratings with three factors, two factors could be rotated to be about
+  90% ratings; after smoothing the action units by 3 s two factors were close to
+  evenly split. These are training-fit descriptions, not held-out prediction.
 
 - **Warning and diagnostic for `MultimodalSRM` fits that stop at response bounds.**
   A response parameter resting at a bound no longer moves, so it passes the

@@ -82,3 +82,20 @@ def normalize_data(data):
                 counts[key] = count
                 out[subject][run][modality] = series
     return out
+
+
+def constant_features(values, mask, scale):
+    """Features whose observed values do not vary.
+
+    A column holding one repeated value seldom has a computed standard
+    deviation of exactly zero: the mean carries rounding error, so the
+    deviation comes out near ``1e-15`` rather than zero, and dividing by it
+    would turn rounding noise into a unit-variance feature. Constancy is
+    therefore tested on the values themselves, whose largest and smallest
+    observed entries are equal exactly when the feature is constant. No
+    tolerance is involved, so a feature that varies by any amount is kept.
+    A deviation at or below machine epsilon also counts, as before.
+    """
+    highest = np.where(mask, values, -np.inf).max(axis=0)
+    lowest = np.where(mask, values, np.inf).min(axis=0)
+    return (highest == lowest) | (scale <= np.finfo(float).eps)
