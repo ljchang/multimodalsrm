@@ -191,6 +191,7 @@ The coupling test, at `p <= 0.05` with 40 surrogates (nominal rate 4.9%):
 | --- | --- |
 | Uncoupled, two modalities | 131 of 2,400 (5.5%) |
 | Uncoupled, one-feature modality | 9 of 200 (4.5%) |
+| Uncoupled, estimated response started at a 3 s lag | 12 of 300 (4.0%) |
 | Coupled, 0.5% shared variance | 78 of 100 |
 | Coupled, 1% shared variance | 100 of 100 |
 | Coupled, one-feature modality with 2% shared variance | 31 of 35 |
