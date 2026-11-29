@@ -12,7 +12,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "src/multimodalsrm"
 PAGES = {
-    "estimators": ("Estimators", ["MultimodalSRM", "BayesianMultimodalSRM"]),
+    "estimators": (
+        "Estimators",
+        ["MultimodalSRM", "BayesianMultimodalSRM", "whittle_estimate", "WhittleEstimator"],
+    ),
     "responses": (
         "Responses and priors",
         [
@@ -48,6 +51,8 @@ PAGES = {
             "GaussianMixtureSeries",
             "TrajectorySamples",
             "ParticipantCalibration",
+            "WhittleResult",
+            "Timing",
             "CrossValidationResult",
             "ModelComparisonResult",
             "ModelSelectionResult",

@@ -1,0 +1,499 @@
+"""Coherent debiased Whittle likelihood of the GP model, per frequency.
+
+The exact GP likelihood factorises the covariance of every observation of a
+run. Here each series is transformed with a discrete Fourier transform and
+coefficients at different frequencies are treated as independent, which makes
+the cost linear in the number of samples. Three points keep that approximation
+honest.
+
+Debiased
+    The second moments of the coefficients are computed for the finite record,
+    window and missing samples that were actually used (the Fourier transform of
+    the model's time-domain covariance times the window's correlation), not from
+    the continuous spectrum, so windows, masks and aliasing cost no bias in the
+    moments themselves.
+
+Mixed sampling rates
+    A modality sampled every ``R`` fine-grid steps has coefficients that are
+    periodic in the frequency index: its coefficient at ``k`` is also its
+    coefficient at every alias of ``k``. Coefficients are therefore grouped into
+    alias sets, all coefficients whose index is plus or minus ``c`` modulo the
+    slowest modality's length, and a set is modelled jointly. Sets are treated
+    as independent. The slowest sampling interval must be a whole multiple of
+    every other one, so that no alias relation falls between sets. A set at
+    frequency zero or at the slowest modality's Nyquist frequency can hold both
+    real and complex coefficients; it is split into a real and a complex subset
+    that are treated as independent, which drops their covariance.
+
+Coherent
+    On a finite record the signal's expected cross-periodogram is not rank one
+    per latent factor: a response that changes within one resolution bandwidth
+    leaves a remainder that a per-frequency Gaussian reads as a new shared
+    component at every frequency, with variance proportional to the squared
+    loadings. That remainder creates a second optimum with inflated loadings and
+    a wide response. The signal moments are replaced here by their part coherent
+    with the latent's own finite-record coefficient, which removes that optimum
+    for complete data. A large block of missing samples brings it back.
+
+Private noise is white, or white plus one Ornstein-Uhlenbeck process per
+feature with a variance per participant and modality and a length scale per
+modality (``"diag_ou"``).
+"""
+
+from math import lcm
+
+import numpy as np
+
+from ._backend import runtime, temporal_values
+
+NOISE = ("white", "diag_ou")
+TAU2_PRIOR = (np.log(0.1), 3.0)
+LENGTH_SCALE_PRIOR_SD = 2.0
+GRID_TOLERANCE = 1e-6
+
+
+def tukey(fraction, n):
+    """Tukey window with ``fraction`` of its length tapered, scaled to mean square one."""
+    g = np.ones(n)
+    m = int(np.floor(fraction * n / 2))
+    if m:
+        ramp = 0.5 - 0.5 * np.cos(np.pi * (np.arange(m) + 0.5) / m)
+        g[:m], g[n - m :] = ramp, ramp[::-1]
+    return g * np.sqrt(n / np.sum(g**2))
+
+
+def _common_step(steps):
+    """Fine-grid step and the integer number of fine steps in each modality's interval."""
+    base = float(min(steps))
+    for q in range(1, 41):
+        ratios = np.asarray(steps) * q / base
+        if np.allclose(ratios, np.rint(ratios), rtol=0.0, atol=1e-6):
+            return base / q, np.rint(ratios).astype(int)
+    raise ValueError(
+        "sampling intervals need a common divisor of at least a fortieth of the shortest"
+    )
+
+
+class Run:
+    """One run: every modality's regular grid embedded in a common fine grid."""
+
+    def __init__(self, problem, run, taper):
+        system = problem.systems[run]
+        key_index, group_index, modality_index = problem._packed[run]
+        times, values = np.asarray(system.times), np.asarray(system.values)
+        keys, first = np.unique(key_index, return_index=True)
+        self.keys, self.key_group, self.key_modality = (
+            keys,
+            group_index[first],
+            modality_index[first],
+        )
+        count = len(problem.modalities)
+        starts, steps, slots = np.zeros(count), np.zeros(count), np.zeros(count, int)
+        for m in range(count):
+            t = np.unique(times[modality_index == m])
+            if len(t) < 2:
+                raise ValueError(
+                    "every modality needs at least two samples in every run; runs that lack a "
+                    "modality are not supported"
+                )
+            starts[m], steps[m] = t[0], np.min(np.diff(t))
+            slots[m] = int(round((t[-1] - t[0]) / steps[m])) + 1
+        elapsed = times - starts[modality_index]
+        column = np.rint(elapsed / steps[modality_index]).astype(int)
+        if np.any(np.abs(elapsed - column * steps[modality_index]) > GRID_TOLERANCE * steps.min()):
+            raise ValueError("each modality's samples must lie on a regular grid within a run")
+        dt0, R = _common_step(steps)
+        if np.any(R.max() % R):
+            # Alias sets are exact only when every transform length divides the others.
+            raise ValueError(
+                "the slowest sampling interval must be a whole multiple of every other interval"
+            )
+        multiple = lcm(*[int(v) for v in R])
+        N = int(np.ceil(np.max(slots * R) / multiple)) * multiple
+        n = N // R
+        # Starts are kept relative to the run's first sample. The latent's own coefficient is
+        # taken over a window that begins there, so absolute starts would tie the likelihood
+        # to the clock's origin and decorrelate data from latent as timestamps grow.
+        self.origin = float(starts.min())
+        starts = starts - self.origin
+        self.starts, self.steps, self.dt0, self.R, self.N, self.n = starts, steps, dt0, R, N, n
+        self.nf = n // 2 + 1
+        self.nf_max = int(self.nf.max())
+        rows = len(keys)
+        row = np.searchsorted(keys, key_index)
+        longest = int(n.max())
+        y, g = np.zeros((rows, longest)), np.zeros((rows, longest))
+        seen = np.zeros((rows, longest), bool)
+        y[row, column] = values
+        seen[row, column] = True
+        for i in range(rows):
+            m = self.key_modality[i]
+            g[i, : slots[m]] = tukey(taper, int(slots[m]))
+        self.missing = int(
+            sum((~seen[i, : slots[self.key_modality[i]]]).sum() for i in range(rows))
+        )
+        g = g * seen
+        self.g = g
+        # Series sharing a modality and a window (hence a mask) form one block.
+        lookup, block = {}, np.empty(rows, int)
+        for i in range(rows):
+            block[i] = lookup.setdefault((int(self.key_modality[i]), g[i].tobytes()), len(lookup))
+        self.block = block
+        B = self.B = len(lookup)
+        self.block_modality = np.array([m for m, _ in lookup])
+        self.members = [np.flatnonzero(block == b) for b in range(B)]
+        J = np.zeros((rows, self.nf_max), complex)
+        window = np.zeros((rows, self.nf_max), complex)
+        for i in range(rows):
+            m = self.key_modality[i]
+            J[i, : self.nf[m]] = np.fft.rfft((g[i] * y[i])[: n[m]]) / np.sqrt(n[m])
+            window[i, : self.nf[m]] = np.fft.rfft(g[i, : n[m]]) / np.sqrt(n[m])
+        self.J, self.window = J, window
+        # Window correlations on the fine grid, between blocks and with an all-ones window.
+        L = 2 * N
+        fine = np.zeros((B, N))
+        for b in range(B):
+            m = self.block_modality[b]
+            fine[b, :: R[m]] = g[self.members[b][0], : n[m]]
+        transformed = np.fft.fft(fine, n=L, axis=1)
+        ones = np.fft.fft(np.ones(N), n=L)
+        nb = n[self.block_modality].astype(float)
+        self.r = np.real(
+            np.fft.ifft(transformed[:, None, :] * np.conj(transformed[None, :, :]), axis=2)
+        ) / np.sqrt(nb[:, None, None] * nb[None, :, None])
+        self.r_latent = np.real(
+            np.fft.ifft(transformed * np.conj(ones)[None, :], axis=1)
+        ) / np.sqrt(nb[:, None] * N)
+        self.r_latent_own = np.real(np.fft.ifft(ones * np.conj(ones))) / N
+        tau = np.arange(L)
+        self.tau = np.where(tau < N, tau, tau - L).astype(float)
+        self.r_own, self.tau_own = [], []
+        for b in range(B):
+            m = self.block_modality[b]
+            t = np.arange(2 * n[m])
+            t = np.where(t < n[m], t, t - 2 * n[m])
+            self.tau_own.append(t.astype(float))
+            self.r_own.append(self.r[b, b, (t * R[m]) % L])
+        self.count = int(sum(n[self.key_modality]))
+        self._alias_sets()
+        pieces = {}
+        for i in range(rows):
+            pieces.setdefault((int(self.key_group[i]), int(block[i])), []).append(i)
+        classes = {}
+        for (group, b), index in pieces.items():
+            classes.setdefault((b, len(index)), []).append((group, index))
+        self.classes = [
+            (b, np.array([q for q, _ in items]), np.array([index for _, index in items]))
+            for (b, _), items in sorted(classes.items())
+        ]
+
+    def _alias_sets(self):
+        B, N = self.B, self.N
+        nb = self.n[self.block_modality]
+        shortest = int(nb.min())
+        sets = {}
+        self.element_weight = []
+        for b in range(B):
+            weight = np.ones(nb[b] // 2 + 1)
+            for j in range(nb[b] // 2 + 1):
+                residue = j % shortest
+                c = min(residue, shortest - residue) if residue else 0
+                sign = 1 if residue == c else -1
+                real = j == 0 or (nb[b] % 2 == 0 and j == nb[b] // 2)
+                if real:
+                    weight[j] = 0.5
+                # Keying on ``real`` splits an edge set into a real and a complex subset.
+                sets.setdefault((c, real), []).append((b, j, sign))
+            self.element_weight.append(weight)
+        order = sorted(sets)
+        S, E = len(order), max(len(v) for v in sets.values())
+        blk, idx = np.zeros((S, E), int), np.zeros((S, E), int)
+        sgn, present = np.ones((S, E), int), np.zeros((S, E), bool)
+        weight = np.ones(S)
+        for s, key in enumerate(order):
+            weight[s] = 0.5 if key[1] else 1.0
+            for e, (b, j, sign) in enumerate(sets[key]):
+                blk[s, e], idx[s, e], sgn[s, e], present[s, e] = b, j, sign, True
+        kappa = sgn * idx
+        length = nb[blk]
+        slower = length[:, :, None] <= length[:, None, :]
+        fast_index = np.where(slower, kappa[:, None, :], kappa[:, :, None])
+        slow_length = np.where(slower, length[:, :, None], length[:, None, :])
+        related = (kappa[:, :, None] - kappa[:, None, :]) % slow_length == 0
+        self.set_blk, self.set_idx, self.set_sgn = blk, idx, sgn
+        self.set_present, self.set_weight = present, weight
+        self.set_k = fast_index % N
+        self.set_mask = related & present[:, :, None] & present[:, None, :]
+        self.S, self.E = S, E
+        # Fine-grid frequencies that each set's coefficients alias onto.
+        aliases = N // shortest
+        c = np.array([int(kappa[s][present[s]][0] % shortest) for s in range(S)])
+        self.set_fine = (c[:, None] + shortest * np.arange(aliases)[None, :]) % N
+        self.set_member = present[:, :, None] & (
+            (self.set_fine[:, None, :] - kappa[:, :, None]) % length[:, :, None] == 0
+        )
+
+    def same_structure(self, other):
+        return (
+            self.N == other.N
+            and self.dt0 == other.dt0
+            and np.array_equal(self.R, other.R)
+            and np.array_equal(self.keys, other.keys)
+            and np.array_equal(self.g, other.g)
+            and np.array_equal(self.key_group, other.key_group)
+            and np.allclose(self.steps, other.steps, rtol=GRID_TOLERANCE, atol=0)
+            and np.all(np.abs(self.starts - other.starts) <= GRID_TOLERANCE * self.steps.min())
+        )
+
+
+class CoherentWhittle:
+    """Negative log posterior density of a ``BayesianProblem`` in the frequency domain.
+
+    Parameters are the problem's own, followed by the private-noise extras of
+    ``noise``. ``objective`` takes them in unconstrained coordinates,
+    ``objective_physical`` in physical ones.
+    """
+
+    def __init__(self, problem, noise="diag_ou", *, taper=0.2, coherent=True):
+        if noise not in NOISE:
+            raise ValueError(f"noise must be one of {NOISE}")
+        jax, _, _, _ = runtime()
+        self.problem, self.noise, self.taper, self.coherent = problem, noise, taper, coherent
+        self.K, self.M = problem.features, len(problem.modalities)
+        self.G, self.nk, self.n = len(problem.groups), len(problem.keys), len(problem.names)
+        self.rq = problem.response_quadrature
+        self.struct = {run: Run(problem, run, taper) for run in problem.systems}
+        self.data = self._data(self.struct)
+        runs = list(self.struct.values())
+        self.ell_lo = np.log(np.max([run.steps for run in runs], axis=0))
+        self.ell_hi = np.log(max(run.N * run.dt0 for run in runs) / 2) * np.ones(self.M)
+        self.group_modality = np.array([problem.modalities.index(m) for _, m in problem.groups])
+        sizes = {"white": {}, "diag_ou": {"tau2": self.G, "ell": self.M}}[noise]
+        self.slices, at = {}, 0
+        for name, size in sizes.items():
+            self.slices[name] = slice(at, at + size)
+            at += size
+        self.n_extra = at
+        self.value_gradient = jax.jit(jax.value_and_grad(self.objective))
+        self._hessian = None
+        self._pinned = {}
+
+    @property
+    def missing(self):
+        return sum(run.missing for run in self.struct.values())
+
+    @staticmethod
+    def _data(struct):
+        _, jnp, _, _ = runtime()
+        return {
+            run: dict(J=jnp.asarray(d.J), window=jnp.asarray(d.window)) for run, d in struct.items()
+        }
+
+    def data_for(self, problem):
+        """Coefficients of another dataset with this likelihood's structure."""
+        struct = {run: Run(problem, run, self.taper) for run in problem.systems}
+        if problem.names != self.problem.names or struct.keys() != self.struct.keys():
+            raise ValueError("data structure differs from the data the estimator was built with")
+        for run, d in struct.items():
+            if not self.struct[run].same_structure(d):
+                raise ValueError(
+                    "data structure differs from the data the estimator was built with"
+                )
+        return self._data(struct)
+
+    # ---- private-noise extras ------------------------------------------------------------
+    def start_extras(self):
+        e = np.zeros(self.n_extra)
+        if "tau2" in self.slices:
+            e[self.slices["tau2"]] = TAU2_PRIOR[0]
+        return e
+
+    def extras(self, e):
+        jax, jnp, _, _ = runtime()
+        out = {}
+        if "tau2" in self.slices:
+            out["tau2"] = jnp.exp(e[self.slices["tau2"]])
+            fraction = jax.nn.sigmoid(e[self.slices["ell"]])
+            out["ell"] = jnp.exp(self.ell_lo + (self.ell_hi - self.ell_lo) * fraction)
+        return out
+
+    def extra_log_prior(self, e):
+        _, jnp, _, _ = runtime()
+        if "tau2" not in self.slices:
+            return 0.0
+        return -0.5 * jnp.sum(
+            ((e[self.slices["tau2"]] - TAU2_PRIOR[0]) / TAU2_PRIOR[1]) ** 2
+        ) - 0.5 * jnp.sum((e[self.slices["ell"]] / LENGTH_SCALE_PRIOR_SD) ** 2)
+
+    # ---- signal second moments -----------------------------------------------------------
+    def _cross(self, st, x):
+        """Covariance between modalities' signals at every fine-grid separation, unit loadings."""
+        _, jnp, _, _ = runtime()
+        p = self.problem
+        tau = jnp.asarray(st.tau * st.dt0)
+        length = p.gp_length_scale(x)
+        if self.rq is None:
+            _, _, _, widths, lags = p.arrays(x)
+            shift = lags - jnp.asarray(st.starts)
+            delta = tau[None, None, :] - shift[:, None, None] + shift[None, :, None]
+            return temporal_values(delta, widths[:, None, None], widths[None, :, None], length)
+        nodes = [self.rq.nodes(x, m) for m in range(self.M)]
+        return jnp.stack(
+            [
+                jnp.stack(
+                    [
+                        self.rq.pair(
+                            tau + (st.starts[a] - st.starts[b]), nodes[a], nodes[b], length
+                        )
+                        for b in range(self.M)
+                    ]
+                )
+                for a in range(self.M)
+            ]
+        )
+
+    def expected_periodogram(self, st, x):
+        """Expected signal cross-periodogram of the blocks at every fine-grid frequency."""
+        _, jnp, _, _ = runtime()
+        bm = st.block_modality
+        c = self._cross(st, x)
+        spectrum = jnp.fft.fft(c[bm][:, bm] * jnp.asarray(st.r), axis=2)
+        return jnp.moveaxis(spectrum[:, :, 0 : 2 * st.N : 2], 2, 0)
+
+    def _latent_moments(self, st, x):
+        """Cross-moments of each block with the latent's own coefficient, and the latent's power."""
+        _, jnp, _, _ = runtime()
+        p = self.problem
+        tau = jnp.asarray(st.tau * st.dt0)
+        length = p.gp_length_scale(x)
+        bm = st.block_modality
+        if self.rq is None:
+            _, _, _, widths, lags = p.arrays(x)
+            shift = (lags - jnp.asarray(st.starts))[bm]
+            with_latent = temporal_values(
+                tau[None, :] - shift[:, None], widths[bm][:, None], jnp.zeros((1, 1)), length
+            )
+            own = temporal_values(tau, jnp.zeros(1), jnp.zeros(1), length)
+        else:
+            impulse = (jnp.zeros(1), jnp.ones(1))
+            per = [
+                self.rq.pair(tau + st.starts[m], self.rq.nodes(x, m), impulse, length)
+                for m in range(self.M)
+            ]
+            with_latent = jnp.stack([per[m] for m in bm])
+            own = self.rq.pair(tau, impulse, impulse, length)
+        cross = jnp.fft.fft(with_latent * jnp.asarray(st.r_latent), axis=1)[:, 0 : 2 * st.N : 2]
+        power = jnp.real(jnp.fft.fft(own * jnp.asarray(st.r_latent_own))[0 : 2 * st.N : 2])
+        return cross, power
+
+    def _set_moments(self, st, x):
+        """Signal second moments inside every alias set, unit loadings."""
+        _, jnp, _, _ = runtime()
+        if not self.coherent:
+            full = self.expected_periodogram(st, x)
+            return full[st.set_k, st.set_blk[:, :, None], st.set_blk[:, None, :]] * jnp.asarray(
+                st.set_mask
+            )
+        cross, power = self._latent_moments(st, x)
+        gain = (
+            cross[st.set_blk[:, :, None], st.set_fine[:, None, :]]
+            / jnp.sqrt(power[st.set_fine])[:, None, :]
+            * jnp.asarray(st.set_member)
+        )
+        return jnp.einsum("seq,sfq->sef", gain, jnp.conj(gain))
+
+    # ---- private noise -------------------------------------------------------------------
+    def _block_noise(self, st, block, groups, extras, white):
+        """Expected noise periodogram of the participants of one block, per own frequency."""
+        _, jnp, _, _ = runtime()
+        m = int(st.block_modality[block])
+        nf = int(st.nf[m])
+        correlation = jnp.asarray(st.r_own[block])
+        level = white[groups][:, None] * correlation[0] * jnp.ones((len(groups), nf))
+        if self.noise == "white":
+            return level
+        separation = np.abs(st.tau_own[block]) * st.steps[m]
+        decay = jnp.exp(-separation / extras["ell"][m])
+        spectrum = jnp.real(jnp.fft.fft(decay * correlation)[0 : 2 * nf : 2])
+        return level + extras["tau2"][groups][:, None] * spectrum[None, :]
+
+    # ---- likelihood ----------------------------------------------------------------------
+    def _run_nll(self, x, e, run, data):
+        _, jnp, _, _ = runtime()
+        p, st, K = self.problem, self.struct[run], self.K
+        loadings, offsets, white = p.arrays(x)[:3]
+        loadings = loadings.reshape(self.nk, K)[st.keys]
+        extras = self.extras(e)
+        residual = data["J"] - offsets[st.keys][:, None] * data["window"]
+        precision = jnp.zeros((st.B, st.nf_max, K, K))
+        score = jnp.zeros((st.B, st.nf_max, K), complex)
+        total = 0.0
+        for block, groups, index in st.classes:
+            nf = int(st.nf[st.block_modality[block]])
+            noise = self._block_noise(st, block, groups, extras, white)
+            w, r = loadings[index], residual[index][:, :, :nf]
+            power = jnp.sum(jnp.abs(r) ** 2, axis=1)
+            gram = jnp.einsum("pfk,pfl->pkl", w, w)
+            projected = jnp.einsum("pfk,pfj->pjk", w, r)
+            precision = precision.at[block, :nf].add(
+                (gram[:, None] / noise[:, :, None, None]).sum(0)
+            )
+            score = score.at[block, :nf].add((projected / noise[:, :, None]).sum(0))
+            per_frequency = (index.shape[1] * jnp.log(noise) + power / noise).sum(0)
+            total = total + jnp.sum(jnp.asarray(st.element_weight[block]) * per_frequency)
+        E = st.E
+        present = jnp.asarray(st.set_present)
+        D = precision[st.set_blk, st.set_idx] * present[:, :, None, None]
+        U = score[st.set_blk, st.set_idx]
+        U = jnp.where(jnp.asarray(st.set_sgn)[:, :, None] < 0, jnp.conj(U), U)
+        U = (U * present[:, :, None]).reshape(st.S, E * K)
+        moments = self._set_moments(st, x)
+        system = jnp.eye(E * K)[None] + jnp.einsum("jbc,jckl->jbkcl", moments, D).reshape(
+            st.S, E * K, E * K
+        )
+        loaded = jnp.einsum("jbc,jck->jbk", moments, U.reshape(st.S, E, K)).reshape(st.S, E * K)
+        solution = jnp.linalg.solve(system, loaded[:, :, None])[:, :, 0]
+        quadratic = -jnp.real(jnp.sum(jnp.conj(U) * solution, axis=1))
+        logdet = jnp.linalg.slogdet(system)[1]
+        return (
+            total
+            + jnp.sum(jnp.asarray(st.set_weight) * (logdet + quadratic))
+            + 0.5 * st.count * np.log(2 * np.pi)
+        )
+
+    def nll_physical(self, x, e, data):
+        return sum(self._run_nll(x, e, run, data[run]) for run in self.struct)
+
+    def objective_physical(self, v, data):
+        x, e = v[: self.n], v[self.n :]
+        return self.nll_physical(x, e, data) - self.problem.log_prior(x) - self.extra_log_prior(e)
+
+    def objective(self, u, data):
+        _, jnp, _, _ = runtime()
+        x = self.problem.from_unconstrained(u[: self.n])[0]
+        return self.objective_physical(jnp.concatenate([x, u[self.n :]]), data)
+
+    def pinned_value_gradient(self, indices):
+        """Value and gradient with the problem parameters ``indices`` held at given values."""
+        jax, jnp, _, _ = runtime()
+        key = tuple(int(i) for i in indices)
+        if key not in self._pinned:
+            index = np.array(key)
+
+            def objective(u, values, data):
+                x = self.problem.from_unconstrained(u[: self.n])[0].at[index].set(values)
+                return self.objective_physical(jnp.concatenate([x, u[self.n :]]), data)
+
+            self._pinned[key] = jax.jit(jax.value_and_grad(objective))
+        return self._pinned[key]
+
+    def hessian(self, v, data):
+        jax, jnp, _, _ = runtime()
+        if self._hessian is None:
+            self._hessian = jax.jit(jax.hessian(self.objective_physical))
+        return np.asarray(self._hessian(jnp.asarray(v), data))
+
+    def physical(self, u):
+        _, jnp, _, _ = runtime()
+        x = np.asarray(self.problem.from_unconstrained(jnp.asarray(u[: self.n]))[0])
+        return np.concatenate([x, u[self.n :]])
