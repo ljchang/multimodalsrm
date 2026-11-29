@@ -43,9 +43,10 @@ def test_recorded_durations_balance_the_shards(tmp_path):
 
 def test_recorded_durations_name_existing_files_and_are_read():
     root = Path(__file__).resolve().parents[2]
-    recorded = module.load_durations(root, "bayesian")
-    assert recorded and module.load_durations(root, "core") == {}
-    assert all((root / "tests/bayesian" / name).is_file() for name in recorded)
+    for suite in ("core", "bayesian"):
+        recorded = module.load_durations(root, suite)
+        assert recorded
+        assert all((root / "tests" / suite / name).is_file() for name in recorded)
 
 
 def test_invalid_durations_are_rejected(tmp_path):
