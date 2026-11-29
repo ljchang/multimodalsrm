@@ -23,3 +23,5 @@ local_data/
 .env
 site/
 .cache/
+.jax-cache/
+results-*.xml

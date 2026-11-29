@@ -52,6 +52,21 @@ JAX_ENABLE_X64=true OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python scripts/run_
 JAX_ENABLE_X64=true OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python scripts/run_model_tests.py bayesian --smoke
 # Complete Bayesian suite when needed:
 JAX_ENABLE_X64=true OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python scripts/run_model_tests.py bayesian
+# The same suite as eight shards at once, keeping compiled programs between runs:
+JAX_ENABLE_X64=true python scripts/run_model_tests.py bayesian --jobs 8 --jax-cache .jax-cache
 ```
+
+The complete Bayesian suite is 1,430 tests, most of whose time is JAX compilation. On an 18-core laptop:
+
+| How it is run | Wall time |
+| --- | --- |
+| One process | 17 min 37 s |
+| `--jobs 8` | 4 min 9 s |
+| `--jobs 8 --jax-cache DIR`, empty cache | 2 min 59 s |
+| `--jobs 8 --jax-cache DIR`, cache from an earlier run | 1 min 15 s |
+
+`--jobs N` runs the whole suite as `N` shards at the same time and writes one report per shard (`results-0.xml` and so on). `--jax-cache DIR` makes JAX keep every compiled program in `DIR` (about 250 MB for the complete suite); programs are stored under a hash of their contents, so the directory can be shared between shards and reused after code changes. CI does not use the cache: whether a program compiled on one runner's processor is safe to load on another's has not been checked.
+
+Shards are balanced by the seconds recorded per test file in `tests/test-durations.json`: files go, longest first, to the shard with the least time so far. A file not listed there counts as the median one, so new test files need no entry. The recorded times only need refreshing when shards drift apart; take them from the `time` attributes of a full run's `results.xml`.
 
 The runner uses Python isolated mode and pytest importlib mode. Test-only reference integrators and synthetic fixtures live under `tests/reference`; they are not installed in the wheel. Every file belongs to exactly one CI shard, and each shard must execute passing tests. Source-repository research campaigns and legacy estimators are explicitly excluded from this package.
