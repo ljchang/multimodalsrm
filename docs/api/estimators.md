@@ -593,7 +593,7 @@ target. Existing MAP `transform` remains a fixed-parameter operation.
 
 ## whittle_estimate
 
-`from multimodalsrm.bayesian import whittle_estimate` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L852)
+`from multimodalsrm.bayesian import whittle_estimate` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L930)
 
 ```python
 whittle_estimate(
@@ -609,6 +609,7 @@ whittle_estimate(
     bootstrap=0,
     alpha=0.05,
     random_state=0,
+    n_jobs=1,
     **options,
 )
 ```
@@ -625,7 +626,7 @@ coverage, reliable widths or standard errors when a block of samples is
 missing, or evidence of no coupling from a test that does not reject.
 ## WhittleEstimator
 
-`from multimodalsrm.bayesian import WhittleEstimator` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L246)
+`from multimodalsrm.bayesian import WhittleEstimator` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L282)
 
 ```python
 WhittleEstimator(
@@ -692,6 +693,7 @@ WhittleEstimator.fit(
     bootstrap=0,
     alpha=0.05,
     random_state=0,
+    n_jobs=1,
 )
 ```
 
@@ -710,6 +712,12 @@ alpha : float
     Level at which a coupling test establishes a modality's timing.
 random_state : int
     Seed of the start, the surrogates and the bootstrap.
+n_jobs : int
+    Worker processes for the surrogate searches and bootstrap refits; -1
+    uses every core. Results do not depend on it. Each worker builds and
+    compiles its own copy of the model, so it pays off when a search takes
+    longer than that. Leave it at 1 on a GPU: the workers would compete for
+    the device's memory, and a search there is fast already.
 
 ### WhittleEstimator.exact_map
 

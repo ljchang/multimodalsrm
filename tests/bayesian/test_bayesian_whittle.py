@@ -364,6 +364,35 @@ def test_bootstrap_replicates_keep_masked_samples():
     assert result.bootstrap["used"] == 2 and result.peak_delay["slow"].se_bootstrap > 0
 
 
+def test_hessian_in_blocks_equals_the_hessian_in_one_piece(gaussian, monkeypatch):
+    import multimodalsrm.bayesian.whittle_likelihood as module
+
+    _, _, estimator, result = gaussian
+    likelihood = estimator.likelihood
+    whole = np.asarray(
+        jax.hessian(likelihood.objective_physical)(jnp.asarray(result.x), likelihood.data)
+    )
+    # A block size that does not divide the number of parameters exercises the padding.
+    monkeypatch.setattr(module, "HESSIAN_CHUNK", 7)
+    assert len(result.x) % 7
+    blocks = likelihood.hessian(result.x, likelihood.data)
+    assert np.allclose(blocks, whole, rtol=1e-9, atol=1e-9 * np.abs(whole).max())
+
+
+def test_worker_processes_reproduce_the_serial_surrogates_and_bootstrap():
+    design = gaussian_design()
+    data = simulate(design, 3, participants=3, duration=80.0)
+    estimator = WhittleEstimator(data, noise="white", **spec(design))
+    serial = estimator.fit(surrogates=3, bootstrap=3)
+    parallel = estimator.fit(surrogates=3, bootstrap=3, n_jobs=2)
+    assert serial.coupling["slow"]["objectives"] == parallel.coupling["slow"]["objectives"]
+    assert serial.coupling["slow"]["lags"] == parallel.coupling["slow"]["lags"]
+    assert serial.bootstrap["se"] == parallel.bootstrap["se"]
+    assert serial.peak_delay["slow"].se_bootstrap == parallel.peak_delay["slow"].se_bootstrap
+    with pytest.raises(ValueError, match="n_jobs"):
+        estimator.fit(surrogates=3, n_jobs=0)
+
+
 def test_fit_rejects_data_with_another_structure(gaussian):
     design, data, estimator, _ = gaussian
     keep = np.ones(200, bool)

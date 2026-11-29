@@ -308,6 +308,19 @@ def test_coupling_test_with_several_runs_and_an_incomplete_participant():
     assert pair[0].coupling == pair[1].coupling
 
 
+def test_worker_processes_reproduce_the_serial_coupling_test():
+    data = simulate(2, TWO)
+    serial, parallel = (
+        estimate_responses(
+            model(TWO_RESPONSES), data, rounds=1, surrogates=6, random_state=0, n_jobs=jobs
+        ).coupling
+        for jobs in (1, 2)
+    )
+    assert serial == parallel
+    with pytest.raises(ValueError, match="n_jobs"):
+        estimate_responses(model(TWO_RESPONSES), data, n_jobs=0)
+
+
 def test_participants_without_every_modality_are_used():
     data = simulate(10, TWO, subjects=9)
     del data["s7"]["run"]["slow"]
