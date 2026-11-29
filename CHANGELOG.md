@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`n_jobs` for the coupling tests and the bootstrap.** `whittle_estimate`,
+  `WhittleEstimator.fit` and `estimate_responses` take `n_jobs`, which runs the
+  surrogate fits (and, for the GP estimator, the bootstrap refits) in that many
+  worker processes. They are independent of one another and were run in turn.
+  Phases and simulated datasets are still drawn in order in the calling process,
+  so results are identical for every `n_jobs`.
+
+### Fixed
+
+- **`whittle_estimate` standard errors needed memory proportional to the square
+  of the number of parameters times the data.** The Hessian was differentiated
+  along every parameter at once: with 3,876 parameters (27 participants, 36
+  features) that asked for 197 GB, which stopped a fit on a 24 GB GPU after the
+  search had finished and would do the same on an ordinary workstation. It is
+  now built 64 columns at a time. The result agrees with the earlier one to
+  rounding error.
+
 ## [0.3.1] — 2026-11-29
 
 ### Fixed

@@ -34,6 +34,7 @@ from scipy.optimize import minimize
 from scipy.signal.windows import tukey
 from sklearn.base import clone
 
+from ._parallel import ordered_tasks, worker_count
 from .data import TimeSeries, normalize_data
 from .kernels import Gamma, Gaussian, Identity, Kernel, Response
 from .lags import peak_delay
@@ -540,6 +541,7 @@ def estimate_responses(
     surrogates=0,
     lag_starts=5,
     random_state=None,
+    n_jobs=1,
 ):
     """Estimate shared response kernels of a ``MultimodalSRM`` in the frequency domain.
 
@@ -564,7 +566,9 @@ def estimate_responses(
     (0 skips it; 200 resolves ``p`` to 0.005). The test is calibrated in
     simulations with two modalities, two factors, one run and complete
     participants. ``lag_starts`` is the number of
-    starting lags tried across each lag's bounds.
+    starting lags tried across each lag's bounds. ``n_jobs`` runs the surrogate
+    fits in that many worker processes (-1 for every core); the result does not
+    depend on it.
 
     Returns a ``SpectralResponses``. To use the estimates, fit with
     ``MultimodalSRM(responses=result.fixed_responses(responses))``.
@@ -589,6 +593,7 @@ def estimate_responses(
             raise ValueError(
                 "rounds, noise_bands and lag_starts must be positive and surrogates nonnegative"
             )
+    worker_count(n_jobs, max(1, surrogates))
     data = normalize_data(data)
     notes = []
     present = {m for runs in data.values() for mods in runs.values() for m in mods}
@@ -660,7 +665,7 @@ def estimate_responses(
         # Later rounds fit loadings under responses estimated from these same data, which
         # favours the data over surrogates.
         coupling = _coupling(
-            first, owns, modalities, estimated, fractions, surrogates, random_state
+            first, owns, modalities, estimated, fractions, surrogates, random_state, n_jobs
         )
     gains = np.zeros(len(modalities))
     gains[problem.gain_index] = best.x[problem.n_kernel : problem.n_kernel + problem.n_gain]
@@ -705,7 +710,23 @@ def _alignment(owns, i, kernels, phases):
     return vt.T @ u.T
 
 
-def _coupling(problem, owns, modalities, estimated, fractions, surrogates, random_state):
+def _surrogate_objective(problem, owns, i, phases, starts):
+    """Best objective of one surrogate of modality ``i``; ``problem`` is left unchanged."""
+    surrogate = copy.copy(problem)
+    surrogate.parts = [copy.copy(part) for part in problem.parts]
+    runs = len(surrogate.parts) // 2
+    for d in (0, 1):
+        rotation = _alignment(owns[d], i, problem.kernels, phases[d])
+        for r in range(runs):
+            part = surrogate.parts[d * runs + r]
+            turn = np.exp(2j * np.pi * phases[1 - d][r][::TEST_STRIDE])[:, None]
+            part.weighted, part.gram = part.weighted.copy(), part.gram.copy()
+            part.weighted[i] = (part.weighted[i] * turn) @ rotation
+            part.gram[i] = rotation.T @ part.gram[i] @ rotation
+    return float(surrogate.solve(starts).fun)
+
+
+def _coupling(problem, owns, modalities, estimated, fractions, surrogates, random_state, n_jobs=1):
     """Phase-randomization test of each estimated modality's timing relation to the rest.
 
     A surrogate multiplies one modality's projected transform by an independent
@@ -735,27 +756,16 @@ def _coupling(problem, owns, modalities, estimated, fractions, surrogates, rando
     problem = copy.copy(problem)
     problem.parts = [part.thinned(TEST_STRIDE) for part in problem.parts]
     observed = problem.solve(starts).fun
-    runs = len(problem.parts) // 2
     result = {}
     for m in estimated:
         i = modalities.index(m)
-        originals = [part.weighted[i].copy() for part in problem.parts]
-        grams = [part.gram for part in problem.parts]
-        null = []
-        for _ in range(surrogates):
-            phases = [[rng.random(len(own.omega)) for own in owns[d]] for d in (0, 1)]
-            for d in (0, 1):
-                rotation = _alignment(owns[d], i, problem.kernels, phases[d])
-                for r in range(runs):
-                    part = problem.parts[d * runs + r]
-                    turn = np.exp(2j * np.pi * phases[1 - d][r][::TEST_STRIDE])[:, None]
-                    part.weighted[i] = (originals[d * runs + r] * turn) @ rotation
-                    part.gram = grams[d * runs + r].copy()
-                    part.gram[i] = rotation.T @ part.gram[i] @ rotation
-            null.append(problem.solve(starts).fun)
-        for part, original, gram in zip(problem.parts, originals, grams):
-            part.weighted[i] = original
-            part.gram = gram
+        # Phases are drawn in order here, so the test does not depend on n_jobs.
+        phases = [
+            [[rng.random(len(own.omega)) for own in owns[d]] for d in (0, 1)]
+            for _ in range(surrogates)
+        ]
+        tasks = [(problem, owns, i, drawn, starts) for drawn in phases]
+        null = ordered_tasks(_surrogate_objective, tasks, n_jobs)
         null = np.array(null)
         spread = null.std()
         result[m] = dict(

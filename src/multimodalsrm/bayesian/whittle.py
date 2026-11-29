@@ -28,6 +28,7 @@ difference of squared widths.
 """
 
 import time
+import uuid
 import warnings
 from dataclasses import dataclass, field
 
@@ -35,6 +36,7 @@ import numpy as np
 from scipy.optimize import minimize
 from scipy.stats import norm
 
+from .._parallel import ordered_tasks, worker_count
 from ..data import TimeSeries
 from ..kernels import Gaussian, Identity
 from ..lags import peak_delay
@@ -105,6 +107,40 @@ def _interior(problem, x):
 
 
 REJECTED = 1e300
+# One estimator per worker process, rebuilt when a different one is asked for.
+_WORKER = {}
+
+
+def _worker_estimator(token, spec):
+    import jax
+
+    jax.config.update("jax_enable_x64", True)
+    if token not in _WORKER:
+        _WORKER.clear()
+        _WORKER[token] = WhittleEstimator(**spec)
+    return _WORKER[token]
+
+
+def _surrogate_task(token, spec, coefficients, x0):
+    """One surrogate's full search, in a worker process."""
+    estimator = _worker_estimator(token, spec)
+    _, jnp, _, _ = runtime()
+    test = estimator._untapered()
+    base = test.data_for(estimator.problem)
+    d = {run: dict(base[run], J=jnp.asarray(J)) for run, J in coefficients.items()}
+    best, _, runs = estimator._search(test, d, np.asarray(x0))
+    return _plain(best), None, [_plain(r) for r in runs]
+
+
+def _bootstrap_task(token, spec, simulated, u):
+    """One bootstrap replicate's refit, in a worker process."""
+    estimator = _worker_estimator(token, spec)
+    lik = estimator.likelihood
+    return _plain(estimator._solve(lik, lik.data_for(estimator._problem(simulated)), np.asarray(u)))
+
+
+def _plain(fit):
+    return {k: np.asarray(v) if k == "u" else v for k, v in fit.items()}
 
 
 def _minimize(value_gradient, u0):
@@ -301,6 +337,20 @@ class WhittleEstimator:
         )
         self._data = data
         self._fitted = None
+        # What a worker process needs to rebuild this estimator.
+        self._token = uuid.uuid4().hex
+        self._init = dict(
+            data=data,
+            features=features,
+            responses=responses,
+            priors=priors,
+            noise=noise,
+            length_scale=length_scale,
+            reference=reference,
+            scan_step=scan_step,
+            scan_points=scan_points,
+            response_quadrature_order=response_quadrature_order,
+        )
         self.problem = p = self._problem(data)
         self.noise = noise
         self.likelihood = CoherentWhittle(p, noise, taper=TAPER)
@@ -615,16 +665,24 @@ class WhittleEstimator:
                     )
         return out
 
-    def _bootstrap(self, data, u, replicates, seed):
+    def _bootstrap(self, data, u, replicates, seed, n_jobs=1):
         """Parametric bootstrap: simulated datasets, each refitted from the estimate."""
         lik = self.likelihood
         v = lik.physical(u)
         rng = np.random.default_rng([seed, 11])
         zero = np.zeros((len(self.free), len(self.free)))
         draws, nonfinite = [], 0
-        for _ in range(replicates):
-            simulated = self.simulate(v, rng, data=data)
-            fit = self._solve(lik, lik.data_for(self._problem(simulated)), u)
+        if worker_count(n_jobs, replicates) > 1:
+            # Simulate in order here, so the replicates do not depend on n_jobs.
+            datasets = [self.simulate(v, rng, data=data) for _ in range(replicates)]
+            tasks = [(self._token, self._init, simulated, np.asarray(u)) for simulated in datasets]
+            fits = ordered_tasks(_bootstrap_task, tasks, n_jobs)
+        else:
+            fits = (
+                self._solve(lik, lik.data_for(self._problem(self.simulate(v, rng, data=data))), u)
+                for _ in range(replicates)
+            )
+        for fit in fits:
             nonfinite += fit["nonfinite"]
             xb = lik.physical(fit["u"])[: lik.n]
             free = [xb[i] for i in self.free.values()]
@@ -633,7 +691,7 @@ class WhittleEstimator:
         return np.array(draws), nonfinite
 
     # ---- the procedure -------------------------------------------------------------------
-    def fit(self, data=None, *, surrogates=0, bootstrap=0, alpha=0.05, random_state=0):
+    def fit(self, data=None, *, surrogates=0, bootstrap=0, alpha=0.05, random_state=0, n_jobs=1):
         """Estimate one dataset; ``data`` defaults to the data the estimator was built with.
 
         Parameters
@@ -649,6 +707,12 @@ class WhittleEstimator:
             Level at which a coupling test establishes a modality's timing.
         random_state : int
             Seed of the start, the surrogates and the bootstrap.
+        n_jobs : int
+            Worker processes for the surrogate searches and bootstrap refits; -1
+            uses every core. Results do not depend on it. Each worker builds and
+            compiles its own copy of the model, so it pays off when a search takes
+            longer than that. Leave it at 1 on a GPU: the workers would compete for
+            the device's memory, and a search there is fast already.
         """
         _, jnp, _, _ = runtime()
         from .fitting import initial_points
@@ -724,7 +788,7 @@ class WhittleEstimator:
         measured = time.perf_counter()
         spread = np.full(len(names) + 2 * len(self.estimated), np.nan)
         if bootstrap:
-            draws, bad = self._bootstrap(data, best["u"], bootstrap, seed)
+            draws, bad = self._bootstrap(data, best["u"], bootstrap, seed, n_jobs)
             if len(draws) >= 2:
                 spread = draws.std(axis=0, ddof=1)
             if len(draws) < bootstrap:
@@ -751,10 +815,24 @@ class WhittleEstimator:
             offsets = np.asarray(p.arrays(jnp.asarray(xt))[1])
             for m in self.estimated:
                 rng = np.random.default_rng([seed, 7, p.modalities.index(m)])
-                fits = [
-                    self._search(test, self._surrogate(test, dt, m, rng, offsets), x0)
-                    for _ in range(surrogates)
-                ]
+                if worker_count(n_jobs, surrogates) > 1:
+                    # Draw the phases in order here, so the test does not depend on n_jobs.
+                    drawn = [self._surrogate(test, dt, m, rng, offsets) for _ in range(surrogates)]
+                    tasks = [
+                        (
+                            self._token,
+                            self._init,
+                            {run: np.asarray(d[run]["J"]) for run in d},
+                            np.asarray(x0),
+                        )
+                        for d in drawn
+                    ]
+                    fits = ordered_tasks(_surrogate_task, tasks, n_jobs)
+                else:
+                    fits = [
+                        self._search(test, self._surrogate(test, dt, m, rng, offsets), x0)
+                        for _ in range(surrogates)
+                    ]
                 # A surrogate whose search failed would count as worse than the data.
                 unusable = sum(f[0]["failed"] for f in fits)
                 fits = [f for f in fits if not f[0]["failed"]]
@@ -862,6 +940,7 @@ def whittle_estimate(
     bootstrap=0,
     alpha=0.05,
     random_state=0,
+    n_jobs=1,
     **options,
 ):
     """Estimate shared response timing of the GP model in the frequency domain.
@@ -886,5 +965,9 @@ def whittle_estimate(
         **options,
     )
     return estimator.fit(
-        surrogates=surrogates, bootstrap=bootstrap, alpha=alpha, random_state=random_state
+        surrogates=surrogates,
+        bootstrap=bootstrap,
+        alpha=alpha,
+        random_state=random_state,
+        n_jobs=n_jobs,
     )

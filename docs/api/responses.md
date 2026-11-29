@@ -463,7 +463,7 @@ effect once the prior and the bounds are centred on it. Returns
 to merge into `BayesianPriors(filters=...)` beside any shape priors.
 ## estimate_responses
 
-`from multimodalsrm import estimate_responses` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L533)
+`from multimodalsrm import estimate_responses` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L534)
 
 ```python
 estimate_responses(
@@ -476,6 +476,7 @@ estimate_responses(
     surrogates=0,
     lag_starts=5,
     random_state=None,
+    n_jobs=1,
 )
 ```
 
@@ -502,7 +503,9 @@ phase-randomized surrogates per estimated modality for the coupling test
 (0 skips it; 200 resolves `p` to 0.005). The test is calibrated in
 simulations with two modalities, two factors, one run and complete
 participants. `lag_starts` is the number of
-starting lags tried across each lag's bounds.
+starting lags tried across each lag's bounds. `n_jobs` runs the surrogate
+fits in that many worker processes (-1 for every core); the result does not
+depend on it.
 
 Returns a `SpectralResponses`. To use the estimates, fit with
 `MultimodalSRM(responses=result.fixed_responses(responses))`.
@@ -516,7 +519,7 @@ trades them against each other: compare `peak_delay` of the result, not
 the individual parameters.
 ## SpectralResponses
 
-`from multimodalsrm import SpectralResponses` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L116)
+`from multimodalsrm import SpectralResponses` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L117)
 
 ```python
 SpectralResponses(
@@ -575,7 +578,7 @@ SpectralResponses.fixed_responses(responses)
 
 ## transfer_function
 
-`from multimodalsrm import transfer_function` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L84)
+`from multimodalsrm import transfer_function` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L85)
 
 ```python
 transfer_function(kernel, omega)

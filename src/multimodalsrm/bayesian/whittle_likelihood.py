@@ -50,6 +50,7 @@ NOISE = ("white", "diag_ou")
 TAU2_PRIOR = (np.log(0.1), 3.0)
 LENGTH_SCALE_PRIOR_SD = 2.0
 GRID_TOLERANCE = 1e-6
+HESSIAN_CHUNK = 64
 
 
 def tukey(fraction, n):
@@ -488,10 +489,35 @@ class CoherentWhittle:
         return self._pinned[key]
 
     def hessian(self, v, data):
+        """Hessian in physical coordinates, built a block of columns at a time.
+
+        Differentiating the gradient along every coordinate at once keeps one copy of
+        the gradient's intermediates per parameter: about 200 GB for 3,900 parameters
+        on 27 participants. Blocks of ``HESSIAN_CHUNK`` columns bound that.
+        """
         jax, jnp, _, _ = runtime()
         if self._hessian is None:
-            self._hessian = jax.jit(jax.hessian(self.objective_physical))
-        return np.asarray(self._hessian(jnp.asarray(v), data))
+            gradient = jax.grad(self.objective_physical)
+
+            def columns(v, data, directions):
+                def along(direction):
+                    return jax.jvp(lambda q: gradient(q, data), (v,), (direction,))[1]
+
+                return jax.vmap(along)(directions)
+
+            self._hessian = jax.jit(columns)
+        v = jnp.asarray(v)
+        n = len(v)
+        size = min(n, HESSIAN_CHUNK)
+        H = np.zeros((n, n))
+        for start in range(0, n, size):
+            stop = min(start + size, n)
+            # Every block has the same shape, so the function is compiled once.
+            directions = np.zeros((size, n))
+            directions[np.arange(stop - start), np.arange(start, stop)] = 1.0
+            block = np.asarray(self._hessian(v, data, jnp.asarray(directions)))
+            H[start:stop] = block[: stop - start]
+        return H
 
     def physical(self, u):
         _, jnp, _, _ = runtime()
