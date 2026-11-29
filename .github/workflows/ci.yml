@@ -82,6 +82,7 @@ jobs:
           python -I -m pytest -q tests/infrastructure/test_package.py
           python scripts/run_model_tests.py core --jobs 2
           python -I examples/r_quickstart.py
+          python -I examples/r_frequency_domain.py
 
   bayesian:
     name: Bayesian smoke (Linux wheel)
@@ -113,6 +114,7 @@ jobs:
           python -m pip check
           python scripts/run_model_tests.py bayesian --smoke
           python -I examples/gp_map_quickstart.py
+          python -I examples/gp_frequency_domain.py
 
   required:
     name: Required checks

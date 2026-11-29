@@ -59,6 +59,25 @@ Only the *differences* between modality delays are estimated: delaying every res
 
 Learned FIR responses are deferred. The presence of an internal kernel type does not imply it supports every inference method.
 
+## Estimating response timing in the frequency domain
+
+Fitting a model is not the only way to estimate a response. Two functions estimate **shared response timing** directly from how the modalities' signals relate across frequencies, and both report whether there is any timing relation to estimate.
+
+The idea is the same in both. A response delays and smooths the latent signal. A delay shifts every frequency's phase by an amount that grows with frequency, and smoothing attenuates high frequencies more than low ones. So one modality's response *relative to another* can be read from how the phase and amplitude of their shared signal differ from one frequency to the next.
+
+| | `estimate_responses` | `whittle_estimate` |
+| --- | --- | --- |
+| Model | R-MSRM | GP-MSRM (`multimodalsrm.bayesian`) |
+| Why use it | In `fit`, the latent penalty takes part in the response estimate: a stronger penalty shrinks the fitted difference between two modalities' widths. Here the latent is left free at every frequency, so the penalty does not enter | The exact GP likelihood factorizes a run's whole covariance, which limits it to small problems. This likelihood is written one frequency at a time and its cost grows linearly with the number of samples |
+| What it returns | A response kernel per estimated modality, relative to a fixed reference modality | Each estimated modality's peak delay and width relative to a reference, with standard errors and a status |
+| How to use the result | Fit with the responses fixed: `result.fixed_responses(responses)` | Report the timing, or continue to the exact MAP with `WhittleEstimator.exact_map` |
+
+**Only relative timing is identified.** Both need a reference modality and report the others relative to it. With Gaussian responses the data determine the lag difference and the difference of squared widths, not each width separately.
+
+**Check the coupling test before reading an estimate.** Either function will return a lag and a width even when two modalities share nothing, because noise always has some best-fitting lag. With `surrogates > 0` each estimated modality is compared with surrogate copies of itself whose phases are randomized, which keeps its spectrum and destroys any timing relation to the other modalities. A small `p` means the data fit better than the surrogates do. A large `p` means no timing relation was detected, and the estimate should not be interpreted. `whittle_estimate` labels timing "established" only when that test passes and no response parameter rests on a bound.
+
+Both are validated on simulations only, and both require responses shared across participants. Neither is the GP `linear_algebra="spectral"` backend, which is a finite-basis approximation of the same exact likelihood. The [settings guide](api-guide.md#estimating-shared-responses-in-the-frequency-domain) lists arguments, measured accuracy and limits; the [mathematics](model-mathematics.md#frequency-domain-estimation-of-responses) gives the likelihoods; the [tutorials](tutorials.md#frequency-domain-response-estimation) run both on synthetic data.
+
 ## Evaluate the claim you want to make
 
 Held-out prediction asks whether available observations predict excluded targets. Response recovery asks whether fitted filter parameters match a known generating mechanism. Convergence asks whether numerical optimization or sampling adequately explored the intended target. These require different evidence.

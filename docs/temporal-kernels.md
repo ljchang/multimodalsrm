@@ -119,6 +119,10 @@ print(lag_only.free_parameters)  # ('lag',)
 
 The spectral GP path supports its own restricted Identity/Gaussian approximation. This table does not override inference restrictions on noise, anchors, baselines or learned GP timescales; see [capabilities](capabilities.md) and [SCR examples](scr-responses.md).
 
+### Responses in the frequency domain
+
+Every response also has a transfer function, its Fourier transform: the factor by which it scales and shifts each frequency of the latent. A lag turns the phase by an amount proportional to frequency, and a wider response attenuates high frequencies more. `transfer_function(kernel, omega)` returns it for any family, in closed form for Identity, Gaussian and Gamma and by numerical integration otherwise. [`estimate_responses`](concepts.md#estimating-response-timing-in-the-frequency-domain) estimates response parameters from these phase and amplitude differences between modalities.
+
 ## The latent GP kernel: Matérn-3/2
 
 The GP model has one implemented latent covariance family:

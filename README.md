@@ -15,6 +15,8 @@ Shared response models for observations measured across people, modalities and n
 
 Both use named native-time observations, masks and missing streams. They preserve explicit information boundaries for held-out prediction. Learned FIR responses are deferred. Legacy neighborhood, graph, mixture and reference estimators are not exported by this package. See the [capability and backend matrix](docs/capabilities.md) before choosing a workflow.
 
+Two functions estimate shared **response timing** in the frequency domain, each with a test of whether any timing relation is detectable: `estimate_responses` for R-MSRM, where the latent penalty then takes no part in the estimate, and `multimodalsrm.bayesian.whittle_estimate` for GP-MSRM, whose cost grows linearly with the number of samples. Both are validated on simulations only. See [how they work](docs/concepts.md#estimating-response-timing-in-the-frequency-domain) and the [examples](docs/tutorials.md#frequency-domain-response-estimation).
+
 `Response(BatemanSCR(...))` models skin-conductance streams across R and supported GP workflows. See the [SCR guide](docs/scr-responses.md) and [shared R/GP example](examples/scr_quickstart.py). Version 0.2.0 removed `BachSCR`; reproduce Bach models and archives in a 0.1.0 environment ([migration](docs/migration.md#skin-conductance-responses)).
 
 ## Install
@@ -38,6 +40,7 @@ python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e .
 python examples/r_quickstart.py
+python examples/r_frequency_domain.py  # response timing from estimate_responses
 ```
 
 For the optional Bayesian runtime:
@@ -45,6 +48,7 @@ For the optional Bayesian runtime:
 ```sh
 python -m pip install -e '.[bayesian]'
 JAX_ENABLE_X64=true JAX_PLATFORM_NAME=cpu python examples/gp_map_quickstart.py
+JAX_ENABLE_X64=true JAX_PLATFORM_NAME=cpu python examples/gp_frequency_domain.py  # response timing from whittle_estimate
 ```
 
 The base install does not require JAX, NumPyro, ArviZ or plotting libraries. The Bayesian extra pins the runtime used by the source handoff; enabling float64 is required. Editable source installs follow the checkout; use the `v0.2.0` tag to match this release.
