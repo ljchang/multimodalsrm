@@ -258,7 +258,7 @@ class _Part:
         independent phase at every frequency lack that correlation, so chance agreement
         in the data looks like a lag: uncoupled simulations reached p <= 0.05 in 9.5% of
         400 at every frequency and 16% with a full Hann window. At every second
-        frequency the rate is 8.0% of 2,000 (nominal 4.9%); wider spacing does not lower
+        frequency the rate is 7.7% of 1,600 (nominal 4.9%); wider spacing does not lower
         it further (7.5% and 9.0% of 400 at every third and fourth), so the remainder has
         another cause that is not yet understood.
         """

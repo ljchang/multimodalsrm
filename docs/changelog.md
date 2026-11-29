@@ -29,9 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   responses are estimated on different halves of each run, because loadings
   fitted under an assumed lag otherwise carry that lag into the estimate when a
   modality is weak. With `surrogates > 0` it also tests each estimated modality's
-  timing relation to the others against phase-randomized surrogates: all 300
-  coupled simulations were detected, and 159 of 2,000 uncoupled ones reached
-  `p <= 0.05` (8.0%, nominal 4.9%). Returns `SpectralResponses`, whose
+  timing relation to the others against phase-randomized surrogates: all 600
+  coupled simulation runs were detected, and 123 of 1,600 uncoupled ones reached
+  `p <= 0.05` (7.7%, nominal 4.9%). Returns `SpectralResponses`, whose
   `fixed_responses(responses)` gives responses to fit with. Validated on
   simulations only; estimated responses must be shared across participants.
   `transfer_function(kernel, omega)` exposes each family's Fourier transform.

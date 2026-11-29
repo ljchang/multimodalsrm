@@ -172,8 +172,8 @@ Evidence so far is from simulations only:
 | One-feature modality with two or three factors, Gaussian (true width 3, lag 2) | width 3.06, lag 2.01 to 2.02; `fit` returned width 0.30 to 0.32 |
 | One-feature modality, `Gamma` (true shape 3, scale 1.5) | shape 3.1 to 3.3, scale 1.4 to 1.5; `fit` put the shape at its upper bound |
 | `DoubleGamma` sampled every 2 s, `BatemanSCR` with one feature (peak delay) | within 0.04 s of 5.00 and 0.02 s of 2.33 |
-| Coupled simulations detected at `p <= 0.05`, including a modality with 2% shared variance | 300 of 300 |
-| Uncoupled simulations reaching `p <= 0.05` | 159 of 2,000 (8.0%, nominal 4.9%) |
+| Coupled simulation runs detected at `p <= 0.05`, including a modality with 2% shared variance | 600 of 600 |
+| Uncoupled simulation runs reaching `p <= 0.05` | 123 of 1,600 (7.7%, nominal 4.9%) |
 
 The coupling test is therefore slightly liberal: treat a `p_value` near 0.05 as weak evidence. For participant-specific lags in a weak modality, `fit` with `pooling="partial"` was 10 to 30% more accurate than a frequency-domain variant, which is why that case is not offered here. On the one empirical recording tried (facial action units and continuous ratings), the test found no coupling.
 
