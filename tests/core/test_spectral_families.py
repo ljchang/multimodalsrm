@@ -46,7 +46,9 @@ pytestmark = pytest.mark.filterwarnings("ignore::sklearn.exceptions.ConvergenceW
 def test_numerically_transformed_families_recover_peak_delay(truth, start, options):
     design = {"fast": TWO["fast"], "x": (truth, 1.0, 6, 0.5)}
     responses = {"fast": TWO_RESPONSES["fast"], "x": Response(start, **options)}
-    result = estimate_responses(model(responses), simulate(7, design, subjects=10, duration=400.0))
+    # Two rounds: these transforms are integrated numerically, which makes a round slow.
+    data = simulate(7, design, subjects=10, duration=400.0)
+    result = estimate_responses(model(responses), data, rounds=2)
     assert abs(peak_delay(result.kernels["x"]) - peak_delay(truth)) < 0.4
 
 

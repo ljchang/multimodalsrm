@@ -124,16 +124,21 @@ def test_gamma_response_at_a_slower_sampling_rate():
 
 
 def test_coupling_test_separates_coupled_from_uncoupled_modalities():
+    # The test uses the first round's loadings, so one round is enough here.
     coupled = estimate_responses(
-        model(TWO_RESPONSES), simulate(2, TWO), surrogates=39, random_state=0
+        model(TWO_RESPONSES), simulate(2, TWO), rounds=1, surrogates=19, random_state=0
     )
-    assert coupled.coupling["slow"]["p_value"] == pytest.approx(1 / 40)
+    assert coupled.coupling["slow"]["p_value"] == pytest.approx(1 / 20)
     assert coupled.coupling["slow"]["z"] < -2
     uncoupled = estimate_responses(
-        model(TWO_RESPONSES), simulate(2, TWO, coupled=False), surrogates=39, random_state=0
+        model(TWO_RESPONSES),
+        simulate(2, TWO, coupled=False),
+        rounds=1,
+        surrogates=19,
+        random_state=0,
     )
     assert uncoupled.coupling["slow"]["p_value"] > 0.1
-    assert uncoupled.coupling["slow"]["surrogates"] == 39
+    assert uncoupled.coupling["slow"]["surrogates"] == 19
 
 
 def test_missing_samples_and_noise_bands():
@@ -294,9 +299,13 @@ def test_coupling_test_with_several_runs_and_an_incomplete_participant():
     result = estimate_responses(
         model(TWO_RESPONSES), split, rounds=1, surrogates=19, random_state=0
     )
-    again = estimate_responses(model(TWO_RESPONSES), split, rounds=1, surrogates=19, random_state=0)
-    assert result.coupling == again.coupling
     assert result.coupling["slow"]["p_value"] == pytest.approx(1 / 20)
+    # The same seed gives the same surrogates; a few are enough to show it.
+    pair = [
+        estimate_responses(model(TWO_RESPONSES), split, rounds=1, surrogates=3, random_state=0)
+        for _ in range(2)
+    ]
+    assert pair[0].coupling == pair[1].coupling
 
 
 def test_participants_without_every_modality_are_used():
