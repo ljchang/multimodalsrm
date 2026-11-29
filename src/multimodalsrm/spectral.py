@@ -324,7 +324,13 @@ class _Part:
         if spectrum is None:
             return _transfer(family, parameters, self.omega, template)
         omega = self.omega[:, None] + self.offsets[None, :]
-        transfer = _transfer(family, parameters, omega.ravel(), template).reshape(omega.shape)
+        # Frequencies and offsets share a grid of fractions of a bin, so neighbouring
+        # frequencies reuse most points: each distinct one is transformed once.
+        step = self.offsets[1] - self.offsets[0]
+        index, inverse = np.unique(np.rint(omega / step).astype(np.int64), return_inverse=True)
+        transfer = _transfer(family, parameters, index * step, template)[inverse].reshape(
+            omega.shape
+        )
         weight = self.kernel[None, :] * (1.0 if spectrum == "flat" else spectrum(omega))
         phase = np.exp(1j * self.offsets * self.delays[i])[None, :]
         return (weight * phase * transfer).sum(axis=1) / weight.sum(axis=1)
