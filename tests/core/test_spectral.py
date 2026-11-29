@@ -3,15 +3,12 @@ import pytest
 from numpy.testing import assert_allclose
 
 from multimodalsrm import (
-    BatemanSCR,
-    DoubleGamma,
     Gamma,
     Gaussian,
     Identity,
     MultimodalSRM,
     Response,
     TimeSeries,
-    peak_delay,
 )
 from multimodalsrm.spectral import SpectralResponses, estimate_responses, transfer_function
 
@@ -166,36 +163,6 @@ def test_modality_with_fewer_features_than_factors(factors):
     assert abs(result.kernels["eda"].lag - 2.0) < 0.45
     assert abs(result.kernels["eda"].width - 3.0) < 0.6
     assert abs(result.kernels["slow"].lag - 3.0) < 0.2
-
-
-@pytest.mark.parametrize(
-    "truth, start, options",
-    [
-        (
-            DoubleGamma(peak_scale=0.9, lag=0.5),
-            DoubleGamma(peak_scale=1.2, lag=0.0),
-            dict(
-                fixed={
-                    "peak_shape": 6.0,
-                    "undershoot_shape": 16.0,
-                    "undershoot_scale": 1.0,
-                    "undershoot_ratio": 1 / 6,
-                },
-                bounds={"lag": (-5.0, 5.0), "peak_scale": (0.4, 2.0)},
-            ),
-        ),
-        (
-            BatemanSCR(0.7, 3.0, 1.0),
-            BatemanSCR(0.7, 2.0, 0.0),
-            dict(fixed={"rise": 0.7}, bounds={"decay": (0.8, 10.0), "lag": (-5.0, 5.0)}),
-        ),
-    ],
-)
-def test_numerically_transformed_families_recover_peak_delay(truth, start, options):
-    design = {"fast": TWO["fast"], "x": (truth, 1.0, 6, 0.5)}
-    responses = {"fast": TWO_RESPONSES["fast"], "x": Response(start, **options)}
-    result = estimate_responses(model(responses), simulate(7, design, subjects=10, duration=400.0))
-    assert abs(peak_delay(result.kernels["x"]) - peak_delay(truth)) < 0.4
 
 
 @pytest.mark.parametrize("reference", [Identity(), Gaussian(1.0, 0.0)])
@@ -380,27 +347,3 @@ def test_rejects_what_it_cannot_identify():
     short = simulate(5, TWO, subjects=4, duration=20.0)
     with pytest.raises(ValueError, match="too short to cross-fit"):
         estimate_responses(model(TWO_RESPONSES), short)
-
-
-@pytest.mark.parametrize(
-    "kernel",
-    [
-        Gaussian(2.0, 1.5),
-        Gamma(4.0, 1.2, 0.5),
-        DoubleGamma(),
-    ],
-)
-def test_transfer_function_is_the_fourier_transform_up_to_scale(kernel):
-    omega = 2 * np.pi * np.linspace(0.005, 0.2, 40)
-    lo, hi = kernel.support
-    grid = np.arange(lo, hi, 0.002)
-    direct = (kernel.evaluate(grid)[None, :] * np.exp(-1j * np.outer(omega, grid))).sum(1) * 0.002
-    ratio = transfer_function(kernel, omega) / direct
-    assert_allclose(ratio, ratio[0], rtol=2e-3)
-    assert abs(ratio[0].imag) < 2e-3 * abs(ratio[0])
-
-
-def test_transfer_function_of_identity_and_bad_input():
-    assert_allclose(transfer_function(Identity(), [0.1, 1.0]), [1, 1])
-    with pytest.raises(ValueError, match="response kernel"):
-        transfer_function("gaussian", [0.1])

@@ -115,6 +115,7 @@
     "test_operator_vectorization.py": 1.3,
     "test_response_bounds.py": 0.5,
     "test_response_penalty_scaling.py": 12.1,
-    "test_spectral.py": 141.9
+    "test_spectral.py": 76.9,
+    "test_spectral_families.py": 62.7
   }
 }
