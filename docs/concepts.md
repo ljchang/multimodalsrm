@@ -70,7 +70,7 @@ The idea is the same in both. A response delays and smooths the latent signal. A
 | Model | R-MSRM | GP-MSRM (`multimodalsrm.bayesian`) |
 | Why use it | In `fit`, the latent penalty takes part in the response estimate: a stronger penalty shrinks the fitted difference between two modalities' widths. Here the latent is left free at every frequency, so the penalty does not enter | The exact GP likelihood factorizes a run's whole covariance, which limits it to small problems. This likelihood is written one frequency at a time and its cost grows linearly with the number of samples |
 | What it returns | A response kernel per estimated modality, relative to a fixed reference modality | Each estimated modality's peak delay and width relative to a reference, with standard errors and a status |
-| How to use the result | Fit with the responses fixed: `result.fixed_responses(responses)` | Report the timing, or continue to the exact MAP with `WhittleEstimator.exact_map` |
+| How to use the result | Fit with the responses fixed: `result.fixed_responses(responses)` | Report the timing, reconstruct the latent time courses with `WhittleEstimator.infer_latent`, or continue to the exact MAP with `WhittleEstimator.exact_map` |
 
 **Only relative timing is identified.** Both need a reference modality and report the others relative to it. With Gaussian responses the data determine the lag difference and the difference of squared widths, not each width separately.
 

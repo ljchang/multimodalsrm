@@ -462,6 +462,108 @@ class CoherentWhittle:
             + 0.5 * st.count * np.log(2 * np.pi)
         )
 
+    # ---- latent reconstruction ------------------------------------------------------------
+    def latent_coefficients(self, v, data, run, select=None, shrink=True):
+        """Posterior of the latent's Fourier coefficients on a run's fine grid.
+
+        The likelihood integrates the latent out; this is the conditional mean it
+        integrates over, at physical parameters ``v``. Each series' signal
+        coefficient is modelled as its loading times a gain times the latent's own
+        finite-record coefficient (the coherent approximation), so within an alias
+        set the latent coefficients have precision ``I + G^H D G`` and the mean
+        solves it against ``G^H U``, with ``D`` and ``U`` the noise-weighted Gram
+        matrix and projection of the loadings that the likelihood also forms.
+
+        ``select`` is a boolean per participant-modality group: only those series
+        are conditioned on. ``shrink=False`` drops the prior (the ``I``), which is
+        the noise-weighted projection of the data alone; coefficients the selected
+        data do not determine are then left at zero and reported.
+
+        Returns the coefficients (``N`` by ``K``, of the latent sampled at the
+        fine grid, transform divided by ``sqrt(N)``), their posterior variances,
+        and a boolean per fine frequency that is False where ``shrink=False`` met a
+        coefficient the data do not determine.
+        """
+        _, jnp, _, _ = runtime()
+        p, st, K = self.problem, self.struct[run], self.K
+        x, e = jnp.asarray(v[: self.n]), jnp.asarray(v[self.n :])
+        loadings, offsets, white = p.arrays(x)[:3]
+        loadings = np.asarray(loadings).reshape(self.nk, K)[st.keys]
+        offsets = np.asarray(offsets)
+        extras = self.extras(e)
+        residual = np.asarray(data["J"]) - offsets[st.keys][:, None] * np.asarray(data["window"])
+        precision = np.zeros((st.B, st.nf_max, K, K))
+        score = np.zeros((st.B, st.nf_max, K), complex)
+        for block, groups, index in st.classes:
+            keep = np.ones(len(groups), bool) if select is None else np.asarray(select)[groups]
+            if not keep.any():
+                continue
+            nf = int(st.nf[st.block_modality[block]])
+            noise = np.asarray(self._block_noise(st, block, groups, extras, white))[keep]
+            w, r = loadings[index[keep]], residual[index[keep]][:, :, :nf]
+            gram = np.einsum("pfk,pfl->pkl", w, w)
+            projected = np.einsum("pfk,pfj->pjk", w, r)
+            precision[block, :nf] += (gram[:, None] / noise[:, :, None, None]).sum(0)
+            score[block, :nf] += (projected / noise[:, :, None]).sum(0)
+        cross, power = (np.asarray(a) for a in self._latent_moments(st, x))
+        N = st.N
+        Z, variance = np.zeros((N, K), complex), np.zeros((N, K))
+        solved, determined = np.zeros(N, bool), np.ones(N, bool)
+        # A real and a complex subset of an edge set alias onto the same fine frequencies:
+        # the latent there is conditioned on both together.
+        merged = {}
+        for j in range(st.S):
+            merged.setdefault(tuple(st.set_fine[j]), []).append(j)
+        for fine, members in merged.items():
+            fine = np.array(fine)
+            _, first = np.unique(fine, return_index=True)
+            columns = np.sort(first)
+            fine = fine[columns]
+            rows = [(j, i) for j in members for i in np.flatnonzero(st.set_present[j])]
+            blk = np.array([st.set_blk[j, i] for j, i in rows])
+            idx = np.array([st.set_idx[j, i] for j, i in rows])
+            sgn = np.array([st.set_sgn[j, i] for j, i in rows])
+            member = np.array([st.set_member[j, i][columns] for j, i in rows])
+            level = np.sqrt(np.maximum(power[fine], 0.0))
+            safe = np.where(level > 0, level, 1.0)
+            gain = cross[blk[:, None], fine[None, :]] / safe[None, :] * member * (level > 0)
+            D = precision[blk, idx]
+            U = score[blk, idx]
+            U = np.where(sgn[:, None] < 0, np.conj(U), U)
+            Q = len(fine)
+            A = np.einsum("eq,ekl,er->qkrl", np.conj(gain), D, gain).reshape(Q * K, Q * K)
+            b = np.einsum("eq,ek->qk", np.conj(gain), U).reshape(Q * K)
+            if shrink:
+                covariance = np.linalg.inv(np.eye(Q * K) + A)
+                mean = covariance @ b
+            else:
+                values, vectors = np.linalg.eigh(A)
+                usable = values > 1e-9 * max(values.max(), 1e-300)
+                inverse = np.where(usable, 1.0 / np.where(usable, values, 1.0), 0.0)
+                covariance = (vectors * inverse) @ np.conj(vectors.T)
+                mean = covariance @ b
+                determined[fine] = usable.all()
+            Z[fine] = level[:, None] * mean.reshape(Q, K)
+            variance[fine] = power[fine][:, None] * np.real(np.diag(covariance)).reshape(Q, K)
+            solved[fine] = True
+        # The latent is real: a coefficient and its mirror are conjugates. Alias sets cover a
+        # frequency or its mirror (both at an edge set, where the two estimates are averaged).
+        mirror = (-np.arange(N)) % N
+        both = solved & solved[mirror]
+        only_mirror = ~solved & solved[mirror]
+        Z = np.where(
+            both[:, None],
+            0.5 * (Z + np.conj(Z[mirror])),
+            np.where(only_mirror[:, None], np.conj(Z[mirror]), Z),
+        )
+        variance = np.where(
+            both[:, None],
+            0.5 * (variance + variance[mirror]),
+            np.where(only_mirror[:, None], variance[mirror], variance),
+        )
+        determined = determined & determined[mirror]
+        return Z, variance, determined
+
     def nll_physical(self, x, e, data):
         return sum(self._run_nll(x, e, run, data[run]) for run in self.struct)
 
