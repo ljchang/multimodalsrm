@@ -6,7 +6,7 @@
 
 Shared response models for observations measured across people, modalities and native sampling times.
 
-**Version `0.3.1`.** This package contains the extracted R-MSRM and GP-MSRM implementations. Software checks, fit convergence, uncertainty calibration and empirical recovery are separate claims.
+**Version `0.3.2`.** This package contains the extracted R-MSRM and GP-MSRM implementations. Software checks, fit convergence, uncertainty calibration and empirical recovery are separate claims.
 
 ## Models
 
@@ -24,9 +24,9 @@ Two functions estimate shared **response timing** in the frequency domain, each 
 Python 3.12 or later is required. Install the release from PyPI:
 
 ```sh
-python -m pip install "multimodalsrm==0.3.1"
+python -m pip install "multimodalsrm==0.3.2"
 # Optional Bayesian runtime:
-python -m pip install "multimodalsrm[bayesian]==0.3.1"
+python -m pip install "multimodalsrm[bayesian]==0.3.2"
 ```
 
 Enable float64 before using the Bayesian model (`JAX_ENABLE_X64=true`). See the [installation guide](https://ljchang.github.io/multimodalsrm/getting-started/) for environment setup.
