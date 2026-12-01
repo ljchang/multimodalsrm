@@ -593,7 +593,7 @@ target. Existing MAP `transform` remains a fixed-parameter operation.
 
 ## whittle_estimate
 
-`from multimodalsrm.bayesian import whittle_estimate` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L930)
+`from multimodalsrm.bayesian import whittle_estimate` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L1049)
 
 ```python
 whittle_estimate(
@@ -718,6 +718,73 @@ n_jobs : int
     compiles its own copy of the model, so it pays off when a search takes
     longer than that. Leave it at 1 on a GPU: the workers would compete for
     the device's memory, and a search there is fast already.
+
+### WhittleEstimator.infer_latent
+
+```python
+WhittleEstimator.infer_latent(
+    result,
+    data=None,
+    *,
+    times=None,
+    participants="all",
+    modalities=None,
+    shrink=True,
+)
+```
+
+Latent time courses at a frequency-domain estimate.
+
+The estimator integrates the latent out, so `fit` does not return it.
+This reconstructs its posterior mean at the fitted loadings, responses
+and noise: a linear solve per frequency, then an inverse transform. It
+is conditional on those parameters and uses the untapered likelihood, so
+the ends of a run are not weighted down.
+
+Parameters
+----------
+result : WhittleResult
+    An estimate from this estimator.
+data : nested mapping, optional
+    The data `result` was fitted to; may be omitted only for the
+    result of this estimator's latest `fit`.
+times : array-like or mapping of run to array-like, optional
+    Where to evaluate the latent, in timestamp units. By default each
+    run's own grid at the finest sampling interval among its
+    modalities. The values are point evaluations of a band-limited
+    reconstruction: a finer grid interpolates and adds no information.
+participants : "all", "each" or a sequence of participant names
+    `"all"` gives the group latent, conditioned on every
+    participant. `"each"` gives one latent per participant,
+    conditioned on that participant's data alone. A sequence conditions
+    on those participants together (leave one out, for example). Every
+    version is in the same latent space.
+modalities : sequence of str, optional
+    Condition on these modalities only. By default all of them.
+shrink : bool
+    `True` (default) is the posterior mean, which the prior pulls
+    toward zero where the selected data say little. `False` is the
+    noise-weighted projection of the data through the loadings without
+    the prior, the analogue of a shared response model's
+    `W.T @ X`. It is unstable where the selected data barely
+    constrain a factor; frequencies they do not determine are set to
+    zero and counted in `metadata["undetermined_frequencies"]`.
+
+Returns
+-------
+dict
+    Run to `PosteriorSeriesResult` (time by factor), or participant to
+    such a dict for `participants="each"`. The latent is on the clock
+    of the model: a modality sees it delayed by its fitted response.
+    `std` is one value per factor, the posterior standard deviation
+    averaged over the run. `valid` is False outside the run.
+
+Notes
+-----
+The group latent is not the mean of the per-participant latents: each of
+those is shrunk by the prior on its own. The transform treats a run as
+periodic, so the first and last few length scales of a run also carry
+information from its other end.
 
 ### WhittleEstimator.exact_map
 

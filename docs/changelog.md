@@ -11,6 +11,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`WhittleEstimator.infer_latent` returns the latent time courses of a
+  frequency-domain estimate.** The estimator integrates the latent out, so a fit
+  returned timing, loadings and noise but no time course. The new method
+  reconstructs the latent's posterior mean at the fitted parameters: a linear
+  solve per frequency and an inverse transform, in about a second. Options:
+  `participants="all"` gives the group latent, `"each"` one latent per
+  participant conditioned on that participant's data alone, and a list of names
+  conditions on that subset; `modalities=` restricts the modalities conditioned
+  on; `times=` evaluates at any times (by default each run's grid at its finest
+  sampling interval); `shrink=False` drops the prior, giving the noise-weighted
+  projection of the data through the loadings, the analogue of a shared response
+  model's `W.T @ X`. Every version is in the same latent space. The group latent
+  is not the mean of the per-participant ones, which are each shrunk by the
+  prior on their own.
+
 - **`n_jobs` for the coupling tests and the bootstrap.** `whittle_estimate`,
   `WhittleEstimator.fit` and `estimate_responses` take `n_jobs`, which runs the
   surrogate fits (and, for the GP estimator, the bootstrap refits) in that many

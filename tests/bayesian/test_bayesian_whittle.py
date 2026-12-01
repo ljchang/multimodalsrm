@@ -315,6 +315,102 @@ def test_surrogates_keep_the_fitted_mean_under_a_mask():
     assert MISSING_NOTE in result.notes
 
 
+def generating_latent(seed, times, *, factors=2, duration=200.0):
+    """The latent that ``simulate`` drew first for this seed, at ``times``."""
+    grid = np.arange(-40.0, duration + 40.0, 0.05)
+    latent = _matern32(np.random.default_rng(seed), grid, LENGTH_SCALE, factors)
+    return np.column_stack([np.interp(times, grid, latent[:, k]) for k in range(factors)])
+
+
+def agreement(estimate, truth, inner=slice(12, -12)):
+    """Correlation per factor after the one rotation the latent space is free up to."""
+    a, b = estimate[inner], truth[inner]
+    u, _, vt = np.linalg.svd(a.T @ b)
+    rotated = a @ (u @ vt)
+    return np.array([np.corrcoef(rotated[:, k], b[:, k])[0, 1] for k in range(a.shape[1])])
+
+
+def test_infer_latent_recovers_the_generating_latent(gaussian):
+    design, data, estimator, result = gaussian
+    group = estimator.infer_latent(result, data)["run"]
+    truth = generating_latent(11, group.times)
+    assert group.values.shape == truth.shape and group.valid.all()
+    assert agreement(group.values, truth).min() > 0.85
+    assert np.all(group.std > 0) and np.all(group.std < 1) and np.ptp(group.std, axis=0).max() == 0
+    assert group.metadata["conditioned_on"]["participants"] == list(data)
+    # the same reconstruction at explicit times, between samples and outside the run
+    again = estimator.infer_latent(result, data, times=group.times)["run"]
+    assert np.allclose(again.values, group.values, atol=1e-9)
+    between = estimator.infer_latent(result, data, times={"run": group.times[:-1] + 0.5})["run"]
+    assert agreement(between.values, generating_latent(11, between.times)).min() > 0.85
+    outside = estimator.infer_latent(result, data, times=[-5.0, 10.0, 1e4])["run"]
+    assert outside.valid.tolist() == [False, True, False]
+    assert np.isnan(outside.values[0]).all() and np.isfinite(outside.values[1]).all()
+
+
+def test_infer_latent_per_participant_and_without_shrinkage(gaussian):
+    design, data, estimator, result = gaussian
+    group = estimator.infer_latent(result, data)["run"]
+    each = estimator.infer_latent(result, data, participants="each")
+    raw = estimator.infer_latent(result, data, participants="each", shrink=False)
+    assert list(each) == list(data) and all(list(runs) == ["run"] for runs in each.values())
+    truth = generating_latent(11, group.times)
+
+    def spread(series):
+        return series.values[12:-12].std(axis=0)
+
+    for s in data:
+        own, unshrunk = each[s]["run"], raw[s]["run"]
+        assert own.metadata["conditioned_on"]["participants"] == [s]
+        # one participant says less than four: a noisier, more strongly shrunk latent in the same space
+        assert np.all(spread(own) < spread(group)) and np.all(own.std > group.std)
+        assert np.all(spread(unshrunk) > spread(own)) and not unshrunk.metadata["shrink"]
+        assert unshrunk.metadata["undetermined_frequencies"] == 0
+    rotation = np.linalg.svd(group.values[12:-12].T @ truth[12:-12])
+    rotation = rotation[0] @ rotation[2]
+    own = np.mean([each[s]["run"].values for s in data], axis=0)
+    for k in range(2):
+        assert np.corrcoef((own @ rotation)[12:-12, k], truth[12:-12, k])[0, 1] > 0.75
+    # the group latent is not the mean of the separately shrunk participant latents
+    assert np.all(spread(type(group)(own, group.times, group.valid, std=group.std)) < spread(group))
+    subset = estimator.infer_latent(result, data, participants=list(data)[:2])["run"]
+    assert np.all(spread(subset) < spread(group)) and np.all(subset.std > group.std)
+    fast = estimator.infer_latent(result, data, modalities=["fast"])["run"]
+    assert fast.metadata["conditioned_on"]["modalities"] == ["fast"]
+    assert agreement(fast.values, truth).min() > 0.6
+
+
+def test_infer_latent_with_mixed_sampling_rates():
+    design = dict(
+        fast=modality(Identity(), 5, 0.35),
+        slow=modality(Gaussian(2.2, 1.0), 4, 0.40, free=GAUSSIAN, dt=2.0),
+    )
+    data = simulate(design, 21, participants=5, duration=240.0)
+    estimator = WhittleEstimator(data, noise="white", **spec(design))
+    result = estimator.fit()
+    latent = estimator.infer_latent(result)["run"]
+    assert np.allclose(np.diff(latent.times), 1.0) and len(latent.times) == 240
+    assert (
+        agreement(latent.values, generating_latent(21, latent.times, duration=240.0)).min() > 0.85
+    )
+    slow = estimator.infer_latent(result, modalities=["slow"])["run"]
+    assert np.isfinite(slow.values).all()
+    assert agreement(slow.values, generating_latent(21, slow.times, duration=240.0)).min() > 0.5
+
+
+def test_infer_latent_arguments_are_validated(gaussian):
+    design, data, estimator, result = gaussian
+    with pytest.raises(ValueError, match="participants must be"):
+        estimator.infer_latent(result, data, participants="some")
+    with pytest.raises(ValueError, match="not in the fitted data"):
+        estimator.infer_latent(result, data, participants=["nobody"])
+    with pytest.raises(ValueError, match="modalities must be among"):
+        estimator.infer_latent(result, data, modalities=["absent"])
+    estimator.fit(simulate(design, 3))
+    with pytest.raises(ValueError, match="pass the data"):
+        estimator.infer_latent(result)
+
+
 def test_one_feature_modality_with_two_factors():
     design = dict(
         fast=modality(Identity(), 5, 0.30),
