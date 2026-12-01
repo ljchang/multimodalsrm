@@ -891,6 +891,125 @@ class WhittleEstimator:
         )
         return result
 
+    def infer_latent(
+        self, result, data=None, *, times=None, participants="all", modalities=None, shrink=True
+    ):
+        """Latent time courses at a frequency-domain estimate.
+
+        The estimator integrates the latent out, so ``fit`` does not return it.
+        This reconstructs its posterior mean at the fitted loadings, responses
+        and noise: a linear solve per frequency, then an inverse transform. It
+        is conditional on those parameters and uses the untapered likelihood, so
+        the ends of a run are not weighted down.
+
+        Parameters
+        ----------
+        result : WhittleResult
+            An estimate from this estimator.
+        data : nested mapping, optional
+            The data ``result`` was fitted to; may be omitted only for the
+            result of this estimator's latest ``fit``.
+        times : array-like or mapping of run to array-like, optional
+            Where to evaluate the latent, in timestamp units. By default each
+            run's own grid at the finest sampling interval among its
+            modalities. The values are point evaluations of a band-limited
+            reconstruction: a finer grid interpolates and adds no information.
+        participants : "all", "each" or a sequence of participant names
+            ``"all"`` gives the group latent, conditioned on every
+            participant. ``"each"`` gives one latent per participant,
+            conditioned on that participant's data alone. A sequence conditions
+            on those participants together (leave one out, for example). Every
+            version is in the same latent space.
+        modalities : sequence of str, optional
+            Condition on these modalities only. By default all of them.
+        shrink : bool
+            ``True`` (default) is the posterior mean, which the prior pulls
+            toward zero where the selected data say little. ``False`` is the
+            noise-weighted projection of the data through the loadings without
+            the prior, the analogue of a shared response model's
+            ``W.T @ X``. It is unstable where the selected data barely
+            constrain a factor; frequencies they do not determine are set to
+            zero and counted in ``metadata["undetermined_frequencies"]``.
+
+        Returns
+        -------
+        dict
+            Run to ``PosteriorSeriesResult`` (time by factor), or participant to
+            such a dict for ``participants="each"``. The latent is on the clock
+            of the model: a modality sees it delayed by its fitted response.
+            ``std`` is one value per factor, the posterior standard deviation
+            averaged over the run. ``valid`` is False outside the run.
+
+        Notes
+        -----
+        The group latent is not the mean of the per-participant latents: each of
+        those is shrunk by the prior on its own. The transform treats a run as
+        periodic, so the first and last few length scales of a run also carry
+        information from its other end.
+        """
+        from ..posterior_results import PosteriorSeriesResult
+
+        if data is not None:
+            problem = self._problem(data)
+        elif self._fitted is not None and self._fitted[0] is result:
+            problem = self._fitted[1]
+        else:
+            raise ValueError(
+                "pass the data this result was fitted to: it is not the latest result of this "
+                "estimator's fit"
+            )
+        lik = self._untapered()
+        d = lik.data_for(problem)
+        p = self.problem
+        names = list(dict.fromkeys(s for s, _ in p.groups))
+        chosen = list(p.modalities) if modalities is None else list(modalities)
+        if not chosen or not set(chosen) <= set(p.modalities):
+            raise ValueError(f"modalities must be among {list(p.modalities)}")
+        if isinstance(participants, str):
+            if participants not in ("all", "each"):
+                raise ValueError('participants must be "all", "each" or a sequence of names')
+            subsets = {"all": [names]} if participants == "all" else {s: [s] for s in names}
+            subsets = {k: (v[0] if participants == "all" else v) for k, v in subsets.items()}
+        else:
+            listed = list(participants)
+            if not listed or not set(listed) <= set(names):
+                raise ValueError("participants names someone who is not in the fitted data")
+            subsets = {"all": listed}
+        v = np.asarray(result.x, float)
+
+        def series(run, who):
+            st = lik.struct[run]
+            select = np.array([s in who and m in chosen for s, m in p.groups])
+            Z, variance, determined = lik.latent_coefficients(v, d[run], run, select, shrink)
+            N = st.N
+            requested = times.get(run) if isinstance(times, dict) else times
+            grid = st.origin + st.dt0 * np.arange(N)
+            if requested is None:
+                at, values = grid, np.real(np.fft.ifft(Z, axis=0)) * np.sqrt(N)
+            else:
+                at = np.asarray(requested, float)
+                index = np.fft.fftfreq(N) * N
+                phase = np.exp(2j * np.pi * np.outer((at - st.origin) / st.dt0, index) / N)
+                values = np.real(phase @ Z) / np.sqrt(N)
+            tolerance = 1e-9 * max(1.0, abs(grid[-1]))
+            valid = (at >= grid[0] - tolerance) & (at <= grid[-1] + tolerance)
+            std = np.sqrt(np.maximum(variance.sum(0) / N, 0.0))[None, :] * np.ones_like(values)
+            values = np.where(valid[:, None], values, np.nan)
+            return PosteriorSeriesResult(
+                values,
+                at,
+                valid,
+                metadata=dict(
+                    conditioned_on=dict(participants=list(who), modalities=chosen),
+                    shrink=bool(shrink),
+                    undetermined_frequencies=int((~determined).sum()),
+                ),
+                std=std,
+            )
+
+        out = {key: {run: series(run, who) for run in lik.struct} for key, who in subsets.items()}
+        return out["all"] if "all" in out and not (participants == "each") else out
+
     def exact_map(self, result, data=None):
         """Maximise the exact posterior density from a frequency-domain estimate.
 
