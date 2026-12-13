@@ -214,6 +214,8 @@ def test_scan_initialization_reaches_a_delay_the_default_start_misses():
     provenance = model.configuration_["lag_init"]
     assert provenance["method"] == "scan" and provenance["reliable"] and provenance["applied"]
     assert set(provenance["seeded_lags"]) == set("ABC")
+    bounds = model.optimization_diagnostics_["response_bounds"]["parameters"]
+    assert bounds["B"]["lag"]["source"] == "lag_scan"
     # The constructor's responses are not modified.
     assert model.responses["B"].initial_kernel().lag == 0.0
     assert pickle.loads(pickle.dumps(model)).lag_scan_.delays == model.lag_scan_.delays

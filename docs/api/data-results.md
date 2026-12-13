@@ -376,7 +376,7 @@ Unaggregated score rows, explicit summaries, and independent fold fits.
 
 ## ModelComparisonResult
 
-`from multimodalsrm import ModelComparisonResult` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/selection.py#L25)
+`from multimodalsrm import ModelComparisonResult` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/selection.py#L26)
 
 ```python
 ModelComparisonResult(scores, predictions, errors, warnings=list())
@@ -392,7 +392,7 @@ ModelComparisonResult(scores, predictions, errors, warnings=list())
 
 ## ModelSelectionResult
 
-`from multimodalsrm import ModelSelectionResult` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/selection.py#L33)
+`from multimodalsrm import ModelSelectionResult` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/selection.py#L34)
 
 ```python
 ModelSelectionResult(
@@ -406,6 +406,8 @@ ModelSelectionResult(
     metric,
     status,
     refit_diagnostics=None,
+    at_bounds=dict(),
+    notes=(),
 )
 ```
 
@@ -422,10 +424,12 @@ ModelSelectionResult(
 | `metric` | `str` | `required` |
 | `status` | `str` | `required` |
 | `refit_diagnostics` | `dict &#124; None` | `None` |
+| `at_bounds` | `dict` | `dict() (new per instance)` |
+| `notes` | `tuple` | `()` |
 
 ## NestedCrossValidationResult
 
-`from multimodalsrm import NestedCrossValidationResult` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/selection.py#L47)
+`from multimodalsrm import NestedCrossValidationResult` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/selection.py#L50)
 
 ```python
 NestedCrossValidationResult(scores, summary, models, folds, selections, predictions)

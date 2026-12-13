@@ -1,8 +1,12 @@
+import warnings
+
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
 
+import multimodalsrm.spectral as spectral
 from multimodalsrm import (
+    DoubleGamma,
     Gamma,
     Gaussian,
     Identity,
@@ -86,6 +90,84 @@ TWO_RESPONSES = {
 }
 
 
+def test_skipped_coupling_test_marks_estimates_conditional():
+    data = simulate(2, TWO, subjects=3, duration=96.0, coupled=False)
+    with warnings.catch_warnings(record=True) as caught:
+        result = estimate_responses(model(TWO_RESPONSES), data, rounds=1, surrogates=0)
+    assert result.coupling is None and result.status == "untested"
+    assert "untested" in repr(result) and "conditional on coupling" in repr(result)
+    assert any("coupling test was not run" in note for note in result.notes)
+    assert not any("coupling" in str(w.message) for w in caught)
+
+
+def test_spectral_search_reports_exhausted_budget(monkeypatch):
+    minimize = spectral.minimize
+
+    def one_iteration(*args, **kwargs):
+        return minimize(*args, **kwargs, options={"maxiter": 1})
+
+    monkeypatch.setattr(spectral, "minimize", one_iteration)
+    data = simulate(2, TWO, subjects=3, duration=96.0)
+    result = estimate_responses(model(TWO_RESPONSES), data, rounds=1, lag_starts=1)
+    assert np.isfinite(result.objective)
+    assert result.search["stop"] == "budget" and not result.search["settled"]
+    assert result.search["unsettled"] == 1 and not result.search["failed"]
+    assert result.status == "not converged"
+    assert any("budget" in note for note in result.notes)
+
+
+def test_coupling_failed_data_search_has_no_p_value():
+    # The first difference in peak scale puts the peak beyond the undershoot.
+    # L-BFGS-B can report success with an infinite gradient at the starting value.
+    kernel = DoubleGamma(undershoot_shape=6.0 + 1e-9)
+    fixed = {p: v for p, v in kernel.parameters.items() if p != "peak_scale"}
+    responses = {**TWO_RESPONSES, "slow": Response(kernel, fixed=fixed)}
+    result = estimate_responses(
+        model(responses),
+        simulate(2, TWO, subjects=3, duration=96.0),
+        rounds=1,
+        lag_starts=1,
+        surrogates=3,
+        random_state=0,
+    )
+    test = result.coupling["slow"]
+    assert np.isnan(test["p_value"]) and np.isnan(test["z"])
+    assert test["nonfinite"] == 3 and test["surrogates"] == 0
+    assert any("undefined" in note for note in result.notes)
+    assert result.search["stop"] == "non-finite" and result.search["failed"]
+    assert result.status == "not converged"
+
+
+def test_coupling_excludes_nonfinite_surrogates(monkeypatch):
+    from scipy.optimize import OptimizeResult
+
+    # The coupling search uses plain transfer functions. Keep the kernel fit real.
+    minimize = spectral.minimize
+    objectives = iter([2.0, 1.0, 3.0, np.inf])
+
+    def endpoint(fun, x0, **kwargs):
+        if fun.__self__.spectrum is not None:
+            return minimize(fun, x0, **kwargs)
+        value = next(objectives)
+        return OptimizeResult(
+            fun=value, x=x0, jac=np.zeros_like(x0), success=np.isfinite(value), status=0
+        )
+
+    monkeypatch.setattr(spectral, "minimize", endpoint)
+    result = estimate_responses(
+        model(TWO_RESPONSES),
+        simulate(2, TWO, subjects=3, duration=96.0),
+        rounds=1,
+        lag_starts=1,
+        surrogates=3,
+        random_state=0,
+    )
+    test = result.coupling["slow"]
+    assert test["p_value"] == pytest.approx(2 / 3) and test["z"] == 0
+    assert test["surrogates"] == 2 and test["nonfinite"] == 1
+    assert any("1 of 3" in note for note in result.notes)
+
+
 def test_gaussian_lag_and_width_do_not_depend_on_the_latent_ridge():
     data = simulate(0, TWO)
     estimates = []
@@ -95,7 +177,8 @@ def test_gaussian_lag_and_width_do_not_depend_on_the_latent_ridge():
         assert not hasattr(configured, "loadings_")
         assert isinstance(result, SpectralResponses)
         assert result.reference == "fast" and result.coupling is None
-        assert len(result.history) == 3 and not result.notes
+        assert len(result.history) == 3 and result.status == "untested"
+        assert len(result.notes) == 1 and "conditional on coupling" in result.notes[0]
         estimates.append(result.kernels["slow"])
     for kernel in estimates:
         assert abs(kernel.lag - 3.0) < 0.2
@@ -128,6 +211,7 @@ def test_coupling_test_separates_coupled_from_uncoupled_modalities():
     coupled = estimate_responses(
         model(TWO_RESPONSES), simulate(2, TWO), rounds=1, surrogates=19, random_state=0
     )
+    assert coupled.status == "tested" and not coupled.notes
     assert coupled.coupling["slow"]["p_value"] == pytest.approx(1 / 20)
     assert coupled.coupling["slow"]["z"] < -2
     uncoupled = estimate_responses(
@@ -163,7 +247,7 @@ def test_modality_with_fewer_features_than_factors(factors):
     }
     data = simulate(6, design, subjects=10, duration=400.0, factors=factors)
     result = estimate_responses(model(responses, factors=factors), data)
-    assert not result.notes
+    assert len(result.notes) == 1 and "conditional on coupling" in result.notes[0]
     # Over eight seeds the one-feature lag scatters by about 0.17 around the truth.
     assert abs(result.kernels["eda"].lag - 2.0) < 0.45
     assert abs(result.kernels["eda"].width - 3.0) < 0.6
@@ -196,8 +280,6 @@ def test_coupling_test_with_two_estimated_modalities_restores_the_data():
 
 
 def test_surrogate_alignment_is_the_polar_rotation_of_the_cross_covariance():
-    import multimodalsrm.spectral as spectral
-
     rng = np.random.default_rng(0)
     kernels = [Gaussian(1.0, 0.0), Gamma(3.0, 1.5, 0.5)]
     owns, phases = [], []
@@ -229,8 +311,6 @@ def test_surrogate_alignment_is_the_polar_rotation_of_the_cross_covariance():
 
 
 def test_surrogate_alignment_keeps_the_fitted_pairing_where_the_surrogate_is_silent():
-    import multimodalsrm.spectral as spectral
-
     rng = np.random.default_rng(1)
     kernels = [Gaussian(1.0, 0.0), Gaussian(2.0, 1.0)]
     own = object.__new__(spectral._Part)
@@ -257,8 +337,6 @@ def test_latent_spectrum_is_not_fitted_without_latent_power():
 
 
 def test_coherent_direction_is_the_transfer_function_where_the_response_is_flat():
-    import multimodalsrm.spectral as spectral
-
     part = object.__new__(spectral._Part)
     part.omega = 2 * np.pi * np.arange(1, 40) / 200.0
     bins, part.kernel = spectral._window_kernel("tukey")

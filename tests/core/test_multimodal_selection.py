@@ -76,6 +76,27 @@ def expected_mean(data, runs, subject="a", modality="brain"):
     return np.where(mask, values, 0).sum(0) / mask.sum(0)
 
 
+def test_selection_reports_grid_edges_without_refitting():
+    candidates = {
+        "a": estimator(temporal_strength=None, latent_ridge=0.01, latent_timescale=4.0),
+        "b": estimator(temporal_strength=None),  # resolved defaults 0.1 and 2.0
+    }
+    options = dict(data=native_data(2), targets={"a": ["brain"]}, refit=False)
+    result = mm.select_model(candidates, **options)
+    assert result.status == "ok"
+    ridge, timescale = ("lower", "upper") if result.best_name == "a" else ("upper", "lower")
+    assert result.at_bounds == {"latent_ridge": ridge, "latent_timescale": timescale}
+    for name, edge in result.at_bounds.items():
+        assert any(name in note and edge in note for note in result.notes)
+    single = mm.select_model({"only": candidates["a"]}, **options)
+    assert single.at_bounds == {} and not single.notes
+    # Reconstructing the timescale from derivative strength can differ by one ulp.
+    for candidate in candidates.values():
+        candidate.set_params(latent_timescale=0.17)
+    ridge_only = mm.select_model(candidates, **options)
+    assert set(ridge_only.at_bounds) == {"latent_ridge"}
+
+
 def test_validation_prefers_finite_regularization_and_refits_all_development_runs():
     # Break caught: training-objective selection, reversed metric direction, or
     # reusing the last inner fit instead of a fresh full-development fit.

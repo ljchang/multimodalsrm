@@ -463,7 +463,7 @@ effect once the prior and the bounds are centred on it. Returns
 to merge into `BayesianPriors(filters=...)` beside any shape priors.
 ## estimate_responses
 
-`from multimodalsrm import estimate_responses` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L534)
+`from multimodalsrm import estimate_responses` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L565)
 
 ```python
 estimate_responses(
@@ -531,6 +531,8 @@ SpectralResponses(
     noise,
     objective,
     notes=tuple(),
+    status="untested",
+    search=dict(),
 )
 ```
 
@@ -545,6 +547,8 @@ SpectralResponses(
 | `noise` | `dict` | `required` |
 | `objective` | `float` | `required` |
 | `notes` | `tuple` | `tuple() (new per instance)` |
+| `status` | `str` | `"untested"` |
+| `search` | `dict` | `dict() (new per instance)` |
 
 Response kernels estimated in the frequency domain.
 
@@ -563,10 +567,15 @@ surrogates). A large `p_value` means no timing relation between that
 modality and the others was detected, and its kernel should not be
 interpreted.
 
+`status` is "untested" when the coupling test was skipped and "tested"
+when run. Check the p-values for evidence of coupling. An unsettled
+final search takes precedence with "not converged". `search` gives
+its stop reason, largest absolute gradient entry, whether the endpoint
+failed or settled, and the number of unsettled starts in that round.
+
 `history` lists the estimated parameters after each round, `gains` and
 `noise` are nuisance estimates (noise as log variance per frequency
-band), and `notes` lists parameters that ended at a bound and modalities
-that are not regularly sampled.
+band), and `notes` lists limitations on the estimate.
 
 ### SpectralResponses.fixed_responses
 

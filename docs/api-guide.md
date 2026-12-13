@@ -65,6 +65,24 @@ Import `MultimodalSRM` from `multimodalsrm`. `latent_dt` is required. The estima
 | `kernel_tol=1e-4`, `kernel_extrapolation=True` | Convergence also requires that no free response coordinate moved further than `kernel_tol` in the last iteration (seconds for lags, log units for positive parameters); `None` restores the objective-only rule. Extrapolation follows each response step further while the complete objective keeps decreasing; it changes the path, not the objective. |
 | `gap_threshold=None` | Default splits integration support above twice the median usable interval. A positive explicit threshold uses timestamp units. |
 
+### Checking response limits and the model selection grid
+
+After `fit`, inspect `model.optimization_diagnostics_["response_bounds"]`.
+Its `parameters[modality][parameter]` entry gives the `bounds` and their
+`source` for every free parameter. The source is `"default"` for limits derived
+from the starting kernel, `"explicit"` for limits in `Response.bounds`, or
+`"lag_scan"` for a lag set by `lag_init`. For example, `Response(Gaussian(2.5, 3.0))`
+allows widths from 1.25 to 3.75 and lags from 1 to 5. An empty `at_bounds`
+means the fit is interior. A scientifically plausible width of 4 would still
+be outside this search. Check the limits before interpreting the fit.
+
+`select_model` reports the selected `latent_ridge` and `latent_timescale`
+at a grid edge in `result.at_bounds` and `result.notes`. For example,
+`{"latent_ridge": "lower"}` means the smallest ridge won. Consider extending
+the grid in that direction. The check uses distinct settings from fitted
+candidates, including defaults, and skips settings with only one value.
+`status="ok"` still means that selection and any requested refit succeeded.
+
 ## Response timing: lags and what is identified
 
 Delaying every modality's response by the same amount is absorbed by shifting the latent response in time. Only **differences** between modality delays are estimated; the common offset is set by where the lags start (R-MSRM) or by the lag priors (GP-MSRM). You do not have to fix one modality as a reference, and fixing one does not make the timing absolute.
@@ -210,7 +228,8 @@ responses = {
 model = MultimodalSRM(features=3, latent_dt=1.0, responses=responses)
 result = estimate_responses(model, training, noise_bands=4, surrogates=200)
 result.kernels  # one kernel per modality, relative to the reference
-result.coupling  # per estimated modality: p_value, z, surrogates
+result.status, result.search, result.notes
+result.coupling  # per estimated modality, including p_value, z and surrogate counts
 fitted = model.set_params(responses=result.fixed_responses(responses)).fit(training)
 ```
 
@@ -219,7 +238,9 @@ What to know before relying on it:
 | Point | Detail |
 | --- | --- |
 | A reference is required | At least one modality must have a fixed response. Only responses relative to it are identified: with two Gaussian responses the data determine the lag difference and the difference of squared widths, so the reported width depends on the width you give the reference. |
-| Check `coupling` before reading a kernel | With `surrogates > 0`, each estimated modality is tested against surrogates in which its phase is randomized at every frequency. A large `p_value` means no timing relation to the other modalities was detected; the kernel estimate is then noise, and lags scatter across their bounds. |
+| Check `coupling` before reading a kernel | With the default `surrogates=0`, `coupling` is `None` and timing is `"untested"`. Estimates are conditional on the modalities being coupled. With `surrogates > 0`, `"tested"` means the phase-randomization test ran. A large `p_value` means it found no evidence for a timing relation. |
+| Check `search` and `notes` | `search["stop"]` records how the final response search ended (`"converged"`, `"budget"`, `"line search"` or `"non-finite"`). A finite endpoint can settle on a small gradient even after an early stop. An unsettled final search takes precedence with `status="not converged"`. Notes flag problems in earlier rounds too. |
+| Check the test fits | In `coupling[modality]`, `search` describes the separate search on the data. `surrogates` counts usable fits, `unsettled` counts early stops among them that did not settle, and `nonfinite` counts fits excluded for a non-finite objective or gradient. If the data search failed or no usable surrogates remain, `p_value` and `z` are `NaN`. |
 | Loadings and responses use different halves | Each run is split in two; loadings are fitted on one half and the response is estimated on the other, both ways. Without this, loadings fitted under an assumed lag carry that lag into the estimate when a modality's shared signal is weak. Each half therefore needs enough data for a fit. |
 | `noise_bands` | Lets each modality's noise level differ across frequency bands. Use a few bands when noise is autocorrelated, as in smoothed or imputed series. One band assumes white noise. |
 | `n_jobs` | The coupling test fits every surrogate separately. `estimate_responses(..., n_jobs=8)` runs those fits in eight worker processes (`-1` for every core); the result is the same. |

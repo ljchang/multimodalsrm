@@ -340,7 +340,7 @@ def optimize_kernels(kernels, responses, objective, max_iter):
     return unpack(result.x) if accepted else kernels, diagnostic
 
 
-def kernel_stationarity(kernels, responses, objective):
+def kernel_stationarity(kernels, responses, objective, *, seeded_lags=()):
     """Bound-aware finite differences at the final simultaneous training state.
 
     Shared parameters move together; positive shapes use log coordinates.
@@ -396,6 +396,9 @@ def kernel_stationarity(kernels, responses, objective):
                     (at_lower and gradient > 0) or (at_upper and gradient < 0)
                 ):
                     projected = 0.0
+                source = "explicit" if parameter in response.bounds else "default"
+                if parameter == "lag" and modality in seeded_lags:
+                    source = "lag_scan"
                 rows.append(
                     {
                         "subjects": list(group),
@@ -408,6 +411,7 @@ def kernel_stationarity(kernels, responses, objective):
                         "at_upper_bound": at_upper,
                         "value": float(kernel.parameters[parameter]),
                         "bounds": tuple(float(v) for v in response.parameter_bounds()[parameter]),
+                        "bounds_source": source,
                         "coordinate_range": float(hi - lo),
                     }
                 )
@@ -424,7 +428,7 @@ def kernel_stationarity(kernels, responses, objective):
 
 
 def response_bound_report(stationarity, tolerance):
-    """Free response parameters resting at a bound, from ``kernel_stationarity``.
+    """Limits on all free response parameters and which ones rest at a bound.
 
     A bounded optimizer stops at a bound whether or not the objective has a
     minimum there. ``objective_decreases_beyond`` marks a parameter whose
@@ -434,8 +438,12 @@ def response_bound_report(stationarity, tolerance):
     the bound, not by the data. The gradient holds maps and latents fixed,
     which equals the slope of the refitted objective once they are stationary.
     """
-    rows = []
+    parameters, rows = {}, []
     for r in stationarity.get("parameters", []):
+        parameters.setdefault(r["modality"], {})[r["parameter"]] = {
+            "bounds": r["bounds"],
+            "source": r["bounds_source"],
+        }
         if not (r["at_lower_bound"] or r["at_upper_bound"]):
             continue
         gradient = r["gradient"]
@@ -460,6 +468,7 @@ def response_bound_report(stationarity, tolerance):
     return {
         "tolerance": float(tolerance),
         "free_parameters": len(stationarity.get("parameters", [])),
+        "parameters": parameters,
         "at_bounds": rows,
         "limited_by_bounds": list(
             dict.fromkeys(

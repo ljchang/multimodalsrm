@@ -65,6 +65,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **R-MSRM now reports where response bounds came from.** Even for an
+  interior estimate, `optimization_diagnostics_["response_bounds"]["parameters"]`
+  shows the limits on each free parameter and whether they came from the
+  starting kernel, explicit bounds or a lag scan.
+- **`estimate_responses` now marks untested timing.** With the default
+  `surrogates=0`, the result says the estimates are conditional on coupling.
+  `search` records how the optimizer stopped and an unsettled final estimate
+  has status `"not converged"`.
+- **The spectral coupling test counted failed surrogates against the null.**
+  It now reports and excludes searches ending with a non-finite objective or
+  gradient. The p-value and z-score are undefined when the search on the
+  data failed or no usable surrogates remain.
+- **`select_model` now flags a selected ridge or timescale at the edge of
+  the candidate grid.** `at_bounds` and `notes` identify the parameter and
+  the edge. A setting with only one distinct value has no edge.
 - **`whittle_estimate` could report an estimate from a search that had not
   finished.** A search counted as failed only when its objective was not finite,
   and why the optimizer stopped was discarded, so a search that ran out of
