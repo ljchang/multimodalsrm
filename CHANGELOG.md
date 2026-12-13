@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Relative timing from `estimate_responses`.** `SpectralResponses` reports
+  `peak_delay`, `squared_width_difference` and `relative_width` for each
+  estimated modality relative to the reference. Each `SpectralTiming` gives
+  the value and its status. Standard errors are unavailable (`se` is NaN).
+  `at_bounds` lists response parameters at a limit and `summary()` shows the
+  timing, coupling tests, bounds and notes.
 - **`noise="lowrank_ou"` for `whittle_estimate`.** Private noise is white plus one
   Ornstein-Uhlenbeck process per feature, as under `"diag_ou"`, plus one
   Matérn-3/2 process per participant and modality that its features share
@@ -25,6 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Guidance for shared response timing in R-MSRM.** The API guide recommends
+  estimating responses spectrally and then fitting with the kernels fixed.
+  It compares timing and held-out prediction across penalty settings. The
+  latent penalty documentation now gives the discrete frequency multiplier.
 - **R-MSRM reuses temporal Grams and conditions once for `predict(source="both")`.**
   Participants with the same observation operator and per-row weights share
   the temporal part of the latent solve. On synthetic data with 27 participants,

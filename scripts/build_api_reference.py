@@ -37,6 +37,7 @@ PAGES = {
             "lag_priors",
             "estimate_responses",
             "SpectralResponses",
+            "SpectralTiming",
             "transfer_function",
         ],
     ),

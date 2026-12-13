@@ -52,14 +52,14 @@ Import `MultimodalSRM` from `multimodalsrm`. `latent_dt` is required. The estima
 | `latent_strength=1.0` | Coupling penalty for soft pooling. Does not relax exact equality under `"shared"`. Pass a symmetric nonnegative named graph to `fit(..., affinity=...)` for neighborhood/components. |
 | `modality_weights=None` | Equal weights across configured modalities. Explicit nonnegative weights must cover those modalities and sum to one. These control the training objective, not evaluation weights. |
 | `loading_ridge=1e-3`, `loading_penalty_scaling="pair"` | Loading shrinkage, averaged by pair. `"feature"` additionally divides each pair's loading penalty by its fitted feature count. |
-| `latent_timescale=2.0` | How smooth the latent is assumed to be, in timestamp units (normally seconds). The latent penalty is `latent_ridge * (mean z² + latent_timescale² * mean (dz/dt)²)`, so a fluctuation with period `2π * latent_timescale` costs twice a constant of the same amplitude and faster ones cost more. Raise it for a smoother latent, lower it to follow faster changes. It is a prior correlation time, not a hard cutoff, and must be rescaled with the time unit. Zero unlinks neighbouring grid nodes, which leaves nodes without an observation at zero: avoid it when `latent_dt` is finer than a stream's sampling, clocks differ, or a response smooths. Compare candidate values by held-out prediction. |
+| `latent_timescale=2.0` | How smooth the latent is assumed to be, in timestamp units (normally seconds). The latent penalty is `latent_ridge * (mean z² + latent_timescale² * mean (dz/dt)²)`, using first differences for the derivative. A period of `2π * latent_timescale` approximately doubles the penalty at equal RMS when the grid is fine compared with that period. See the [discrete multiplier](temporal-kernels.md). Raise it for a smoother latent, lower it to follow faster changes. It is a prior correlation time, not a hard cutoff, and must be rescaled with the time unit. Zero unlinks neighbouring grid nodes, which leaves nodes without an observation at zero: avoid it when `latent_dt` is finer than a stream's sampling, clocks differ, or a response smooths. Compare candidate values by held-out prediction. |
 | `latent_ridge=0.1` | Weight of the whole latent penalty; must be positive. Latents and maps trade scale, so its effect depends on its product with `loading_ridge`. |
 | `temporal_strength` | Deprecated. The earlier direct derivative strength, `latent_ridge * latent_timescale²`. Passing it reproduces earlier fits, including the earlier `latent_ridge=1e-4` default, and cannot be combined with `latent_timescale`. |
 | `balance_scale=True` | Balances loading/latent scale under the regularized objective; does not identify physiological amplitude. |
-| `init="random"` | Also `"spectral"` or `"hybrid"`. Hybrid uses a spectral first start and random remaining starts. Repeated spectral starts are redundant. |
+| `init="random"` | Also `"spectral"` or `"hybrid"`. Hybrid uses a spectral first start and random remaining starts. Repeated spectral starts are redundant. This initializes the alternating fit. Free kernels can still change. |
 | `n_init=1`, `n_jobs=1`, `random_state=None` | Restart count, process workers (`-1` uses available CPUs, capped by restarts), and seed. An integer seed makes starts reproducible across worker counts. |
 | `max_iter=100`, `kernel_max_iter=50`, `tol=1e-5` | Outer optimization budget, response optimization budget, and stopping tolerance. Inspect `converged_` and `restart_diagnostics_`. |
-| `lag_init=None` | `"scan"` estimates relative modality delays from the training observations before fitting, starts every free response lag there and narrows its bounds to that lag ± 2. Use it whenever lags are estimated and the delays between modalities are not already known to within the lag bounds: otherwise a fit can settle in a wrong optimum without any bound being flagged. A precomputed `LagScan` is also accepted. See [response timing](#response-timing-lags-and-what-is-identified). |
+| `lag_init=None` | `"scan"` estimates relative modality delays from the training observations before fitting, starts every free response lag there and narrows its bounds to that lag ± 2. Use it when the alternating fit estimates lags and the delays between modalities are not already known to within the lag bounds: otherwise a fit can settle in a wrong optimum without any bound being flagged. A precomputed `LagScan` is also accepted. See [response timing](#response-timing-lags-and-what-is-identified). |
 | `edge_observations="include"` | Scores every observed row by extending each latent grid before and after its run by the reach of the response support envelope; the extension is dropped from reported latents, as in a "same" convolution. `"exclude"` scores a row only if that envelope lies inside the run ("valid"), which was the behaviour before this option existed. See [edge observations](#edge-observations-and-response-support). |
 | `response_penalty_scaling="likelihood"` | How `Response.lag_prior`, `Response.prior` and `pooling_strength` weigh against the data. The default gives each the weight a Gaussian likelihood over the scored observations would imply, so a lag prior's `sd` is in seconds and `pooling_strength` is `1 / sd²` of the spread between participants. It assumes unit residual variance in standardized units, so priors are somewhat tighter than stated when the model explains much of the data, and it counts observations as independent. `"objective"` is the behaviour before 0.3.0: penalties are added unscaled to a normalized loss, which makes them far stronger than their stated values (a `Normal(0, 1)` lag prior can pull a one-second delay most of the way to zero, and `pooling_strength=1` behaves like complete pooling). Fits that use none of these penalties are identical under both. Factors are recorded in `penalty_scale_`. |
 | `kernel_tol=1e-4`, `kernel_extrapolation=True` | Convergence also requires that no free response coordinate moved further than `kernel_tol` in the last iteration (seconds for lags, log units for positive parameters); `None` restores the objective-only rule. Extrapolation follows each response step further while the complete objective keeps decreasing; it changes the path, not the objective. |
@@ -87,18 +87,18 @@ candidates, including defaults, and skips settings with only one value.
 
 Delaying every modality's response by the same amount is absorbed by shifting the latent response in time. Only **differences** between modality delays are estimated; the common offset is set by where the lags start (R-MSRM) or by the lag priors (GP-MSRM). You do not have to fix one modality as a reference, and fixing one does not make the timing absolute.
 
-Four tools follow from this:
+For **shared response timing in R-MSRM**, choose a fixed reference, [estimate responses in the frequency domain](#estimating-shared-responses-in-the-frequency-domain) on the training data, inspect the timing and coupling tests, then fit with those kernels fixed. With Gaussian responses, report the peak-delay difference and the difference of squared widths. The absolute widths depend on the reference. If you need participant-specific responses or cannot specify a reference, use the alternating fit and check sensitivity to the penalties.
 
 | Tool | What it does |
 | --- | --- |
 | `scan_lags(data)` | Estimates relative delays from the observations before any fit, by lagged canonical correlation between every pair of modalities. Returns a `LagScan` with one delay per modality, pairwise delays, and `notes` explaining when it is unreliable (no lag stands out, pairwise delays do not add up, best lag at the scan limit). It costs a small fraction of one fit. |
 | `LagScan.seed_responses(responses, margin=2.0)` | Returns responses whose free lags start at the scanned delays, with bounds of that lag ± `margin`. `MultimodalSRM(lag_init="scan")` does both steps at fit time. |
-| `estimate_responses(model, data)` | Estimates shared response kernels relative to a fixed reference modality in the frequency domain, without the latent penalty taking part, and can test whether any timing relation is detectable. See [below](#estimating-shared-responses-in-the-frequency-domain). |
+| `estimate_responses(model, data)` | Estimates shared response kernels relative to a fixed reference modality in the frequency domain and can test whether any timing relation is detectable. See [below](#estimating-shared-responses-in-the-frequency-domain). |
 | `model.timing_report(reference=None)` | Reports fitted **peak delays**, pairwise differences, the clock origin that was subtracted, and lags resting at a bound. `reference` names the modality shown at zero. It only changes how delays are displayed: the fit and the pairwise differences are the same for every choice. By default it is the first modality whose lag is not estimated, or the first modality in `responses` when every lag is estimated. Available on both estimators with the same convention. |
 | `model.factor_report()` | R-MSRM only. For each factor, the share of each modality's variance that the factor's fitted signal explains (`explained_variance`), its split across modalities (`modality_share`), and the same values per participant. `specificity` gives the largest and smallest share a modality can take under any rotation of the factors: `most` near 1 with `least` near 0 means the fit holds both a factor specific to that modality and one absent from it. Loading sizes are not comparable across modalities with different responses; these values are. Descriptive of the training fit, not held-out prediction. |
 | `gp_model.timing_report(uncertainty="laplace")` | GP-MSRM MAP fits only. Adds `lag_standard_error`: model-based standard errors for each lag relative to the reference and for each pairwise lag difference. Off by default. See [standard errors for GP lags](#model-based-standard-errors-for-gp-lags). |
 
-Narrow lag bounds matter for two reasons. They keep the optimizer in the scanned basin, and they keep the response's support envelope small: the envelope covers every lag the bounds allow. Observations whose envelope reaches outside the run rest on latent that R-MSRM must estimate beyond the run, and with `edge_observations="exclude"` they are not scored at all, so wide bounds on a short run can discard most of it.
+For the alternating fit, narrow lag bounds matter for two reasons. They keep the optimizer in the scanned basin, and they keep the response's support envelope small: the envelope covers every lag the bounds allow. Observations whose envelope reaches outside the run rest on latent that R-MSRM must estimate beyond the run, and with `edge_observations="exclude"` they are not scored at all, so wide bounds on a short run can discard most of it.
 
 For GP-MSRM, the MAP search starts each lag from its prior, not from the kernel's own lag, so seed the prior as well:
 
@@ -213,7 +213,9 @@ The evidence is mixed and should set expectations. On synthetic recordings with 
 
 ### Estimating shared responses in the frequency domain
 
-`MultimodalSRM.fit` estimates response parameters jointly with the latent, and the latent penalty takes part in that trade: with free widths, the fitted difference between two modalities' widths shrinks as `latent_ridge` and `latent_timescale` grow. `estimate_responses` avoids this. A delay is a phase shift that grows with frequency and smoothing is an attenuation that grows with frequency, so it reads one modality's response relative to another from the phase and amplitude of their shared signals across frequencies, treating the latent's power at every frequency as unknown.
+In the alternating fit, the latent and a wider response can both explain smooth signals. The fitted widths depend on `latent_timescale` and on the product `latent_ridge * loading_ridge`, because the latent and loadings trade scale. Increasing regularisation can move the squared-width difference **in either direction**, depending on the latent spectrum.
+
+For timing, we recommend estimating shared kernels first with `estimate_responses`. It reads relative delay from phase and relative smoothing from attenuation across frequencies. It profiles out the latent power at each frequency. The spectral objective has no direct latent penalty, but a small dependence on regularisation remains through the cross-fitted loadings. Use the same training fold for both steps and repeat both steps in each validation split.
 
 ```python
 from multimodalsrm import Gamma, Gaussian, MultimodalSRM, Response, estimate_responses
@@ -227,18 +229,26 @@ responses = {
 }
 model = MultimodalSRM(features=3, latent_dt=1.0, responses=responses)
 result = estimate_responses(model, training, noise_bands=4, surrogates=200)
-result.kernels  # one kernel per modality, relative to the reference
-result.status, result.search, result.notes
-result.coupling  # per estimated modality, including p_value, z and surrogate counts
-fitted = model.set_params(responses=result.fixed_responses(responses)).fit(training)
+print(result.summary())  # inspect the timing and tests before proceeding
+fitted = model.set_params(responses=result.fixed_responses(model.responses)).fit(training)
 ```
 
-What to know before relying on it:
+`fixed_responses` preserves the configuration and fixes every kernel at its value in `result.kernels`. The final call updates `model` in place. Setting `init="spectral"` alone still lets the alternating fit change free responses.
+
+Each estimated modality `m` has three `SpectralTiming` results relative to `result.reference`.
+
+| Quantity | Definition |
+| --- | --- |
+| `result.peak_delay[m]` | Time of the largest positive response minus the reference peak time, in timestamp units. For a causal kernel this can differ from the onset. |
+| `result.squared_width_difference[m]` | `d = spread(m)² − spread(reference)²`, in squared timestamp units. Spread is the standard deviation of time weighted by the absolute kernel on 8,193 equally spaced support points, zero for Identity. This also covers Gamma, DoubleGamma and BatemanSCR. For Gaussians it agrees with the width parameter up to support truncation and quadrature. |
+| `result.relative_width[m]` | `sign(d) * sqrt(abs(d))` in timestamp units. A negative value means the estimated response is narrower. |
+
+Each has a `value`, a `status` and `se=NaN` because spectral estimation supplies no standard error. Read the timing's status separately from `result.status`. In order of precedence, an unsettled final search gives `"not converged"`, a parameter of that modality in `result.at_bounds` gives `"at bound"`, and skipping the coupling test gives `"untested"`. Otherwise `established` is true only for a coupling p-value at most 0.05. Larger or undefined p-values give `"not established (...)"`. This test assesses coupling, not whether a particular difference is nonzero. The summary brackets timing that has yet to be established.
 
 | Point | Detail |
 | --- | --- |
 | A reference is required | At least one modality must have a fixed response. Only responses relative to it are identified: with two Gaussian responses the data determine the lag difference and the difference of squared widths, so the reported width depends on the width you give the reference. |
-| Check `coupling` before reading a kernel | With the default `surrogates=0`, `coupling` is `None` and timing is `"untested"`. Estimates are conditional on the modalities being coupled. With `surrogates > 0`, `"tested"` means the phase-randomization test ran. A large `p_value` means it found no evidence for a timing relation. |
+| Check `coupling` before reading a kernel | With the default `surrogates=0`, `coupling` is `None` and interior timing from a settled search is `"untested"`. Estimates are conditional on the modalities being coupled. With `surrogates > 0`, `"tested"` means the phase-randomization test ran. A large `p_value` means it found no evidence for a timing relation. |
 | Choosing among lag starts | The response fit and the coupling test (data and surrogates) choose the lowest objective among starts with a finite objective and gradient. An unsettled start can win. If all starts fail, `search["failed"]` is true and the estimate is unusable. |
 | Check `search` and `notes` | `search["stop"]` records how the final response search ended (`"converged"`, `"budget"`, `"line search"` or `"non-finite"`). A finite endpoint can settle on a small gradient even after an early stop. An unsettled final search takes precedence with `status="not converged"`. Notes flag problems in earlier rounds too. |
 | Check the test fits | In `coupling[modality]`, `search` describes the separate search on the data. `surrogates` counts usable fits, `unsettled` counts early stops among them that did not settle, and `nonfinite` counts fits excluded for a non-finite objective or gradient. If the data search failed or no usable surrogates remain, `p_value` and `z` are `NaN`. |
@@ -246,10 +256,25 @@ What to know before relying on it:
 | `noise_bands` | Lets each modality's noise level differ across frequency bands. Use a few bands when noise is autocorrelated, as in smoothed or imputed series. One band assumes white noise. |
 | `n_jobs` | The coupling test fits every surrogate separately. `estimate_responses(..., n_jobs=8)` runs those fits in eight worker processes (`-1` for every core); the result is the same. |
 | Low-feature modalities | A modality may have fewer features than the model has factors (one skin-conductance channel with three factors, for example). Features are modelled directly, so such a modality is one more set of equations. |
-| Three free parameters | When onset, shape and scale are all free (a `Gamma` or `BatemanSCR` with nothing fixed), they trade against each other. Compare `peak_delay(result.kernels[m])`, which stays well determined, not the individual parameters. |
+| Three free parameters | When onset, shape and scale are all free (a `Gamma` or `BatemanSCR` with nothing fixed), they trade against each other. Compare `result.peak_delay[m]` relative to the reference. The peak can be better determined than the individual parameters. |
 | Limits | Estimated responses must be shared across participants (`pooling="shared"`); participant-specific responses stay with `fit`. Missing samples are replaced by the feature mean. |
 
-Evidence so far is from simulations only. Accuracy, as the mean over 12 simulated datasets per row (8 to 10 participants, 300 to 400 s):
+#### Timing and held-out prediction in simulations
+
+We compared the two workflows on 20 paired seeds (2000–2019), with ten participants, two factors, 20 fast and 16 slow features and 500 s at 1 Hz per run. We fixed the true fast Gaussian and estimated the slow Gaussian from width 2 s and lag 0 s, with width bounds 0.05–20 s and lag bounds ±10 s. We used a 1 s latent grid, one hybrid start, `loading_ridge=0.001`, `tol=1e-6` and up to 300 iterations. Light and heavy settings used `(latent_timescale, latent_ridge)` of (2 s, 0.01) and (8 s, 1). We kept all estimates, with no coupling test in this comparison.
+
+The entries are mean Gaussian squared-width differences in s², from light to heavy. Signal fractions were 30% and 60% except in F (5% and 50%). Latents were Matérn-3/2 processes with the indicated length scales.
+
+| Cell | Widths and lag difference (s) | Latent scale (s) | True d | Alternating | Spectral then fixed |
+| --- | --- | --- | --- | --- | --- |
+| B | 1, 4 and 3 | 4 | 15 | 14.696 → 11.215 | 14.938 → 14.965 |
+| C | 2, 2 and 0 | 4 | 0 | −0.289 → 2.656 | 0.016 → 0.023 |
+| F | 1, 2 and −1.5 | equal mixture of 4/3 and 12 | 3 | 2.564 → 10.537 | 3.067 → 3.065 |
+| S | 1, 4 and 3 | 12 | 15 | 16.327 → 22.508 | 14.846 → 14.875 |
+
+Mean spectral d changed by at most 0.03 s². Lag RMSE was at most 0.11 s for either workflow. Better width estimates did **not** guarantee better prediction. We predicted the slow modality from fast data alone on an independent run with the same participant maps. Under heavy regularisation, mean held-out R² in F was 0.350 for alternating fitting, 0.297 for spectral then fixed and 0.297 for the true kernels fixed. In S it was 0.581, 0.583 and 0.583. Choose regularisation separately by held-out prediction.
+
+Earlier simulation checks averaged 12 datasets per row (8 to 10 participants, 300 to 400 s).
 
 | Check | Result |
 | --- | --- |

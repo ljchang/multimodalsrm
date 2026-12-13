@@ -144,7 +144,13 @@ $$
 \lambda_Z\left(\overline{z^2}+\tau^2\,\overline{(dz/dt)^2}\right).
 $$
 
-Here $\tau$ is `latent_timescale`, $\lambda_Z$ is `latent_ridge`, and bars denote averages over the run. A sinusoid of period $T$ costs $1+(2\pi\tau/T)^2$ times a constant of the same amplitude. With the default $\tau=2$ s, a 60 s fluctuation costs 1.04 times a constant, a 12.6 s one costs twice as much, and a 2 s one costs about 40 times as much. As with the GP timescale and the response filters above, a longer latent timescale and a wider response both smooth the fitted signal, so a free response width is only interpretable alongside a deliberately chosen `latent_timescale`. See [model mathematics](model-mathematics.md) for how the response enters each objective.
+Here $\tau$ is `latent_timescale`, $\lambda_Z$ is `latent_ridge` and $\Delta$ is `latent_dt`. The first average uses trapezoid weights. The second averages squared first differences divided by $\Delta^2$. For a grid cosine mode with angular frequency $\omega=2\pi/T$, the penalty relative to the ridge term alone is
+
+$$
+1+\tau^2\frac{4\sin^2(\omega\Delta/2)}{\Delta^2}.
+$$
+
+The continuous approximation $1+\tau^2\omega^2$ applies only for $\omega\Delta\ll1$. With $\tau=2$ s and $\Delta=1$ s, periods of 60, 12.6 and 2 s give multipliers of 1.04, 1.97 and 17. A longer latent timescale and a wider response both smooth the fitted signal. For shared response timing, [estimate the responses spectrally and then fix them](api-guide.md#estimating-shared-responses-in-the-frequency-domain). See [model mathematics](model-mathematics.md) for the full objective.
 
 ## Legacy Bach analyses
 
