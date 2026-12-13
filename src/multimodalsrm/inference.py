@@ -57,6 +57,7 @@ def condition(model, data):
         model.responses_,
         model.modality_weights_,
         model.gap_threshold,
+        operator_cache={},
         reach=reach,
     )
     if not blocks:
@@ -237,6 +238,7 @@ def predict(model, data, *, targets, source="within", times=None):
                 raise ValueError(f"target mapping {s}/{m} is unavailable; calibrate it first")
             union.add((s, m))
     output = {}
+    shared = None
     for target, modalities in targets.items():
         requested_runs = None
         if isinstance(times, Mapping):
@@ -252,16 +254,24 @@ def predict(model, data, *, targets, source="within", times=None):
                 requested_runs = set(times)
             if not requested_runs:
                 continue
-        selected = filter_data(
-            data,
-            lambda s, r, m: (
-                (s, m) not in union
-                and (source != "within" or s == target)
-                and (source != "across" or s != target)
-                and model.modality_weights_.get(m, 1) > 0
-            ),
-        )
-        z, grids, domains, blocks, diagnostics = condition(model, selected)
+        # Only "both" conditions on the same complement of the entire target
+        # union. Defer the solve until a target has a requested run.
+        if shared is None:
+            selected = filter_data(
+                data,
+                lambda s, r, m: (
+                    (s, m) not in union
+                    and (source != "within" or s == target)
+                    and (source != "across" or s != target)
+                    and model.modality_weights_.get(m, 1) > 0
+                ),
+            )
+            solution = condition(model, selected)
+            if source == "both":
+                shared = selected, solution
+        else:
+            selected, solution = shared
+        z, grids, domains, blocks, diagnostics = solution
         if requested_runs is not None and not requested_runs <= set(grids):
             raise ValueError("requested runs have no usable conditioning support")
         for r, grid in grids.items():

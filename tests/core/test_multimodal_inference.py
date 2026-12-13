@@ -3,7 +3,7 @@ import copy
 import numpy as np
 import pytest
 
-from multimodalsrm import MultimodalSRM, TimeSeries
+from multimodalsrm import MultimodalSRM, TimeSeries, inference
 
 
 def fixture(pooling="population", strength=1.0):
@@ -47,6 +47,37 @@ def test_target_union_removed_before_validation_and_domains(source):
         )
         assert ("a", "r", "x") not in actual[s]["r"][m].metadata["used_sources"]
         assert ("b", "r", "y") not in actual[s]["r"][m].metadata["used_sources"]
+
+
+@pytest.mark.parametrize("source, solves", [("both", 1), ("within", 2), ("across", 2)])
+def test_predict_matches_separate_conditioning_per_target(monkeypatch, source, solves):
+    model, data, t = fixture()
+    targets = {"a": ["x"], "b": ["y"]}
+    times = {"a": {"r": {"x": t[::2]}}, "b": {"r": {"y": t[1:]}}}
+    # Remove the full target union before each independent single-target call.
+    donors = {"a": {"r": {"y": data["a"]["r"]["y"]}}, "b": {"r": {"x": data["b"]["r"]["x"]}}}
+    expected = {
+        s: model.predict(donors, targets={s: mods}, source=source, times=times)[s]
+        for s, mods in targets.items()
+    }
+    condition = inference.condition
+    calls = []
+
+    def counted(model, selected):
+        calls.append(selected)
+        return condition(model, selected)
+
+    monkeypatch.setattr(inference, "condition", counted)
+    assert model.predict(data, targets=targets, source=source, times={}) == {}
+    actual = model.predict(data, targets=targets, source=source, times=times)
+    assert len(calls) == solves
+    for s, m in [("a", "x"), ("b", "y")]:
+        result, reference = actual[s]["r"][m], expected[s]["r"][m]
+        np.testing.assert_allclose(result.values, reference.values, atol=3e-12, rtol=3e-12)
+        np.testing.assert_array_equal(result.times, reference.times)
+        np.testing.assert_array_equal(result.valid, reference.valid)
+        assert result.metadata["used_sources"] == reference.metadata["used_sources"]
+        assert result.metadata["excluded_sources"] == [("a", "x"), ("b", "y")]
 
 
 def test_query_extension_does_not_extend_domain_or_reuse_training():
