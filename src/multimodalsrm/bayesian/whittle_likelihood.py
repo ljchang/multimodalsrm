@@ -37,7 +37,8 @@ Coherent
 
 Private noise is white, or white plus one Ornstein-Uhlenbeck process per
 feature with a variance per participant and modality and a length scale per
-modality (``"diag_ou"``).
+modality (``"diag_ou"``). ``"lowrank_ou"`` adds a unit-variance Matern-3/2
+process shared by the features of each participant and modality.
 """
 
 from math import lcm
@@ -46,7 +47,7 @@ import numpy as np
 
 from ._backend import runtime, temporal_values
 
-NOISE = ("white", "diag_ou")
+NOISE = ("white", "diag_ou", "lowrank_ou")
 TAU2_PRIOR = (np.log(0.1), 3.0)
 LENGTH_SCALE_PRIOR_SD = 2.0
 GRID_TOLERANCE = 1e-6
@@ -179,6 +180,7 @@ class Run:
         pieces = {}
         for i in range(rows):
             pieces.setdefault((int(self.key_group[i]), int(block[i])), []).append(i)
+        self.one_block_per_group = len(pieces) == len(set(self.key_group))
         classes = {}
         for (group, b), index in pieces.items():
             classes.setdefault((b, len(index)), []).append((group, index))
@@ -284,7 +286,14 @@ class CoherentWhittle:
         self.ell_lo = np.log(np.max([run.steps for run in runs], axis=0))
         self.ell_hi = np.log(max(run.N * run.dt0 for run in runs) / 2) * np.ones(self.M)
         self.group_modality = np.array([problem.modalities.index(m) for _, m in problem.groups])
-        sizes = {"white": {}, "diag_ou": {"tau2": self.G, "ell": self.M}}[noise]
+        sizes = {} if noise == "white" else {"tau2": self.G, "ell": self.M}
+        if noise == "lowrank_ou":
+            if not all(run.one_block_per_group for run in runs):
+                raise ValueError(
+                    "lowrank_ou needs one missing-sample pattern per participant and modality "
+                    "within each run"
+                )
+            sizes.update(V=self.nk, private_ell=self.M)
         self.slices, at = {}, 0
         for name, size in sizes.items():
             self.slices[name] = slice(at, at + size)
@@ -322,6 +331,9 @@ class CoherentWhittle:
         e = np.zeros(self.n_extra)
         if "tau2" in self.slices:
             e[self.slices["tau2"]] = TAU2_PRIOR[0]
+        if "V" in self.slices:
+            # Sign symmetry makes zero a stationary point.
+            e[self.slices["V"]] = np.random.default_rng(0).normal(scale=0.2, size=self.nk)
         return e
 
     def extras(self, e):
@@ -329,17 +341,25 @@ class CoherentWhittle:
         out = {}
         if "tau2" in self.slices:
             out["tau2"] = jnp.exp(e[self.slices["tau2"]])
-            fraction = jax.nn.sigmoid(e[self.slices["ell"]])
-            out["ell"] = jnp.exp(self.ell_lo + (self.ell_hi - self.ell_lo) * fraction)
+        if "V" in self.slices:
+            out["V"] = e[self.slices["V"]]
+        for name in ("ell", "private_ell"):
+            if name in self.slices:
+                fraction = jax.nn.sigmoid(e[self.slices[name]])
+                out[name] = jnp.exp(self.ell_lo + (self.ell_hi - self.ell_lo) * fraction)
         return out
 
     def extra_log_prior(self, e):
         _, jnp, _, _ = runtime()
         if "tau2" not in self.slices:
             return 0.0
-        return -0.5 * jnp.sum(
-            ((e[self.slices["tau2"]] - TAU2_PRIOR[0]) / TAU2_PRIOR[1]) ** 2
-        ) - 0.5 * jnp.sum((e[self.slices["ell"]] / LENGTH_SCALE_PRIOR_SD) ** 2)
+        prior = -0.5 * jnp.sum(((e[self.slices["tau2"]] - TAU2_PRIOR[0]) / TAU2_PRIOR[1]) ** 2)
+        for name in ("ell", "private_ell"):
+            if name in self.slices:
+                prior -= 0.5 * jnp.sum((e[self.slices[name]] / LENGTH_SCALE_PRIOR_SD) ** 2)
+        if "V" in self.slices:
+            prior -= 0.5 * jnp.sum((e[self.slices["V"]] / self.problem.priors.loading_sd) ** 2)
+        return prior
 
     # ---- signal second moments -----------------------------------------------------------
     def _cross(self, st, x):
@@ -428,18 +448,47 @@ class CoherentWhittle:
 
     # ---- private noise -------------------------------------------------------------------
     def _block_noise(self, st, block, groups, extras, white):
-        """Expected noise periodogram of the participants of one block, per own frequency."""
+        """Diagonal noise and optional private latent spectra on the block's own grid."""
         _, jnp, _, _ = runtime()
         m = int(st.block_modality[block])
         nf = int(st.nf[m])
         correlation = jnp.asarray(st.r_own[block])
         level = white[groups][:, None] * correlation[0] * jnp.ones((len(groups), nf))
         if self.noise == "white":
-            return level
+            return level, None
         separation = np.abs(st.tau_own[block]) * st.steps[m]
         decay = jnp.exp(-separation / extras["ell"][m])
         spectrum = jnp.real(jnp.fft.fft(decay * correlation)[0 : 2 * nf : 2])
-        return level + extras["tau2"][groups][:, None] * spectrum[None, :]
+        noise = level + extras["tau2"][groups][:, None] * spectrum[None, :]
+        if "V" not in extras:
+            return noise, None
+        distance = np.sqrt(3.0) * separation / extras["private_ell"][m]
+        matern = (1 + distance) * jnp.exp(-distance)
+        return noise, jnp.real(jnp.fft.fft(matern * correlation)[0 : 2 * nf : 2])
+
+    def _block_terms(self, st, block, groups, index, extras, white, loadings, residual, xp):
+        """Apply the rank-one correction before dividing by the diagonal noise."""
+        noise, spectrum = self._block_noise(st, block, groups, extras, white)
+        noise = xp.asarray(noise)
+        w, r = loadings[index], residual[index][:, :, : noise.shape[1]]
+        power = xp.sum(xp.abs(r) ** 2, axis=1)
+        gram = xp.einsum("pfk,pfl->pkl", w, w)
+        projected = xp.einsum("pfk,pfj->pjk", w, r)
+        gram = gram[:, None]
+        update = None
+        if spectrum is not None:
+            # (N I + s v v.T)^-1 = (I - a v v.T) / N, with a = s / (N + s v.T v).
+            v = xp.asarray(extras["V"])[st.keys[index]]
+            ratio = xp.asarray(spectrum) / noise
+            update = ratio * xp.sum(v**2, axis=1)[:, None]
+            a = ratio / (1 + update)
+            wv = xp.einsum("pfk,pf->pk", w, v)
+            vr = xp.einsum("pf,pfj->pj", v, r)
+            outer = wv[:, :, None] * wv[:, None, :]
+            gram = gram - a[:, :, None, None] * outer[:, None]
+            projected = projected - (a * vr)[:, :, None] * wv[:, None, :]
+            power = power - a * xp.real(xp.conj(vr) * vr)
+        return noise, gram, projected, power, update
 
     # ---- likelihood ----------------------------------------------------------------------
     def _run_nll(self, x, e, run, data):
@@ -454,16 +503,15 @@ class CoherentWhittle:
         total = 0.0
         for block, groups, index in st.classes:
             nf = int(st.nf[st.block_modality[block]])
-            noise = self._block_noise(st, block, groups, extras, white)
-            w, r = loadings[index], residual[index][:, :, :nf]
-            power = jnp.sum(jnp.abs(r) ** 2, axis=1)
-            gram = jnp.einsum("pfk,pfl->pkl", w, w)
-            projected = jnp.einsum("pfk,pfj->pjk", w, r)
-            precision = precision.at[block, :nf].add(
-                (gram[:, None] / noise[:, :, None, None]).sum(0)
+            noise, gram, projected, power, update = self._block_terms(
+                st, block, groups, index, extras, white, loadings, residual, jnp
             )
+            precision = precision.at[block, :nf].add((gram / noise[:, :, None, None]).sum(0))
             score = score.at[block, :nf].add((projected / noise[:, :, None]).sum(0))
-            per_frequency = (index.shape[1] * jnp.log(noise) + power / noise).sum(0)
+            logdet = index.shape[1] * jnp.log(noise)
+            if update is not None:
+                logdet = logdet + jnp.log1p(update)
+            per_frequency = (logdet + power / noise).sum(0)
             total = total + jnp.sum(jnp.asarray(st.element_weight[block]) * per_frequency)
         E = st.E
         present = jnp.asarray(st.set_present)
@@ -530,11 +578,10 @@ class CoherentWhittle:
             if not keep.any():
                 continue
             nf = int(st.nf[st.block_modality[block]])
-            noise = np.asarray(self._block_noise(st, block, groups, extras, white))[keep]
-            w, r = loadings[index[keep]], residual[index[keep]][:, :, :nf]
-            gram = np.einsum("pfk,pfl->pkl", w, w)
-            projected = np.einsum("pfk,pfj->pjk", w, r)
-            precision[block, :nf] += (gram[:, None] / noise[:, :, None, None]).sum(0)
+            noise, gram, projected, _, _ = self._block_terms(
+                st, block, groups[keep], index[keep], extras, white, loadings, residual, np
+            )
+            precision[block, :nf] += (gram / noise[:, :, None, None]).sum(0)
             score[block, :nf] += (projected / noise[:, :, None]).sum(0)
         cross, power = (np.asarray(a) for a in self._latent_moments(st, x))
         N = st.N

@@ -233,6 +233,8 @@ class WhittleResult:
         Response and noise parameters resting on a bound.
     noise : dict
         Modality to fitted noise components, medians over participants.
+        For ``"lowrank_ou"``, ``private_variance`` sums the private latent's
+        variance over features before taking the median.
     loadings : ndarray
         One row per entry of ``keys`` (participant, modality, feature).
     nonfinite : int
@@ -294,9 +296,12 @@ class WhittleEstimator:
     features, responses, priors, length_scale
         As for ``BayesianMultimodalSRM``. Responses with free parameters are
         estimated; a response that has none stays fixed.
-    noise : {"diag_ou", "white"}
+    noise : {"diag_ou", "white", "lowrank_ou"}
         Private noise. ``"diag_ou"`` adds one Ornstein-Uhlenbeck process per
-        feature to white noise.
+        feature to white noise. ``"lowrank_ou"`` also adds a Matern-3/2 latent
+        per participant and modality, with a loading per feature and a length
+        scale per modality. Within each run the group's features must share
+        one missing-sample pattern.
     reference : str, optional
         Modality that timing is reported against. Defaults to the first modality
         with a fixed response, or the first modality.
@@ -554,16 +559,22 @@ class WhittleEstimator:
                     hits.append(f"{response[i][0]}.{response[i][1]}={x[i]:.4g}")
                 else:
                     hits.append(f"{self.problem.names[i]}={x[i]:.4g}")
-        if "ell" in extras:
+        for name, label in (("ell", "noise"), ("private_ell", "private")):
+            if name not in extras:
+                continue
             lo, hi = np.exp(self.likelihood.ell_lo), np.exp(self.likelihood.ell_hi)
             for j, m in enumerate(self.problem.modalities):
-                if min(extras["ell"][j] / lo[j], hi[j] / extras["ell"][j]) < 1.02:
-                    hits.append(f"noise length scale[{m}]={extras['ell'][j]:.3g}")
+                length = extras[name][j]
+                if min(length / lo[j], hi[j] / length) < 1.02:
+                    hits.append(f"{label} length scale[{m}]={length:.3g}")
         return hits, modalities
 
     def _noise(self, x, extras):
         p = self.problem
         white = np.array([x[p.indices["noise", s, m]] for s, m in p.groups])
+        if "V" in extras:
+            groups = {group: i for i, group in enumerate(p.groups)}
+            private = np.bincount([groups[key[:2]] for key in p.keys], weights=extras["V"] ** 2)
         out = {}
         for j, m in enumerate(p.modalities):
             g = self.likelihood.group_modality == j
@@ -572,6 +583,11 @@ class WhittleEstimator:
                 out[m].update(
                     ou_variance=float(np.median(extras["tau2"][g])),
                     ou_length_scale=float(extras["ell"][j]),
+                )
+            if "V" in extras:
+                out[m].update(
+                    private_variance=float(np.median(private[g])),
+                    private_length_scale=float(extras["private_ell"][j]),
                 )
         return out
 
@@ -609,7 +625,7 @@ class WhittleEstimator:
         """One dataset drawn from the model at parameters ``v`` and the sample times of ``data``.
 
         Generated in the time domain: a fresh Matern-3/2 latent per run passed
-        through the responses, plus white and Ornstein-Uhlenbeck private noise.
+        through the responses, plus the fitted private noise components.
         Samples masked in ``data`` are masked in the result.
         """
         data = self._data if data is None else data
@@ -655,6 +671,13 @@ class WhittleEstimator:
                             innovation = rng.normal(size=len(index))
                             e[i] = rho[i - 1] * e[i - 1] + np.sqrt(1 - rho[i - 1] ** 2) * innovation
                         values = values + np.sqrt(extras["tau2"][g]) * e
+                    if "V" in extras:
+                        # Draw through gaps, even when missing rows were omitted.
+                        step = lik.struct[run].steps[j]
+                        slots = np.rint((t - t[0]) / step).astype(int)
+                        times = np.arange(max(2, slots[-1] + 1)) * step
+                        path = _matern32(rng, times, extras["private_ell"][j], 1)
+                        values = values + path[slots] * extras["V"][index]
                     # Keep the recording's layout: its feature columns and its mask, so a
                     # replicate has the same missing samples as the data.
                     columns = [p.keys[i][2] for i in index]
@@ -1033,8 +1056,8 @@ class WhittleEstimator:
     def exact_map(self, result, data=None):
         """Maximise the exact posterior density from a frequency-domain estimate.
 
-        The exact model has white private noise only, so this is the package's
-        exact MAP reached from ``result``, not a refinement under ``"diag_ou"``.
+        The exact model has white private noise only. Its MAP search starts
+        from ``result`` and drops any coloured private noise components.
         Its cost grows with the cube of a run's observations per participant
         group. Returns the fitted kernels, the exact objective, the parameter
         vector and the evaluation counts. ``data`` may be omitted only for the

@@ -593,7 +593,7 @@ target. Existing MAP `transform` remains a fixed-parameter operation.
 
 ## whittle_estimate
 
-`from multimodalsrm.bayesian import whittle_estimate` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L1069)
+`from multimodalsrm.bayesian import whittle_estimate` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L1092)
 
 ```python
 whittle_estimate(
@@ -627,7 +627,7 @@ coverage, reliable widths or standard errors when a block of samples is
 missing, or evidence of no coupling from a test that does not reject.
 ## WhittleEstimator
 
-`from multimodalsrm.bayesian import WhittleEstimator` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L282)
+`from multimodalsrm.bayesian import WhittleEstimator` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L284)
 
 ```python
 WhittleEstimator(
@@ -659,9 +659,12 @@ data : nested mapping
 features, responses, priors, length_scale
     As for `BayesianMultimodalSRM`. Responses with free parameters are
     estimated; a response that has none stays fixed.
-noise : {"diag_ou", "white"}
+noise : {"diag_ou", "white", "lowrank_ou"}
     Private noise. `"diag_ou"` adds one Ornstein-Uhlenbeck process per
-    feature to white noise.
+    feature to white noise. `"lowrank_ou"` also adds a Matern-3/2 latent
+    per participant and modality, with a loading per feature and a length
+    scale per modality. Within each run the group's features must share
+    one missing-sample pattern.
 reference : str, optional
     Modality that timing is reported against. Defaults to the first modality
     with a fixed response, or the first modality.
@@ -681,7 +684,7 @@ WhittleEstimator.simulate(v, rng, *, data=None, fine_dt=0.05)
 One dataset drawn from the model at parameters `v` and the sample times of `data`.
 
 Generated in the time domain: a fresh Matern-3/2 latent per run passed
-through the responses, plus white and Ornstein-Uhlenbeck private noise.
+through the responses, plus the fitted private noise components.
 Samples masked in `data` are masked in the result.
 
 ### WhittleEstimator.fit
@@ -802,8 +805,8 @@ WhittleEstimator.exact_map(result, data=None)
 
 Maximise the exact posterior density from a frequency-domain estimate.
 
-The exact model has white private noise only, so this is the package's
-exact MAP reached from `result`, not a refinement under `"diag_ou"`.
+The exact model has white private noise only. Its MAP search starts
+from `result` and drops any coloured private noise components.
 Its cost grows with the cube of a run's observations per participant
 group. Returns the fitted kernels, the exact objective, the parameter
 vector and the evaluation counts. `data` may be omitted only for the
