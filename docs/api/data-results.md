@@ -300,6 +300,8 @@ at_bounds : list of str
     Response and noise parameters resting on a bound.
 noise : dict
     Modality to fitted noise components, medians over participants.
+    For `"lowrank_ou"`, `private_variance` sums the private latent's
+    variance over features before taking the median.
 loadings : ndarray
     One row per entry of `keys` (participant, modality, feature).
 nonfinite : int

@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`noise="lowrank_ou"` for `whittle_estimate`.** Private noise is white plus one
+  Ornstein-Uhlenbeck process per feature, as under `"diag_ou"`, plus one
+  Matérn-3/2 process per participant and modality that its features share
+  through their own loadings, with a length scale per modality. It is for
+  modalities whose features move together within a participant apart from the
+  shared latent. Mixed sampling rates, missing stretches, `infer_latent` and the
+  bootstrap are supported; the features of one participant and modality must
+  share a missing-sample pattern. `result.noise` reports the private variance and
+  length scale. `"white"` and `"diag_ou"` are unchanged.
 - **`hessian=False` for `whittle_estimate` and `WhittleEstimator.fit`.** Skips the
   Hessian when only the estimate, bootstrap standard errors or the coupling test
   are wanted. The inverse-Hessian standard errors and `covariance` are then nan,

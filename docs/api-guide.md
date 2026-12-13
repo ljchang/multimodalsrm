@@ -150,6 +150,7 @@ result.kernels["rating"]
 | Argument or field | Meaning |
 | --- | --- |
 | `noise="diag_ou"` | Private noise is white plus one slowly varying process per feature, with a variance per participant and modality. `"white"` is the exact model's noise. |
+| `noise="lowrank_ou"` | Adds a private Matérn-3/2 process to `"diag_ou"` for each participant and modality. Features within that group have separate loadings and must share one missing-sample pattern per run. `result.noise[modality]` reports `private_length_scale` and `private_variance`, the median across participants of the summed squared loadings. A private variance above zero is not evidence of a private process: fitted to data without one it still takes up some of the noise. Choose between this and `"diag_ou"` by comparing fits, for example held-out likelihood. |
 | `surrogates` | Number of phase-randomized surrogates for the coupling test of each estimated modality; 0 skips it. At least 19 are needed to reach `p = 0.05`. Every surrogate repeats the whole search. |
 | `bootstrap` | Number of parametric-bootstrap replicates for standard errors; 0 skips them. |
 | `hessian=True` | Whether to compute the Hessian at the estimate. `False` leaves the inverse-Hessian standard errors and `covariance` as nan and skips the check that the estimate is a minimum; the estimate, the bootstrap and the coupling test are unchanged. On the recordings below the Hessian was 27 s of a 100 s fit. |
