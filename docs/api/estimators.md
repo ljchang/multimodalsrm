@@ -593,7 +593,7 @@ target. Existing MAP `transform` remains a fixed-parameter operation.
 
 ## whittle_estimate
 
-`from multimodalsrm.bayesian import whittle_estimate` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L1092)
+`from multimodalsrm.bayesian import whittle_estimate` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L1165)
 
 ```python
 whittle_estimate(
@@ -627,7 +627,7 @@ coverage, reliable widths or standard errors when a block of samples is
 missing, or evidence of no coupling from a test that does not reject.
 ## WhittleEstimator
 
-`from multimodalsrm.bayesian import WhittleEstimator` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L284)
+`from multimodalsrm.bayesian import WhittleEstimator` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L321)
 
 ```python
 WhittleEstimator(
@@ -809,5 +809,6 @@ The exact model has white private noise only. Its MAP search starts
 from `result` and drops any coloured private noise components.
 Its cost grows with the cube of a run's observations per participant
 group. Returns the fitted kernels, the exact objective, the parameter
-vector and the evaluation counts. `data` may be omitted only for the
+vector, the evaluation counts and how the search ended (`stop`,
+`gradient`, `settled`). `data` may be omitted only for the
 result of this estimator's latest `fit`.

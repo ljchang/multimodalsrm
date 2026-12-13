@@ -228,7 +228,7 @@ Independently transform this participant on new stimulus runs.
 
 ## WhittleResult
 
-`from multimodalsrm.bayesian import WhittleResult` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L216)
+`from multimodalsrm.bayesian import WhittleResult` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L247)
 
 ```python
 WhittleResult(
@@ -248,6 +248,7 @@ WhittleResult(
     nonfinite,
     hessian,
     x,
+    search=dict(),
     seconds=dict(),
     coupling=dict(),
     bootstrap=dict(),
@@ -274,6 +275,7 @@ WhittleResult(
 | `nonfinite` | `int` | `required` |
 | `hessian` | `dict` | `required` |
 | `x` | `np.ndarray` | `required` |
+| `search` | `dict` | `dict() (new per instance)` |
 | `seconds` | `dict` | `dict() (new per instance)` |
 | `coupling` | `dict` | `dict() (new per instance)` |
 | `bootstrap` | `dict` | `dict() (new per instance)` |
@@ -304,6 +306,11 @@ loadings : ndarray
     One row per entry of `keys` (participant, modality, feature).
 nonfinite : int
     Objective evaluations that were not finite and were rejected.
+search : dict
+    How the search ended: `stop` (`"converged"`, `"budget"`, `"line search"`
+    or `"non-finite"`), the largest `gradient` entry in the search coordinates,
+    whether the estimate is `settled` (converged or a small gradient), and the
+    number of `unsettled` runs among the scans and releases.
 notes : list of str
     Conditions that limit how far the estimate can be trusted.
 
@@ -315,7 +322,7 @@ WhittleResult.summary()
 
 ## Timing
 
-`from multimodalsrm.bayesian import Timing` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L184)
+`from multimodalsrm.bayesian import Timing` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L214)
 
 ```python
 Timing(value, se, status="untested", se_bootstrap=None)
@@ -331,9 +338,10 @@ Timing(value, se, status="untested", se_bootstrap=None)
 
 One relative timing quantity with its standard error and status.
 
-`status` is `"established"` only when the modality's coupling test was
-run and passed and none of its response parameters rests on a bound.
-Otherwise it is `"untested"`, `"at bound"` or `"not established (...)"`
+`status` is `"established"` only when the search settled, the modality's
+coupling test was run and passed and none of its response parameters rests on
+a bound. Otherwise it is `"not converged"`, `"untested"`, `"at bound"` or
+`"not established (...)"`
 and the standard error is conditional on a coupling that was not shown.
 
 ### Timing.established

@@ -47,6 +47,9 @@ TAPER = 0.2
 SCALE_LIKE = ("scale", "peak_scale", "decay", "width")
 OPTIMIZER = dict(maxiter=3000, ftol=1e-12, gtol=1e-6, maxcor=50, maxls=40)
 BOUND_TOLERANCE = 1e-3
+# A search that did not stop on its own tolerances still counts as settled when its largest
+# gradient entry is this small, absolutely or relative to the objective: the MAP fitter's gate.
+STATIONARY = dict(absolute=1e-3, relative=1e-6)
 MISSING_NOTE = (
     "samples are missing: the inverse-Hessian standard errors are too small and a missing "
     "block biases response widths upward; use bootstrap standard errors and treat widths "
@@ -157,15 +160,42 @@ def _minimize(value_gradient, u0):
         return value, gradient
 
     result = minimize(evaluate, u0, jac=True, method="L-BFGS-B", options=OPTIMIZER)
-    objective = float(result.fun)
+    stop = {0: "converged", 1: "budget"}.get(int(result.status), "line search")
+    gradient = float(np.max(np.abs(result.jac)))
+    return _ended(result.x, float(result.fun), gradient, stop, count[0], bad[0])
+
+
+def _ended(u, objective, gradient, stop, evaluations, nonfinite):
+    """One search's endpoint and how far it can be used.
+
+    ``stop`` is why the optimizer ended: ``"converged"`` (its gradient or decrease
+    tolerance), ``"budget"`` (iterations ran out), ``"line search"`` (no acceptable
+    step) or ``"non-finite"``. ``failed`` marks an endpoint with no usable objective.
+    ``settled`` marks one that is a stationary point as far as can be told: the
+    optimizer converged, or the largest gradient entry in the search coordinates
+    passes ``STATIONARY``. A line search often gives up at a minimum it cannot
+    improve, so the stop alone does not decide it.
+    """
+    # A rejected evaluation has a zero gradient, so a search can stop on one.
+    failed = not (np.isfinite(objective) and np.isfinite(gradient)) or objective >= REJECTED
+    small = gradient <= max(STATIONARY["absolute"], STATIONARY["relative"] * abs(objective))
     return dict(
-        u=result.x,
+        u=u,
         objective=objective,
-        evaluations=count[0],
-        nonfinite=bad[0],
-        # A rejected evaluation has a zero gradient, so a search can stop on one.
-        failed=not np.isfinite(objective) or objective >= REJECTED,
+        gradient=gradient,
+        stop="non-finite" if failed else stop,
+        evaluations=evaluations,
+        nonfinite=nonfinite,
+        failed=failed,
+        settled=not failed and (stop == "converged" or small),
     )
+
+
+def _better(run, other):
+    """Whether ``run`` is the better endpoint: a usable one beats a failed one."""
+    if run["failed"] != other["failed"]:
+        return other["failed"]
+    return run["objective"] < other["objective"]
 
 
 def _count(value, name):
@@ -184,9 +214,10 @@ def _replicates(value, name):
 class Timing:
     """One relative timing quantity with its standard error and status.
 
-    ``status`` is ``"established"`` only when the modality's coupling test was
-    run and passed and none of its response parameters rests on a bound.
-    Otherwise it is ``"untested"``, ``"at bound"`` or ``"not established (...)"``
+    ``status`` is ``"established"`` only when the search settled, the modality's
+    coupling test was run and passed and none of its response parameters rests on
+    a bound. Otherwise it is ``"not converged"``, ``"untested"``, ``"at bound"`` or
+    ``"not established (...)"``
     and the standard error is conditional on a coupling that was not shown.
     """
 
@@ -239,6 +270,11 @@ class WhittleResult:
         One row per entry of ``keys`` (participant, modality, feature).
     nonfinite : int
         Objective evaluations that were not finite and were rejected.
+    search : dict
+        How the search ended: ``stop`` (``"converged"``, ``"budget"``, ``"line search"``
+        or ``"non-finite"``), the largest ``gradient`` entry in the search coordinates,
+        whether the estimate is ``settled`` (converged or a small gradient), and the
+        number of ``unsettled`` runs among the scans and releases.
     notes : list of str
         Conditions that limit how far the estimate can be trusted.
     """
@@ -259,6 +295,7 @@ class WhittleResult:
     nonfinite: int
     hessian: dict
     x: np.ndarray
+    search: dict = field(default_factory=dict)
     seconds: dict = field(default_factory=dict)
     coupling: dict = field(default_factory=dict)
     bootstrap: dict = field(default_factory=dict)
@@ -442,7 +479,8 @@ class WhittleEstimator:
         for (m, q), grid in self.scans.items():
             index = self.free[m, q]
             pinned = [self._solve(lik, d, start, pin=([index], [value])) for value in grid]
-            k = int(np.argmin([r["objective"] for r in pinned]))
+            # A failed scan point has no objective to compare.
+            k = int(np.argmin([np.inf if r["failed"] else r["objective"] for r in pinned]))
             u = np.array(pinned[k]["u"])
             v = lik.physical(u)
             v[index] = grid[k]
@@ -450,7 +488,7 @@ class WhittleEstimator:
             released = self._solve(lik, d, u)
             runs += pinned + [released]
             profiles[m, q] = dict(grid=grid.tolist(), objective=[r["objective"] for r in pinned])
-            if best is None or released["objective"] < best["objective"]:
+            if best is None or _better(released, best):
                 best = released
             start = best["u"]
         return best, profiles, runs
@@ -775,11 +813,12 @@ class WhittleEstimator:
         x = v[: lik.n]
         extras = self._extras(lik, v)
         names = list(self.free)
-        if hessian:
-            cov, info = self._covariance(v, d)
-        else:
+        if best["failed"] or not hessian:
+            # Not asked for, or there is no objective to differentiate at an unusable endpoint.
             cov = np.full((len(names), len(names)), np.nan)
             info = dict(method="none", dropped=0, negative=0)
+        else:
+            cov, info = self._covariance(v, d)
         se = np.sqrt(np.clip(np.diag(cov), 0, None))
         values, derived_se, indistinct = self._derived(x, cov)
         at_bounds, bounded = self._bounds(x, extras)
@@ -802,7 +841,17 @@ class WhittleEstimator:
                 "relative width's standard error is unreliable"
             )
         if best["failed"]:
-            notes.append("the search ended on a non-finite objective; the estimate is unusable")
+            notes.append(
+                "the search ended on a non-finite objective or gradient; the estimate is unusable"
+            )
+        elif not best["settled"]:
+            reason = dict(budget="ran out of iterations").get(
+                best["stop"], "found no acceptable step"
+            )
+            notes.append(
+                f"the search {reason} before converging (largest gradient entry "
+                f"{best['gradient']:.2g}); the estimate may not be a minimum"
+            )
         result = WhittleResult(
             kernels={m: self._kernel(m, x) for m in p.modalities},
             parameters={k: (float(x[self.free[k]]), float(se[i])) for i, k in enumerate(names)},
@@ -824,6 +873,12 @@ class WhittleEstimator:
             objective=best["objective"],
             evaluations=sum(r["evaluations"] for r in runs),
             nonfinite=sum(r["nonfinite"] for r in runs),
+            search=dict(
+                stop=best["stop"],
+                gradient=best["gradient"],
+                settled=best["settled"],
+                unsettled=sum(not r["settled"] for r in runs),
+            ),
             hessian=info,
             x=v,
             notes=notes,
@@ -854,6 +909,11 @@ class WhittleEstimator:
             test = self._untapered()
             dt = test.data_for(problem)
             real, _, extra = self._search(test, dt, x0)
+            if real["failed"]:
+                result.notes.append(
+                    "the coupling test's search on the data ended on a non-finite objective or "
+                    "gradient; its p-values are undefined"
+                )
             xt = test.physical(real["u"])[: test.n]
             offsets = np.asarray(p.arrays(jnp.asarray(xt))[1])
             for m in self.estimated:
@@ -889,11 +949,15 @@ class WhittleEstimator:
                 scatter = objectives.std() if len(fits) else 0.0
                 every = [r for f in fits for r in f[2]] + list(extra)
                 result.coupling[m] = dict(
-                    p=float((1 + np.sum(objectives <= real["objective"])) / (len(fits) + 1)),
+                    # Without the data's own objective there is nothing to rank.
+                    p=np.nan
+                    if real["failed"]
+                    else float((1 + np.sum(objectives <= real["objective"])) / (len(fits) + 1)),
                     z=float((real["objective"] - objectives.mean()) / scatter)
                     if scatter
                     else np.nan,
                     surrogates=len(fits),
+                    unsettled=sum(not f[0]["settled"] for f in fits) + (not real["settled"]),
                     objective=real["objective"],
                     objectives=objectives.tolist(),
                     lags=None
@@ -905,8 +969,13 @@ class WhittleEstimator:
         for j, m in enumerate(self.estimated):
             # Timing is relative to the reference, so an estimated reference must pass too.
             tested = [m] + [r for r in (self.reference,) if r in self.estimated and r != m]
-            failed = [q for q in tested if q in result.coupling and result.coupling[q]["p"] > alpha]
-            if bounded.intersection(tested):
+            # An undefined p-value has not passed.
+            failed = [
+                q for q in tested if q in result.coupling and not result.coupling[q]["p"] <= alpha
+            ]
+            if not best["settled"]:
+                status = "not converged"
+            elif bounded.intersection(tested):
                 status = "at bound"
             elif m not in result.coupling:
                 status = "untested"
@@ -1060,7 +1129,8 @@ class WhittleEstimator:
         from ``result`` and drops any coloured private noise components.
         Its cost grows with the cube of a run's observations per participant
         group. Returns the fitted kernels, the exact objective, the parameter
-        vector and the evaluation counts. ``data`` may be omitted only for the
+        vector, the evaluation counts and how the search ended (``stop``,
+        ``gradient``, ``settled``). ``data`` may be omitted only for the
         result of this estimator's latest ``fit``.
         """
         jax, jnp, _, _ = runtime()
@@ -1086,6 +1156,9 @@ class WhittleEstimator:
             x=x,
             evaluations=fit["evaluations"],
             nonfinite=fit["nonfinite"],
+            stop=fit["stop"],
+            gradient=fit["gradient"],
+            settled=fit["settled"],
         )
 
 
