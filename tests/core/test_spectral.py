@@ -1,4 +1,5 @@
 import warnings
+from dataclasses import asdict
 
 import numpy as np
 import pytest
@@ -143,6 +144,85 @@ def test_spectral_timing_bound_is_local_to_the_estimated_modality():
     for quantities in (result.peak_delay, result.relative_width, result.squared_width_difference):
         assert quantities["third"].status == "at bound"
         assert quantities["slow"].status == "untested"
+
+
+def test_participant_jackknife_preserves_full_fit_and_coupling():
+    data = simulate(4, TWO, subjects=4, duration=160)
+    configured = model(TWO_RESPONSES)
+    options = dict(rounds=2, lag_starts=1, surrogates=3, random_state=0)
+    default = estimate_responses(configured, data, **options)
+    off = estimate_responses(configured, data, jackknife=False, **options)
+    np.testing.assert_equal(asdict(default), asdict(off))
+    assert default.summary() == off.summary()
+    assert default.jackknife is None and "unavailable" in default.summary()
+
+    result = estimate_responses(configured, data, jackknife=True, **options)
+    assert result.kernels == default.kernels and result.history == default.history
+    assert result.objective == default.objective and result.coupling == default.coupling
+    assert result.search == default.search and result.notes == default.notes
+    assert result.jackknife["usable"] == len(data)
+    assert "unavailable" not in result.summary()
+    for name in ("peak_delay", "squared_width_difference", "relative_width"):
+        timing = getattr(result, name)["slow"]
+        original = getattr(default, name)["slow"]
+        assert timing.value == original.value and timing.status == original.status
+        assert np.isnan(original.se) and np.isfinite(timing.se) and timing.se > 0
+        assert f"SE {timing.se:.3f}" in result.summary()
+
+
+@pytest.mark.parametrize("subjects", [3, 4])
+def test_jackknife_excludes_failed_search_but_keeps_bounds_and_early_stops(monkeypatch, subjects):
+    from scipy.optimize import OptimizeResult
+
+    # The first endpoint is the full fit. The first omission has a finite
+    # objective but an infinite gradient. The second stops early at the lag bound.
+    failed_lag = np.nan if subjects == 3 else -7
+    endpoints = iter([(3, 0), (failed_lag, np.inf), (9, 1), (2, 0), (4, 0)])
+    starts = []
+
+    def endpoint(fun, x0, **kwargs):
+        starts.append(x0.copy())
+        lag, gradient = next(endpoints)
+        x = x0.copy()
+        x[1] = lag
+        return OptimizeResult(fun=1.0, x=x, jac=[gradient], success=gradient == 0, status=1)
+
+    monkeypatch.setattr(spectral, "minimize", endpoint)
+    data = simulate(2, TWO, subjects=subjects, duration=96)
+    result = estimate_responses(model(TWO_RESPONSES), data, rounds=1, lag_starts=1, jackknife=True)
+    assert [x[1] for x in starts] == [0] + [3] * subjects
+    assert result.jackknife == dict(usable=subjects - 1, failed=1, at_bounds=1, unsettled=1)
+    assert "1 failed" in result.summary() and "1 at bounds" in result.summary()
+    assert result.peak_delay["slow"].value == 3 and not result.at_bounds
+    if subjects == 3:
+        for timing in (result.peak_delay, result.squared_width_difference, result.relative_width):
+            assert np.isnan(timing["slow"].se)
+        assert "unavailable" in result.summary()
+    else:
+        assert result.peak_delay["slow"].se == pytest.approx(np.sqrt(2) * np.std([9, 2, 4]))
+
+
+def test_jackknife_requires_three_participants():
+    data = simulate(1, TWO, subjects=2, duration=96)
+    with pytest.raises(ValueError, match="at least 3 participants"):
+        estimate_responses(model(TWO_RESPONSES), data, jackknife=True)
+
+
+def test_jackknife_omits_whole_participants_even_with_missing_modalities():
+    data = simulate(5, TWO, subjects=4, duration=120)
+    for s in ("s1", "s2", "s3"):
+        del data[s]["run"]["slow"]
+    # Omitting s0 removes all of the slow modality.
+    serial, parallel = (
+        estimate_responses(
+            model(TWO_RESPONSES), data, rounds=1, lag_starts=1, jackknife=True, n_jobs=jobs
+        )
+        for jobs in (1, 2)
+    )
+    assert serial.jackknife["failed"] == 1 and serial.jackknife["usable"] == 3
+    assert np.isfinite(serial.peak_delay["slow"].se)
+    assert serial.jackknife == parallel.jackknife
+    assert serial.peak_delay == parallel.peak_delay
 
 
 def test_spectral_search_reports_exhausted_budget(monkeypatch):

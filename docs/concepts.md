@@ -69,7 +69,7 @@ The idea is the same in both. A response delays and smooths the latent signal. A
 | --- | --- | --- |
 | Model | R-MSRM | GP-MSRM (`multimodalsrm.bayesian`) |
 | Why use it | In the alternating fit, stronger regularisation can increase or decrease the squared-width difference. Spectral estimation profiles out the latent power at each frequency. Regularisation still affects the cross-fitted loadings | The exact GP likelihood factorizes a run's whole covariance, which limits it to small problems. This likelihood is written one frequency at a time and its cost grows linearly with the number of samples |
-| What it returns | Kernels and, relative to a fixed reference, peak delay, squared-width difference and relative width with status. Standard errors are unavailable | Each estimated modality's peak delay and width relative to a reference, with standard errors and a status |
+| What it returns | Kernels and, relative to a fixed reference, peak delay, squared-width difference and relative width with status and optional participant jackknife standard errors | Each estimated modality's peak delay and width relative to a reference, with standard errors and a status |
 | How to use the result | Inspect `result.summary()` and fit with `result.fixed_responses(responses)` | Report the timing, reconstruct the latent time courses with `WhittleEstimator.infer_latent`, or continue to the exact MAP with `WhittleEstimator.exact_map` |
 
 **Only relative timing is identified.** Both need a reference modality and report the others relative to it. With Gaussian responses the data determine the lag difference and the difference of squared widths, not each width separately.
