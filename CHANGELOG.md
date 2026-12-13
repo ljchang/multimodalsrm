@@ -65,6 +65,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`estimate_responses` could select a failed lag start over a usable one.**
+  A lower objective could win even with a non-finite gradient. Response fits
+  and coupling tests now prefer starts with a finite objective and gradient,
+  then choose the lowest objective, even if the search stopped early.
+  Estimates change only in fits where a search failed.
+- **A spectral search that never left its start was reported as converged.**
+  When the first line search of L-BFGS-B finds no acceptable step it returns the
+  start and reports the zero decrease as convergence. `estimate_responses` now
+  reports that as `"line search"` and the estimate as `"not converged"` unless
+  the gradient there is small. No estimate changes.
 - **R-MSRM now reports where response bounds came from.** Even for an
   interior estimate, `optimization_diagnostics_["response_bounds"]["parameters"]`
   shows the limits on each free parameter and whether they came from the

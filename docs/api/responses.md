@@ -463,7 +463,7 @@ effect once the prior and the bounds are centred on it. Returns
 to merge into `BayesianPriors(filters=...)` beside any shape priors.
 ## estimate_responses
 
-`from multimodalsrm import estimate_responses` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L565)
+`from multimodalsrm import estimate_responses` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L577)
 
 ```python
 estimate_responses(
