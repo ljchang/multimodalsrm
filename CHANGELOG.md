@@ -31,6 +31,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Whittle standard errors need only part of the inverse Hessian.** When
+  a shifted Cholesky factorization rules out any discarded directions,
+  `whittle_estimate` solves for the free response columns. Other fits keep
+  the eigendecomposition and its diagnostics. On synthetic data with 27
+  participants, 20 and 16 features, 500 samples at 1 Hz, three factors and
+  `noise="diag_ou"` (4,000 parameters), the inverse step went from 3.03 to
+  0.21 s and the whole fit from 11.69 to 10.29 s (medians of three warm CPU
+  fits in separate processes). Relative covariance differences were below
+  6e-15 in Frobenius norm.
 - **Guidance for shared response timing in R-MSRM.** The API guide recommends
   estimating responses spectrally and then fitting with the kernels fixed.
   It compares timing and held-out prediction across penalty settings. The
@@ -75,6 +84,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A Whittle search could settle with a large gradient.** With three
+  participants, two features per modality, 100 samples, one factor and
+  white noise, 29 of 30 releases with log-width prior standard deviations
+  of 1e-6, 1e-9 or 1e-12 reported convergence despite large gradients.
+  `search["stop"]` keeps the optimizer's reason. `settled` now requires a
+  small gradient, and timing also requires the coupling search on the data
+  to settle. All 678 ordinary searches across the three noise models
+  retained their status. Point estimates are unchanged.
 - **`estimate_responses` could select a failed lag start over a usable one.**
   A lower objective could win even with a non-finite gradient. Response fits
   and coupling tests now prefer starts with a finite objective and gradient,

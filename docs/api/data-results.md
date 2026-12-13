@@ -228,7 +228,7 @@ Independently transform this participant on new stimulus runs.
 
 ## WhittleResult
 
-`from multimodalsrm.bayesian import WhittleResult` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L247)
+`from multimodalsrm.bayesian import WhittleResult` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L271)
 
 ```python
 WhittleResult(
@@ -309,8 +309,10 @@ nonfinite : int
 search : dict
     How the search ended: `stop` (`"converged"`, `"budget"`, `"line search"`
     or `"non-finite"`), the largest `gradient` entry in the search coordinates,
-    whether the estimate is `settled` (converged or a small gradient), and the
-    number of `unsettled` runs among the scans and releases.
+    whether the estimate is `settled` (usable with a largest absolute gradient
+    entry at most `max(0.001, 1e-6 * abs(objective))`), and the number of
+    `unsettled` runs among the scans and releases. A small objective decrease
+    can give `stop="converged"` even when the gradient is still large.
 notes : list of str
     Conditions that limit how far the estimate can be trusted.
 
@@ -322,7 +324,7 @@ WhittleResult.summary()
 
 ## Timing
 
-`from multimodalsrm.bayesian import Timing` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L214)
+`from multimodalsrm.bayesian import Timing` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L238)
 
 ```python
 Timing(value, se, status="untested", se_bootstrap=None)
@@ -338,8 +340,8 @@ Timing(value, se, status="untested", se_bootstrap=None)
 
 One relative timing quantity with its standard error and status.
 
-`status` is `"established"` only when the search settled, the modality's
-coupling test was run and passed and none of its response parameters rests on
+`status` is `"established"` only when both searches on the data settled,
+the modality's coupling test passed and none of its response parameters rests on
 a bound. Otherwise it is `"not converged"`, `"untested"`, `"at bound"` or
 `"not established (...)"`
 and the standard error is conditional on a coupling that was not shown.

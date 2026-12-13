@@ -33,6 +33,8 @@ import warnings
 from dataclasses import dataclass, field
 
 import numpy as np
+from scipy.linalg import cho_factor, cho_solve
+from scipy.linalg import norm as matrix_norm
 from scipy.optimize import minimize
 from scipy.stats import norm
 
@@ -47,8 +49,7 @@ TAPER = 0.2
 SCALE_LIKE = ("scale", "peak_scale", "decay", "width")
 OPTIMIZER = dict(maxiter=3000, ftol=1e-12, gtol=1e-6, maxcor=50, maxls=40)
 BOUND_TOLERANCE = 1e-3
-# A search that did not stop on its own tolerances still counts as settled when its largest
-# gradient entry is this small, absolutely or relative to the objective: the MAP fitter's gate.
+# Apply the MAP fitter's gradient threshold even after a small objective decrease.
 STATIONARY = dict(absolute=1e-3, relative=1e-6)
 MISSING_NOTE = (
     "samples are missing: the inverse-Hessian standard errors are too small and a missing "
@@ -171,10 +172,9 @@ def _ended(u, objective, gradient, stop, evaluations, nonfinite):
     ``stop`` is why the optimizer ended: ``"converged"`` (its gradient or decrease
     tolerance), ``"budget"`` (iterations ran out), ``"line search"`` (no acceptable
     step) or ``"non-finite"``. ``failed`` marks an endpoint with no usable objective.
-    ``settled`` marks one that is a stationary point as far as can be told: the
-    optimizer converged, or the largest gradient entry in the search coordinates
-    passes ``STATIONARY``. A line search often gives up at a minimum it cannot
-    improve, so the stop alone does not decide it.
+    ``settled`` requires a usable endpoint whose largest absolute gradient entry
+    in the search coordinates passes ``STATIONARY``. A concentrated prior can
+    make the objective decrease tiny while other coordinates are still steep.
     """
     # A rejected evaluation has a zero gradient, so a search can stop on one.
     failed = not (np.isfinite(objective) and np.isfinite(gradient)) or objective >= REJECTED
@@ -187,7 +187,7 @@ def _ended(u, objective, gradient, stop, evaluations, nonfinite):
         evaluations=evaluations,
         nonfinite=nonfinite,
         failed=failed,
-        settled=not failed and (stop == "converged" or small),
+        settled=not failed and small,
     )
 
 
@@ -196,6 +196,30 @@ def _better(run, other):
     if run["failed"] != other["failed"]:
         return other["failed"]
     return run["objective"] < other["objective"]
+
+
+def _cholesky_covariance(H, indices, rtol):
+    """Selected inverse block, or None if an eigenvalue might need truncating."""
+    n = len(H)
+    # If H - shift*I is positive definite, lambda_min(H) > shift and
+    # lambda_max(H) <= ||H||_1. Double the larger of the cutoff and the
+    # Cholesky roundoff scale n*eps*trace(H), using trace(H) <= n*||H||_1.
+    margin = max(rtol, n**2 * np.finfo(H.dtype).eps)
+    shift = 2 * margin * matrix_norm(H, 1, check_finite=False)
+    if not np.isfinite(shift):
+        return None
+    work = H.copy(order="F")
+    work[np.diag_indices(n)] -= shift
+    try:
+        cho_factor(work, lower=True, overwrite_a=True, check_finite=False)
+        # The shift only tests the spectrum. Solve with the original Hessian.
+        work[:] = H
+        factor = cho_factor(work, lower=True, overwrite_a=True, check_finite=False)
+    except np.linalg.LinAlgError:
+        return None
+    rhs = np.zeros((n, len(indices)), order="F")
+    rhs[indices, np.arange(len(indices))] = 1
+    return cho_solve(factor, rhs, check_finite=False)[indices]
 
 
 def _count(value, name):
@@ -214,8 +238,8 @@ def _replicates(value, name):
 class Timing:
     """One relative timing quantity with its standard error and status.
 
-    ``status`` is ``"established"`` only when the search settled, the modality's
-    coupling test was run and passed and none of its response parameters rests on
+    ``status`` is ``"established"`` only when both searches on the data settled,
+    the modality's coupling test passed and none of its response parameters rests on
     a bound. Otherwise it is ``"not converged"``, ``"untested"``, ``"at bound"`` or
     ``"not established (...)"``
     and the standard error is conditional on a coupling that was not shown.
@@ -273,8 +297,10 @@ class WhittleResult:
     search : dict
         How the search ended: ``stop`` (``"converged"``, ``"budget"``, ``"line search"``
         or ``"non-finite"``), the largest ``gradient`` entry in the search coordinates,
-        whether the estimate is ``settled`` (converged or a small gradient), and the
-        number of ``unsettled`` runs among the scans and releases.
+        whether the estimate is ``settled`` (usable with a largest absolute gradient
+        entry at most ``max(0.001, 1e-6 * abs(objective))``), and the number of
+        ``unsettled`` runs among the scans and releases. A small objective decrease
+        can give ``stop="converged"`` even when the gradient is still large.
     notes : list of str
         Conditions that limit how far the estimate can be trusted.
     """
@@ -535,9 +561,13 @@ class WhittleEstimator:
         Q = self._rotations(v)
         if Q is not None:
             H = H + (np.trace(H) / len(H)) * (Q @ Q.T)
+        indices = np.array(list(self.free.values()))
+        covariance = _cholesky_covariance(H, indices, rtol)
+        if covariance is not None:
+            return covariance, dict(method=method, dropped=0, negative=0)
         values, vectors = np.linalg.eigh(H)
         keep = values > rtol * values[-1]
-        rows = vectors[np.array(list(self.free.values()))][:, keep]
+        rows = vectors[indices][:, keep]
         info = dict(method=method, dropped=int((~keep).sum()), negative=int((values < 0).sum()))
         return (rows / values[keep]) @ rows.T, info
 
@@ -845,11 +875,13 @@ class WhittleEstimator:
                 "the search ended on a non-finite objective or gradient; the estimate is unusable"
             )
         elif not best["settled"]:
-            reason = dict(budget="ran out of iterations").get(
-                best["stop"], "found no acceptable step"
-            )
+            reason = {
+                "converged": "stopped on a small objective decrease",
+                "budget": "ran out of iterations before converging",
+                "line search": "found no acceptable step before converging",
+            }[best["stop"]]
             notes.append(
-                f"the search {reason} before converging (largest gradient entry "
+                f"the search {reason} (largest gradient entry "
                 f"{best['gradient']:.2g}); the estimate may not be a minimum"
             )
         result = WhittleResult(
@@ -905,6 +937,7 @@ class WhittleEstimator:
                 },
             )
         resampled = time.perf_counter()
+        coupling_unsettled = False
         if surrogates:
             test = self._untapered()
             dt = test.data_for(problem)
@@ -913,6 +946,12 @@ class WhittleEstimator:
                 result.notes.append(
                     "the coupling test's search on the data ended on a non-finite objective or "
                     "gradient; its p-values are undefined"
+                )
+            elif not real["settled"]:
+                coupling_unsettled = True
+                result.notes.append(
+                    "the coupling test's search on the data did not settle "
+                    f"(largest gradient entry {real['gradient']:.2g}); timing is not established"
                 )
             xt = test.physical(real["u"])[: test.n]
             offsets = np.asarray(p.arrays(jnp.asarray(xt))[1])
@@ -973,7 +1012,7 @@ class WhittleEstimator:
             failed = [
                 q for q in tested if q in result.coupling and not result.coupling[q]["p"] <= alpha
             ]
-            if not best["settled"]:
+            if not best["settled"] or coupling_unsettled:
                 status = "not converged"
             elif bounded.intersection(tested):
                 status = "at bound"
