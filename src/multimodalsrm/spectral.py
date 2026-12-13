@@ -376,23 +376,36 @@ class _Part:
         return float(logdet + fitted.sum() + (self.power / variance).sum())
 
 
-def _endpoint(result):
-    """Use the Whittle stationarity thresholds even if L-BFGS-B stopped early."""
+def _endpoint(result, start):
+    """Use the Whittle stationarity thresholds even if L-BFGS-B stopped early.
+
+    When its first line search finds no acceptable step, L-BFGS-B returns the
+    start and reports the zero decrease as convergence. That is a failed line
+    search unless the gradient there is small.
+    """
     gradient = float(np.max(np.abs(result.jac)))
     failed = not (np.isfinite(result.fun) and np.isfinite(gradient))
+    small = gradient <= max(1e-3, 1e-6 * abs(result.fun))
+    converged = bool(result.success) and (small or not np.array_equal(result.x, start))
     if failed:
         stop = "non-finite"
-    elif result.success:
+    elif converged:
         stop = "converged"
     else:
         stop = "budget" if result.status == 1 else "line search"
-    small = gradient <= max(1e-3, 1e-6 * abs(result.fun))
     return dict(
         stop=stop,
         gradient=gradient,
         failed=failed,
-        settled=not failed and bool(result.success or small),
+        settled=not failed and (converged or small),
     )
+
+
+def _better(run, other):
+    """A usable endpoint beats a failed one, even if it has not settled."""
+    if run.search["failed"] != other.search["failed"]:
+        return other.search["failed"]
+    return run.fun < other.fun
 
 
 class _Problem:
@@ -528,10 +541,9 @@ class _Problem:
                 lo, hi = bounds[i]
                 x0[i] = lo + fraction * (hi - lo)
             result = minimize(self.objective, x0, method="L-BFGS-B", bounds=bounds)
-            result.search = _endpoint(result)
+            result.search = _endpoint(result, x0)
             unsettled += not result.search["settled"]
-            # A finite early stop still competes on objective, just as before.
-            if best is None or result.fun < best.fun:
+            if best is None or _better(result, best):
                 best = result
         best.search["unsettled"] = unsettled
         return best
@@ -668,7 +680,10 @@ def estimate_responses(
             )
         best = problem.solve(fractions)
         if best.search["failed"]:
-            notes.append(f"round {number + 1} ended with a non-finite objective or gradient")
+            notes.append(
+                f"all starts failed in round {number + 1} with a non-finite objective or gradient, "
+                "so the round's estimate is unusable"
+            )
         elif not best.search["settled"]:
             notes.append(f"round {number + 1} did not converge ({best.search['stop']})")
         if number + 1 < rounds:
@@ -803,7 +818,9 @@ def _coupling(problem, owns, modalities, estimated, fractions, surrogates, rando
     observed = problem.solve(starts)
     result, notes = {}, []
     if observed.search["failed"]:
-        notes.append("coupling search on the data failed, so p-values are undefined")
+        notes.append(
+            "all starts failed in the coupling search on the data, so p-values are undefined"
+        )
     elif not observed.search["settled"]:
         notes.append(f"coupling search on the data did not converge ({observed.search['stop']})")
     for m in estimated:

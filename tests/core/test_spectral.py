@@ -116,17 +116,101 @@ def test_spectral_search_reports_exhausted_budget(monkeypatch):
     assert any("budget" in note for note in result.notes)
 
 
+@pytest.mark.filterwarnings(
+    "ignore:invalid value encountered in subtract:RuntimeWarning:scipy.optimize._numdiff"
+)
+def test_double_gamma_failed_start_cannot_replace_a_usable_fit():
+    # The start at lag 15 reaches both upper scale bounds. A backward difference
+    # in undershoot_scale then puts the undershoot before the peak. The gradient
+    # is infinite even though the objective beats that of the start at lag 6.
+    kernel = DoubleGamma(
+        peak_scale=0.998, undershoot_shape=3.0 + 1e-9, undershoot_scale=1.998, undershoot_ratio=0.4
+    )
+    bounds = {"peak_scale": (0.9, 1.0), "undershoot_scale": (1.8, 2.0), "lag": (-3, 24)}
+    fixed = {p: v for p, v in kernel.parameters.items() if p not in bounds}
+    slow = Response(kernel, fixed=fixed, bounds=bounds)
+    design = {m: (k, step, 1, 0.1) for m, (k, step, _, _) in TWO.items()}
+    result = estimate_responses(
+        model({**TWO_RESPONSES, "slow": slow}, factors=1),
+        simulate(1, design, subjects=1, duration=52.0, factors=1),
+        rounds=1,
+        lag_starts=2,
+    )
+    assert not result.search["failed"]
+    assert result.kernels["slow"].lag == pytest.approx(6.0)
+    # The usable start never left lag 6: its first line search found no step, which
+    # L-BFGS-B reports as convergence. Neither start settled.
+    assert result.search["stop"] == "line search" and result.search["unsettled"] == 2
+    assert result.status == "not converged"
+
+
+@pytest.mark.filterwarnings(
+    "ignore:invalid value encountered in subtract:RuntimeWarning:scipy.optimize._numdiff"
+)
+def test_spectral_search_prefers_usable_lag_start_for_fit_and_coupling():
+    """Fit a Gaussian constrained to have no support before time zero."""
+
+    class CausalGaussian(Gaussian):
+        def __post_init__(self):
+            super().__post_init__()
+            if self.support[0] < 0:
+                raise ValueError("response must be causal")
+
+    # Starts are 3 and 7. At 3 the first width difference violates lag >= 6 * width.
+    # Its objective is lower, but the infinite gradient makes that start unusable.
+    slow = Response(CausalGaussian(0.5, 3.0), bounds={"width": (0.1, 2.0), "lag": (-1, 11)})
+    result = estimate_responses(
+        model({**TWO_RESPONSES, "slow": slow}, factors=1),
+        simulate(2, TWO, subjects=3, duration=96.0, factors=1),
+        rounds=1,
+        lag_starts=2,
+        surrogates=3,
+        random_state=0,
+    )
+    assert not result.search["failed"]
+    assert result.kernels["slow"].lag == pytest.approx(7.0)
+    assert result.search["stop"] == "line search" and result.status == "not converged"
+    test = result.coupling["slow"]
+    assert not test["search"]["failed"]
+    assert test["surrogates"] == 3 and test["nonfinite"] == 0
+    assert np.isfinite(test["p_value"])
+
+
+def test_spectral_ranking_keeps_unsettled_endpoints_eligible():
+    """Compare injected endpoints with a finite early stop, convergence and failure."""
+    from scipy.optimize import OptimizeResult
+
+    def endpoint(value, status, moved=1.0):
+        run = OptimizeResult(fun=value, jac=[1.0], x=[moved], status=status, success=status == 0)
+        run.search = spectral._endpoint(run, [0.0])
+        return run
+
+    early = endpoint(1.0, 1)
+    converged = endpoint(2.0, 0)
+    failed = endpoint(np.nan, 2)
+    assert not early.search["settled"] and not early.search["failed"]
+    assert spectral._better(early, converged)
+    assert not spectral._better(converged, early)
+    assert spectral._better(early, failed)
+    assert not spectral._better(failed, early)
+    assert not spectral._better(early, early)
+    # A reported convergence at the start with a large gradient is a failed line search.
+    stalled = endpoint(2.0, 0, moved=0.0)
+    assert stalled.search["stop"] == "line search" and not stalled.search["settled"]
+    assert converged.search["stop"] == "converged" and converged.search["settled"]
+
+
 def test_coupling_failed_data_search_has_no_p_value():
     # The first difference in peak scale puts the peak beyond the undershoot.
     # L-BFGS-B can report success with an infinite gradient at the starting value.
     kernel = DoubleGamma(undershoot_shape=6.0 + 1e-9)
-    fixed = {p: v for p, v in kernel.parameters.items() if p != "peak_scale"}
+    fixed = {p: v for p, v in kernel.parameters.items() if p not in ("peak_scale", "lag")}
     responses = {**TWO_RESPONSES, "slow": Response(kernel, fixed=fixed)}
     result = estimate_responses(
         model(responses),
         simulate(2, TWO, subjects=3, duration=96.0),
         rounds=1,
-        lag_starts=1,
+        lag_starts=2,
         surrogates=3,
         random_state=0,
     )
@@ -135,6 +219,8 @@ def test_coupling_failed_data_search_has_no_p_value():
     assert test["nonfinite"] == 3 and test["surrogates"] == 0
     assert any("undefined" in note for note in result.notes)
     assert result.search["stop"] == "non-finite" and result.search["failed"]
+    assert result.search["unsettled"] == 2
+    assert any("all starts failed" in note for note in result.notes)
     assert result.status == "not converged"
 
 
