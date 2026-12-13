@@ -66,7 +66,7 @@ $$
 \sum_{\ell=1}^{L_r-1}\lVert z_{r,\ell+1}-z_{r\ell}\rVert^2.
 $$
 
-Here $\Delta$ is `latent_dt`, $d_r=(L_r-1)\Delta$ is the numerical grid duration, and $a_{r\ell}$ are duration-normalized trapezoid weights. Pair loading scaling uses $s_{im}=1$; feature scaling uses $s_{im}=P_{im}$. The strengths are $\lambda_W=$ `loading_ridge`, $\lambda_Z=$ `latent_ridge` and $\lambda_T=\lambda_Z\tau^2$, where $\tau$ is `latent_timescale`. The latent terms therefore combine into $\lambda_Z\left(\mathcal P_Z+\tau^2\mathcal P_T\right)$: a sinusoid of angular frequency $\omega$ costs $1+\tau^2\omega^2$ times a constant of equal amplitude, which is the penalty form of a prior with correlation time $\tau$. The deprecated `temporal_strength` sets $\lambda_T$ directly. $\mathcal P_h$ contains any configured response penalties. Exact shared latent trajectories add no graph penalty.
+Here $\Delta$ is `latent_dt`, $d_r=(L_r-1)\Delta$ is the numerical grid duration, and $a_{r\ell}$ are duration-normalized trapezoid weights. Pair loading scaling uses $s_{im}=1$; feature scaling uses $s_{im}=P_{im}$. The strengths are $\lambda_W=$ `loading_ridge`, $\lambda_Z=$ `latent_ridge` and $\lambda_T=\lambda_Z\tau^2$, where $\tau$ is `latent_timescale`. The latent terms therefore combine into $\lambda_Z\left(\mathcal P_Z+\tau^2\mathcal P_T\right)$. For a grid cosine mode of angular frequency $\omega$, the first difference multiplies the amplitude by $2\sin(\omega\Delta/2)$. Relative to the ridge term alone the multiplier is $1+4\tau^2\sin^2(\omega\Delta/2)/\Delta^2$, approximately $1+\tau^2\omega^2$ only for $\omega\Delta\ll1$. The deprecated `temporal_strength` sets $\lambda_T$ directly. $\mathcal P_h$ contains any configured response penalties. Exact shared latent trajectories add no graph penalty.
 
 Training alternates latent, loading and response updates. Predictions invert the stored preprocessing to return supplied data units. These are point estimates; the regularizers do not make this a posterior sampler. See [R settings](api-guide.md#r-msrm-settings).
 
@@ -140,7 +140,7 @@ y_{im}(\omega)=a_m(\omega)\,\widehat W_{im}\,z(\omega)+\varepsilon_{im}(\omega),
 \qquad a_m(\omega)=g_m\,\widetilde H_m(\omega),
 $$
 
-with one latent vector $z(\omega)$ shared by everyone, a gain $g_m$ per modality and noise of variance $v_m$ (one per frequency band with `noise_bands`). The latent has a free covariance at every frequency and is profiled out. With
+with one latent vector $z(\omega)$ shared by everyone, a gain $g_m$ per modality and noise of variance $v_m$ (one per frequency band with `noise_bands`). The latent has a free covariance at every frequency and is profiled out. The latent penalty affects this objective only through the cross-fitted loadings $\widehat W_{im}$. With
 
 $$
 r(\omega)=\sum_m\frac{\overline{a_m}}{v_m}\sum_i\widehat W_{im}^{\mathsf T}y_{im}(\omega),

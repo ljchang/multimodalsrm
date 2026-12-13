@@ -4,8 +4,8 @@ A response delays and smooths the latent. In the frequency domain a delay is a
 phase shift that grows with frequency and smoothing is an attenuation that
 grows with frequency, so the response of one modality *relative to another* can
 be read from how the two modalities' shared signals differ in phase and
-amplitude across frequencies. Nothing about the latent prior enters:
-the latent's power at every frequency is treated as unknown.
+amplitude across frequencies. Latent power at every frequency is unknown.
+The latent penalty enters only through the cross-fitted loadings.
 
 The procedure is:
 
@@ -113,6 +113,48 @@ def _transfer(family, parameters, omega, template):
     return (values[None, :] * np.exp(-1j * np.outer(omega, grid))).sum(axis=1) * step
 
 
+def _spread(kernel):
+    """Match Whittle's standard deviation of the absolute response on its support."""
+    if isinstance(kernel, Identity):
+        return 0.0
+    t = np.linspace(*kernel.support, 8193)
+    h = np.abs(kernel.evaluate(t))
+    mean = np.sum(t * h) / np.sum(h)
+    return float(np.sqrt(np.sum((t - mean) ** 2 * h) / np.sum(h)))
+
+
+@dataclass(frozen=True)
+class SpectralTiming:
+    """A reference-relative estimate. Spectral estimation supplies no SE, so ``se`` is NaN."""
+
+    value: float
+    se: float = np.nan
+    status: str = "untested"
+
+    @property
+    def established(self):
+        """Whether the search settled, the response is interior and coupling passed."""
+        return self.status == "established"
+
+    def __str__(self):
+        value = f"{self.value:.3f}"
+        return f"{value} established" if self.established else f"[{value}] {self.status}"
+
+
+def _timing_status(modality, settled, bounded, coupling):
+    """Whittle's precedence for timing relative to a fixed reference."""
+    if not settled:
+        return "not converged"
+    if modality in bounded:
+        return "at bound"
+    if coupling is None:
+        return "untested"
+    p = coupling[modality]["p_value"]
+    if p <= 0.05:
+        return "established"
+    return f"not established ({modality} coupling test p = {p:.2f})"
+
+
 @dataclass(frozen=True)
 class SpectralResponses:
     """Response kernels estimated in the frequency domain.
@@ -123,6 +165,15 @@ class SpectralResponses:
     difference and the difference of squared widths are determined by the
     data, so the reported width of the estimated modality depends on the
     width assumed for the reference.
+
+    ``peak_delay``, ``squared_width_difference`` and ``relative_width`` map each
+    estimated modality to a ``SpectralTiming``. The first two subtract the
+    reference's peak delay and squared temporal spread, respectively.
+    Spread is the standard deviation of the absolute kernel normalized as a
+    density, zero for Identity. Relative width is the signed square root of
+    the squared-width difference. A timing is established only if the final
+    search settled, the modality has no response parameter in ``at_bounds``
+    and its coupling p-value is at most 0.05.
 
     ``coupling`` is present when surrogates were requested. For each estimated
     modality it gives ``p_value``, the share of phase-randomized surrogates
@@ -153,6 +204,32 @@ class SpectralResponses:
     notes: tuple = field(default_factory=tuple)
     status: str = "untested"
     search: dict = field(default_factory=dict)
+    peak_delay: dict[str, SpectralTiming] = field(default_factory=dict)
+    squared_width_difference: dict[str, SpectralTiming] = field(default_factory=dict)
+    relative_width: dict[str, SpectralTiming] = field(default_factory=dict)
+    at_bounds: tuple[str, ...] = ()
+
+    def summary(self):
+        """Show the coupling tests, relative timing, response bounds and notes."""
+        lines = [
+            f"objective {self.objective:.2f}, reference modality {self.reference}",
+            "Timing standard errors are unavailable.",
+        ]
+        for m, delay in self.peak_delay.items():
+            test = self.coupling[m] if self.coupling is not None else None
+            tested = (
+                f"p = {test['p_value']:.3f} ({test['surrogates']} surrogates)"
+                if test
+                else "not run"
+            )
+            lines.append(f"{m}: coupling test {tested}")
+            lines.append(f"  peak delay                {delay}")
+            lines.append(f"  squared-width difference  {self.squared_width_difference[m]}")
+            lines.append(f"  relative width            {self.relative_width[m]}")
+        if self.at_bounds:
+            lines.append("at bounds: " + ", ".join(self.at_bounds))
+        lines.extend(f"note: {note}" for note in self.notes)
+        return "\n".join(lines)
 
     def fixed_responses(self, responses):
         """``responses`` with every modality's kernel fixed at its estimate."""
@@ -613,8 +690,8 @@ def estimate_responses(
     fits in that many worker processes (-1 for every core); the result does not
     depend on it.
 
-    Returns a ``SpectralResponses``. To use the estimates, fit with
-    ``MultimodalSRM(responses=result.fixed_responses(responses))``.
+    Returns a ``SpectralResponses``. Inspect ``result.summary()`` before fitting
+    with ``model.set_params(responses=result.fixed_responses(model.responses)).fit(data)``.
 
     Estimated responses must be shared across participants. A modality may have
     fewer features than the model has factors, and participants need not have
@@ -700,13 +777,16 @@ def estimate_responses(
                 for m in estimated
             }
         )
-    for (lo, hi), value, name in zip(
+    at_bounds, bounded = [], set()
+    for (lo, hi), value, (m, p) in zip(
         problem.bounds,
         best.x[: problem.n_kernel],
-        [f"{m}.{p}" for m, free in zip(modalities, problem.free) for p in free],
+        [(m, p) for m, free in zip(modalities, problem.free) for p in free],
     ):
         if min(value - lo, hi - value) <= 1e-6 * max(1.0, hi - lo):
-            notes.append(f"{name} at a bound")
+            at_bounds.append(f"{m}.{p}")
+            bounded.add(m)
+            notes.append(f"{m}.{p} at a bound")
     for m in sorted({m for part in problem.parts for m in part.irregular}):
         notes.append(f"{m} is not regularly sampled: its usable frequencies are approximate")
     coupling = None
@@ -724,6 +804,15 @@ def estimate_responses(
         notes.append("coupling test was not run, so estimates are conditional on coupling")
     if not best.search["settled"]:
         status = "not converged"
+    peaks, differences, widths = {}, {}, {}
+    reference_peak = peak_delay(kernels[reference])
+    reference_variance = _spread(kernels[reference]) ** 2
+    for m in estimated:
+        timing = _timing_status(m, best.search["settled"], bounded, coupling)
+        d = _spread(kernels[m]) ** 2 - reference_variance
+        peaks[m] = SpectralTiming(peak_delay(kernels[m]) - reference_peak, status=timing)
+        differences[m] = SpectralTiming(d, status=timing)
+        widths[m] = SpectralTiming(float(np.sign(d) * np.sqrt(abs(d))), status=timing)
     gains = np.zeros(len(modalities))
     gains[problem.gain_index] = best.x[problem.n_kernel : problem.n_kernel + problem.n_gain]
     noise = best.x[problem.n_kernel + problem.n_gain :].reshape(len(modalities), noise_bands)
@@ -738,6 +827,10 @@ def estimate_responses(
         notes=tuple(notes),
         status=status,
         search=best.search,
+        peak_delay=peaks,
+        squared_width_difference=differences,
+        relative_width=widths,
+        at_bounds=tuple(at_bounds),
     )
 
 

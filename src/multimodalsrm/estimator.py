@@ -90,9 +90,10 @@ class MultimodalSRM(BaseEstimator):
 
     ``latent_timescale`` (default 2.0, in timestamp units, normally seconds)
     sets how smooth the latent response is assumed to be. The latent penalty is
-    ``latent_ridge * (mean z**2 + latent_timescale**2 * mean (dz/dt)**2)``: a
-    fluctuation with period ``2 * pi * latent_timescale`` costs twice as much
-    as a constant of the same amplitude, and faster fluctuations cost more.
+    ``latent_ridge * (mean z**2 + latent_timescale**2 * mean (dz/dt)**2)``
+    with first differences for the derivative. On a fine grid, a fluctuation
+    with period ``2 * pi * latent_timescale`` costs about twice as much as a
+    constant of the same root mean square.
     Increase it for a smoother latent, decrease it to follow faster changes;
     zero removes the link between neighbouring latent nodes, which leaves
     nodes without an observation unconstrained. It is a prior correlation time,

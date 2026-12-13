@@ -463,7 +463,7 @@ effect once the prior and the bounds are centred on it. Returns
 to merge into `BayesianPriors(filters=...)` beside any shape priors.
 ## estimate_responses
 
-`from multimodalsrm import estimate_responses` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L577)
+`from multimodalsrm import estimate_responses` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L654)
 
 ```python
 estimate_responses(
@@ -507,8 +507,8 @@ starting lags tried across each lag's bounds. `n_jobs` runs the surrogate
 fits in that many worker processes (-1 for every core); the result does not
 depend on it.
 
-Returns a `SpectralResponses`. To use the estimates, fit with
-`MultimodalSRM(responses=result.fixed_responses(responses))`.
+Returns a `SpectralResponses`. Inspect `result.summary()` before fitting
+with `model.set_params(responses=result.fixed_responses(model.responses)).fit(data)`.
 
 Estimated responses must be shared across participants. A modality may have
 fewer features than the model has factors, and participants need not have
@@ -519,7 +519,7 @@ trades them against each other: compare `peak_delay` of the result, not
 the individual parameters.
 ## SpectralResponses
 
-`from multimodalsrm import SpectralResponses` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L117)
+`from multimodalsrm import SpectralResponses` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L159)
 
 ```python
 SpectralResponses(
@@ -533,6 +533,10 @@ SpectralResponses(
     notes=tuple(),
     status="untested",
     search=dict(),
+    peak_delay=dict(),
+    squared_width_difference=dict(),
+    relative_width=dict(),
+    at_bounds=(),
 )
 ```
 
@@ -549,6 +553,10 @@ SpectralResponses(
 | `notes` | `tuple` | `tuple() (new per instance)` |
 | `status` | `str` | `"untested"` |
 | `search` | `dict` | `dict() (new per instance)` |
+| `peak_delay` | `dict[str, SpectralTiming]` | `dict() (new per instance)` |
+| `squared_width_difference` | `dict[str, SpectralTiming]` | `dict() (new per instance)` |
+| `relative_width` | `dict[str, SpectralTiming]` | `dict() (new per instance)` |
+| `at_bounds` | `tuple[str, ...]` | `()` |
 
 Response kernels estimated in the frequency domain.
 
@@ -558,6 +566,15 @@ was held fixed: with two Gaussian responses, for example, only the lag
 difference and the difference of squared widths are determined by the
 data, so the reported width of the estimated modality depends on the
 width assumed for the reference.
+
+`peak_delay`, `squared_width_difference` and `relative_width` map each
+estimated modality to a `SpectralTiming`. The first two subtract the
+reference's peak delay and squared temporal spread, respectively.
+Spread is the standard deviation of the absolute kernel normalized as a
+density, zero for Identity. Relative width is the signed square root of
+the squared-width difference. A timing is established only if the final
+search settled, the modality has no response parameter in `at_bounds`
+and its coupling p-value is at most 0.05.
 
 `coupling` is present when surrogates were requested. For each estimated
 modality it gives `p_value`, the share of phase-randomized surrogates
@@ -577,6 +594,14 @@ failed or settled, and the number of unsettled starts in that round.
 `noise` are nuisance estimates (noise as log variance per frequency
 band), and `notes` lists limitations on the estimate.
 
+### SpectralResponses.summary
+
+```python
+SpectralResponses.summary()
+```
+
+Show the coupling tests, relative timing, response bounds and notes.
+
 ### SpectralResponses.fixed_responses
 
 ```python
@@ -584,6 +609,29 @@ SpectralResponses.fixed_responses(responses)
 ```
 
 `responses` with every modality's kernel fixed at its estimate.
+
+## SpectralTiming
+
+`from multimodalsrm import SpectralTiming` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L127)
+
+```python
+SpectralTiming(value, se=np.nan, status="untested")
+```
+
+
+| Field | Type | Default |
+| --- | --- | --- |
+| `value` | `float` | `required` |
+| `se` | `float` | `np.nan` |
+| `status` | `str` | `"untested"` |
+
+A reference-relative estimate. Spectral estimation supplies no SE, so `se` is NaN.
+
+### SpectralTiming.established
+
+`SpectralTiming.established` (property)
+
+Whether the search settled, the response is interior and coupling passed.
 
 ## transfer_function
 

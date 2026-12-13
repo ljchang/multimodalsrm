@@ -50,6 +50,17 @@ def test_numerically_transformed_families_recover_peak_delay(truth, start, optio
     data = simulate(7, design, subjects=10, duration=400.0)
     result = estimate_responses(model(responses), data, rounds=2)
     assert abs(peak_delay(result.kernels["x"]) - peak_delay(truth)) < 0.4
+    kernel, reference = result.kernels["x"], result.kernels["fast"]
+    assert result.peak_delay["x"].value == peak_delay(kernel) - peak_delay(reference)
+
+    def variance(k):
+        t = np.linspace(*k.support, 8193)
+        weights = np.abs(k.evaluate(t))
+        return np.average((t - np.average(t, weights=weights)) ** 2, weights=weights)
+
+    d = variance(kernel) - variance(reference)
+    assert result.squared_width_difference["x"].value == pytest.approx(d)
+    assert result.relative_width["x"].value == pytest.approx(np.sign(d) * np.sqrt(abs(d)))
 
 
 @pytest.mark.parametrize(

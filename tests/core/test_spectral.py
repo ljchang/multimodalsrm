@@ -100,6 +100,51 @@ def test_skipped_coupling_test_marks_estimates_conditional():
     assert not any("coupling" in str(w.message) for w in caught)
 
 
+def test_spectral_timing_survives_fixed_fit():
+    # A nonzero reference peak and a narrower estimated modality exercise both signs.
+    responses = {
+        "fast": Response(Gaussian(4.0, 3.0), estimate=False),
+        "slow": Response(Gaussian(1.0), fixed={"width": 1.0}, bounds={"lag": (-9, 9)}),
+    }
+    data = simulate(4, {"fast": TWO["slow"], "slow": TWO["fast"]}, subjects=4, duration=160)
+    configured = model(responses)
+    result = estimate_responses(configured, data, rounds=1)
+    fitted = configured.set_params(responses=result.fixed_responses(responses)).fit(data)
+    report = fitted.timing_report(reference="fast")
+    assert all(kernels == result.kernels for kernels in fitted.subject_kernels_.values())
+    assert all(not r.free_parameters for r in fitted.responses_.values())
+    assert set(result.peak_delay) == {"slow"}
+    delay = result.peak_delay["slow"]
+    assert delay.value == pytest.approx(result.kernels["slow"].lag - 3.0)
+    assert delay.value == pytest.approx(report["relative_peak_delay"]["slow"])
+    d = result.squared_width_difference["slow"]
+    width = result.relative_width["slow"]
+    assert d.value == pytest.approx(-15.0)
+    assert width.value == pytest.approx(-np.sqrt(-d.value))
+    for timing in (delay, d, width):
+        assert isinstance(timing, spectral.SpectralTiming)
+        assert timing.status == "untested" and not timing.established
+        assert np.isnan(timing.se)
+    summary = result.summary()
+    assert "reference modality fast" in summary and "coupling test not run" in summary
+    assert "untested" in summary and "conditional on coupling" in summary
+    assert all(f"{t.value:.3f}" in summary for t in (delay, d, width))
+
+
+def test_spectral_timing_bound_is_local_to_the_estimated_modality():
+    data = simulate(3, {**TWO, "third": TWO["slow"]}, subjects=4, duration=160)
+    responses = {
+        **TWO_RESPONSES,
+        "third": Response(Gaussian(4, 0), fixed={"width": 4}, bounds={"lag": (-1, 1)}),
+    }
+    result = estimate_responses(model(responses), data, rounds=1)
+    assert result.at_bounds == ("third.lag",)
+    assert "third.lag" in result.summary()
+    for quantities in (result.peak_delay, result.relative_width, result.squared_width_difference):
+        assert quantities["third"].status == "at bound"
+        assert quantities["slow"].status == "untested"
+
+
 def test_spectral_search_reports_exhausted_budget(monkeypatch):
     minimize = spectral.minimize
 
@@ -113,6 +158,7 @@ def test_spectral_search_reports_exhausted_budget(monkeypatch):
     assert result.search["stop"] == "budget" and not result.search["settled"]
     assert result.search["unsettled"] == 1 and not result.search["failed"]
     assert result.status == "not converged"
+    assert result.peak_delay["slow"].status == "not converged"
     assert any("budget" in note for note in result.notes)
 
 
@@ -222,6 +268,7 @@ def test_coupling_failed_data_search_has_no_p_value():
     assert result.search["unsettled"] == 2
     assert any("all starts failed" in note for note in result.notes)
     assert result.status == "not converged"
+    assert result.squared_width_difference["slow"].status == "not converged"
 
 
 def test_coupling_excludes_nonfinite_surrogates(monkeypatch):
@@ -287,6 +334,7 @@ def test_gamma_response_at_a_slower_sampling_rate():
     result = estimate_responses(model(responses), simulate(1, design, duration=400.0))
     bold = result.kernels["bold"]
     assert bold.lag == 0.0
+    assert result.peak_delay["bold"].value == pytest.approx((bold.shape - 1) * bold.scale)
     assert abs((bold.shape - 1) * bold.scale - 5.0) < 0.4
     assert abs(bold.shape * bold.scale - 6.0) < 0.4
     assert abs(result.kernels["slow"].lag - 3.0) < 0.2
@@ -299,6 +347,9 @@ def test_coupling_test_separates_coupled_from_uncoupled_modalities():
     )
     assert coupled.status == "tested" and not coupled.notes
     assert coupled.coupling["slow"]["p_value"] == pytest.approx(1 / 20)
+    assert coupled.peak_delay["slow"].established
+    assert coupled.relative_width["slow"].status == "established"
+    assert "p = 0.050" in coupled.summary()
     assert coupled.coupling["slow"]["z"] < -2
     uncoupled = estimate_responses(
         model(TWO_RESPONSES),
@@ -308,6 +359,7 @@ def test_coupling_test_separates_coupled_from_uncoupled_modalities():
         random_state=0,
     )
     assert uncoupled.coupling["slow"]["p_value"] > 0.1
+    assert not uncoupled.peak_delay["slow"].established
     assert uncoupled.coupling["slow"]["surrogates"] == 19
 
 
@@ -347,6 +399,10 @@ def test_identity_and_gaussian_references(reference):
     result = estimate_responses(model(responses), simulate(8, design))
     assert abs(result.kernels["slow"].lag - 3.0) < 0.25
     assert result.kernels["fast"] == reference
+    variance = 0.0 if isinstance(reference, Identity) else reference.width**2
+    d = result.kernels["slow"].width ** 2 - variance
+    assert result.squared_width_difference["slow"].value == pytest.approx(d)
+    assert result.relative_width["slow"].value == pytest.approx(np.sqrt(d))
 
 
 def test_coupling_test_with_two_estimated_modalities_restores_the_data():
