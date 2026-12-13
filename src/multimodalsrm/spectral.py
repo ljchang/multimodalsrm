@@ -125,7 +125,7 @@ def _spread(kernel):
 
 @dataclass(frozen=True)
 class SpectralTiming:
-    """A reference-relative estimate. Spectral estimation supplies no SE, so ``se`` is NaN."""
+    """A reference-relative estimate with an optional participant jackknife standard error."""
 
     value: float
     se: float = np.nan
@@ -138,7 +138,8 @@ class SpectralTiming:
 
     def __str__(self):
         value = f"{self.value:.3f}"
-        return f"{value} established" if self.established else f"[{value}] {self.status}"
+        timing = f"{value} established" if self.established else f"[{value}] {self.status}"
+        return f"{timing} (SE {self.se:.3f})" if np.isfinite(self.se) else timing
 
 
 def _timing_status(modality, settled, bounded, coupling):
@@ -175,6 +176,12 @@ class SpectralResponses:
     search settled, the modality has no response parameter in ``at_bounds``
     and its coupling p-value is at most 0.05.
 
+    With ``jackknife=True``, ``jackknife`` counts usable and failed participant
+    omissions. Among usable fits it also counts those with a response at a
+    bound (``at_bounds``) and those whose final search did not settle
+    (``unsettled``). Each timing's ``se`` is NaN when the jackknife was skipped
+    or fewer than three fits were usable.
+
     ``coupling`` is present when surrogates were requested. For each estimated
     modality it gives ``p_value``, the share of phase-randomized surrogates
     that fit at least as well as the data, and ``z``, the data's objective in
@@ -208,13 +215,19 @@ class SpectralResponses:
     squared_width_difference: dict[str, SpectralTiming] = field(default_factory=dict)
     relative_width: dict[str, SpectralTiming] = field(default_factory=dict)
     at_bounds: tuple[str, ...] = ()
+    jackknife: dict[str, int] | None = field(default=None, repr=False)
 
     def summary(self):
         """Show the coupling tests, relative timing, response bounds and notes."""
-        lines = [
-            f"objective {self.objective:.2f}, reference modality {self.reference}",
-            "Timing standard errors are unavailable.",
-        ]
+        lines = [f"objective {self.objective:.2f}, reference modality {self.reference}"]
+        if self.jackknife is not None:
+            counts = self.jackknife
+            lines.append(
+                f"Participant jackknife: {counts['usable']} usable, {counts['failed']} failed "
+                f"({counts['at_bounds']} at bounds, {counts['unsettled']} unsettled among usable)"
+            )
+        if self.jackknife is None or self.jackknife["usable"] < 3:
+            lines.append("Timing standard errors are unavailable.")
         for m, delay in self.peak_delay.items():
             test = self.coupling[m] if self.coupling is not None else None
             tested = (
@@ -607,10 +620,11 @@ class _Problem:
                 i += 1
         return index
 
-    def solve(self, starts):
-        """Best of several starts that differ in the free lags."""
-        base, bounds = self.start(), self.all_bounds()
-        lag_index, best = self.lag_coordinates(), None
+    def solve(self, starts, initial=None):
+        """Search across starting lags or refit from a single supplied estimate."""
+        base = self.start() if initial is None else initial
+        lag_index = self.lag_coordinates() if initial is None else []
+        bounds, best = self.all_bounds(), None
         unsettled = 0
         for fraction in starts if lag_index else (None,):
             x0 = base.copy()
@@ -659,6 +673,7 @@ def estimate_responses(
     rounds=3,
     noise_bands=1,
     surrogates=0,
+    jackknife=False,
     lag_starts=5,
     random_state=None,
     n_jobs=1,
@@ -686,9 +701,13 @@ def estimate_responses(
     (0 skips it; 200 resolves ``p`` to 0.005). The test is calibrated in
     simulations with two modalities, two factors, one run and complete
     participants. ``lag_starts`` is the number of
-    starting lags tried across each lag's bounds. ``n_jobs`` runs the surrogate
-    fits in that many worker processes (-1 for every core); the result does not
-    depend on it.
+    starting lags tried across each lag's bounds.
+
+    ``jackknife=True`` requires at least three participants. It refits all
+    rounds once per omitted participant, starting from the full estimate
+    without repeating the lag grid or coupling test. Timing standard errors
+    use the usable refits, including those at bounds. ``n_jobs`` runs surrogate
+    and jackknife fits in that many worker processes (-1 for every core).
 
     Returns a ``SpectralResponses``. Inspect ``result.summary()`` before fitting
     with ``model.set_params(responses=result.fixed_responses(model.responses)).fit(data)``.
@@ -715,14 +734,59 @@ def estimate_responses(
             )
     worker_count(n_jobs, max(1, surrogates))
     data = normalize_data(data)
-    notes = []
+    if not isinstance(jackknife, (bool, np.bool_)):
+        raise ValueError("jackknife must be Boolean")
+    if jackknife and len(data) < 3:
+        raise ValueError("jackknife requires at least 3 participants")
     present = {m for runs in data.values() for mods in runs.values() for m in mods}
     for m in responses:
         if m not in present:
             raise ValueError(f"no data for modality {m!r}")
+    result, theta = _fit_responses(
+        model,
+        data,
+        estimated,
+        reference,
+        rounds,
+        noise_bands,
+        lag_starts=lag_starts,
+        surrogates=surrogates,
+        random_state=random_state,
+        n_jobs=n_jobs,
+    )
+    if not jackknife:
+        return result
+    tasks = [
+        (model, data, s, estimated, reference, rounds, noise_bands, result.kernels, theta)
+        for s in data
+    ]
+    return _jackknife(result, ordered_tasks(_leave_one_out, tasks, n_jobs))
+
+
+def _fit_responses(
+    model,
+    data,
+    estimated,
+    reference,
+    rounds,
+    noise_bands,
+    *,
+    lag_starts=1,
+    surrogates=0,
+    random_state=None,
+    n_jobs=1,
+    warm_start=None,
+):
+    """Cross-fit the loadings and return the response fit and its final coordinates."""
+    responses = model.responses
+    notes = []
     modalities = list(responses)
     halves = _halves(data)
-    kernels = {m: r.initial_kernel() for m, r in responses.items()}
+    if warm_start is None:
+        kernels = {m: r.initial_kernel() for m, r in responses.items()}
+        initial = None
+    else:
+        kernels, initial = warm_start
     fractions = np.linspace(0, 1, lag_starts + 2)[1:-1]
     history, problem, best, first = [], None, None, None
     # Directions are coherent with the windowed latent (see _Part.direction). The latent's
@@ -755,14 +819,19 @@ def estimate_responses(
             first = _Problem(
                 tested or parts, modalities, responses, kernels, reference, noise_bands
             )
-        best = problem.solve(fractions)
+        best = problem.solve(fractions, initial=initial)
         if best.search["failed"]:
+            if warm_start is not None:
+                # A failed endpoint may not even define a kernel for the next round.
+                return None, None
             notes.append(
                 f"all starts failed in round {number + 1} with a non-finite objective or gradient, "
                 "so the round's estimate is unusable"
             )
         elif not best.search["settled"]:
             notes.append(f"round {number + 1} did not converge ({best.search['stop']})")
+        if warm_start is not None:
+            initial = best.x
         if number + 1 < rounds:
             fitted = problem.fit_spectrum(best.x)
             spectrum = "flat" if fitted is None else _matern_like(*fitted)
@@ -816,7 +885,7 @@ def estimate_responses(
     gains = np.zeros(len(modalities))
     gains[problem.gain_index] = best.x[problem.n_kernel : problem.n_kernel + problem.n_gain]
     noise = best.x[problem.n_kernel + problem.n_gain :].reshape(len(modalities), noise_bands)
-    return SpectralResponses(
+    result = SpectralResponses(
         kernels=kernels,
         reference=reference,
         coupling=coupling,
@@ -831,6 +900,50 @@ def estimate_responses(
         squared_width_difference=differences,
         relative_width=widths,
         at_bounds=tuple(at_bounds),
+    )
+    return result, best.x
+
+
+def _leave_one_out(model, data, omitted, estimated, reference, rounds, noise_bands, kernels, theta):
+    """Refit without one participant, keeping the original response bounds."""
+    subset = {s: runs for s, runs in data.items() if s != omitted}
+    present = {m for runs in subset.values() for mods in runs.values() for m in mods}
+    if not model.responses.keys() <= present:
+        # The omitted participant was the only one with a required modality.
+        return None
+    fit, _ = _fit_responses(
+        model, subset, estimated, reference, rounds, noise_bands, warm_start=(kernels, theta)
+    )
+    return fit
+
+
+def _jackknife(result, fits):
+    """Compute each timing quantity's standard error across usable omissions."""
+    usable = [fit for fit in fits if fit is not None]
+    n = len(usable)
+    counts = dict(
+        usable=n,
+        failed=len(fits) - n,
+        at_bounds=sum(bool(fit.at_bounds) for fit in usable),
+        unsettled=sum(not fit.search["settled"] for fit in usable),
+    )
+    if n < 3:
+        return replace(result, jackknife=counts)
+
+    def with_errors(name):
+        timings = {}
+        for m, timing in getattr(result, name).items():
+            values = np.array([getattr(fit, name)[m].value for fit in usable])
+            se = np.sqrt((n - 1) / n * np.sum((values - values.mean()) ** 2))
+            timings[m] = replace(timing, se=float(se))
+        return timings
+
+    return replace(
+        result,
+        jackknife=counts,
+        peak_delay=with_errors("peak_delay"),
+        squared_width_difference=with_errors("squared_width_difference"),
+        relative_width=with_errors("relative_width"),
     )
 
 

@@ -463,7 +463,7 @@ effect once the prior and the bounds are centred on it. Returns
 to merge into `BayesianPriors(filters=...)` beside any shape priors.
 ## estimate_responses
 
-`from multimodalsrm import estimate_responses` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L654)
+`from multimodalsrm import estimate_responses` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L668)
 
 ```python
 estimate_responses(
@@ -474,6 +474,7 @@ estimate_responses(
     rounds=3,
     noise_bands=1,
     surrogates=0,
+    jackknife=False,
     lag_starts=5,
     random_state=None,
     n_jobs=1,
@@ -503,9 +504,13 @@ phase-randomized surrogates per estimated modality for the coupling test
 (0 skips it; 200 resolves `p` to 0.005). The test is calibrated in
 simulations with two modalities, two factors, one run and complete
 participants. `lag_starts` is the number of
-starting lags tried across each lag's bounds. `n_jobs` runs the surrogate
-fits in that many worker processes (-1 for every core); the result does not
-depend on it.
+starting lags tried across each lag's bounds.
+
+`jackknife=True` requires at least three participants. It refits all
+rounds once per omitted participant, starting from the full estimate
+without repeating the lag grid or coupling test. Timing standard errors
+use the usable refits, including those at bounds. `n_jobs` runs surrogate
+and jackknife fits in that many worker processes (-1 for every core).
 
 Returns a `SpectralResponses`. Inspect `result.summary()` before fitting
 with `model.set_params(responses=result.fixed_responses(model.responses)).fit(data)`.
@@ -519,7 +524,7 @@ trades them against each other: compare `peak_delay` of the result, not
 the individual parameters.
 ## SpectralResponses
 
-`from multimodalsrm import SpectralResponses` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L159)
+`from multimodalsrm import SpectralResponses` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L160)
 
 ```python
 SpectralResponses(
@@ -537,6 +542,7 @@ SpectralResponses(
     squared_width_difference=dict(),
     relative_width=dict(),
     at_bounds=(),
+    jackknife=field(default=None, repr=False),
 )
 ```
 
@@ -557,6 +563,7 @@ SpectralResponses(
 | `squared_width_difference` | `dict[str, SpectralTiming]` | `dict() (new per instance)` |
 | `relative_width` | `dict[str, SpectralTiming]` | `dict() (new per instance)` |
 | `at_bounds` | `tuple[str, ...]` | `()` |
+| `jackknife` | `dict[str, int] &#124; None` | `field(default=None, repr=False)` |
 
 Response kernels estimated in the frequency domain.
 
@@ -575,6 +582,12 @@ density, zero for Identity. Relative width is the signed square root of
 the squared-width difference. A timing is established only if the final
 search settled, the modality has no response parameter in `at_bounds`
 and its coupling p-value is at most 0.05.
+
+With `jackknife=True`, `jackknife` counts usable and failed participant
+omissions. Among usable fits it also counts those with a response at a
+bound (`at_bounds`) and those whose final search did not settle
+(`unsettled`). Each timing's `se` is NaN when the jackknife was skipped
+or fewer than three fits were usable.
 
 `coupling` is present when surrogates were requested. For each estimated
 modality it gives `p_value`, the share of phase-randomized surrogates
@@ -625,7 +638,7 @@ SpectralTiming(value, se=np.nan, status="untested")
 | `se` | `float` | `np.nan` |
 | `status` | `str` | `"untested"` |
 
-A reference-relative estimate. Spectral estimation supplies no SE, so `se` is NaN.
+A reference-relative estimate with an optional participant jackknife standard error.
 
 ### SpectralTiming.established
 

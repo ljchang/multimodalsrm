@@ -11,10 +11,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Participant jackknife for `estimate_responses`.** With at least three
+  participants, `jackknife=True` refits the model once per omitted participant
+  and reports standard errors for all three relative timing quantities.
+  `result.jackknife` and `summary()` count usable and failed fits, including
+  how many usable fits reached a bound or did not settle.
+  In simulations with eight participants and autocorrelated private noise,
+  nominal 95% intervals covered the true delay in 52 of 60 runs and the true
+  squared-width difference in 58 of 60, against 39 and 48 for intervals from
+  a numerical Hessian of the same fit. A fit took about eight times as long.
 - **Relative timing from `estimate_responses`.** `SpectralResponses` reports
   `peak_delay`, `squared_width_difference` and `relative_width` for each
   estimated modality relative to the reference. Each `SpectralTiming` gives
-  the value and its status. Standard errors are unavailable (`se` is NaN).
+  the value and its status. By default `se` is NaN.
   `at_bounds` lists response parameters at a limit and `summary()` shows the
   timing, coupling tests, bounds and notes.
 - **`noise="lowrank_ou"` for `whittle_estimate`.** Private noise is white plus one
