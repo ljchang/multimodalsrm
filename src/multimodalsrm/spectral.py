@@ -132,10 +132,15 @@ class SpectralResponses:
     modality and the others was detected, and its kernel should not be
     interpreted.
 
+    ``status`` is "untested" when the coupling test was skipped and "tested"
+    when run. Check the p-values for evidence of coupling. An unsettled
+    final search takes precedence with "not converged". ``search`` gives
+    its stop reason, largest absolute gradient entry, whether the endpoint
+    failed or settled, and the number of unsettled starts in that round.
+
     ``history`` lists the estimated parameters after each round, ``gains`` and
     ``noise`` are nuisance estimates (noise as log variance per frequency
-    band), and ``notes`` lists parameters that ended at a bound and modalities
-    that are not regularly sampled.
+    band), and ``notes`` lists limitations on the estimate.
     """
 
     kernels: dict
@@ -146,6 +151,8 @@ class SpectralResponses:
     noise: dict
     objective: float
     notes: tuple = field(default_factory=tuple)
+    status: str = "untested"
+    search: dict = field(default_factory=dict)
 
     def fixed_responses(self, responses):
         """``responses`` with every modality's kernel fixed at its estimate."""
@@ -369,6 +376,25 @@ class _Part:
         return float(logdet + fitted.sum() + (self.power / variance).sum())
 
 
+def _endpoint(result):
+    """Use the Whittle stationarity thresholds even if L-BFGS-B stopped early."""
+    gradient = float(np.max(np.abs(result.jac)))
+    failed = not (np.isfinite(result.fun) and np.isfinite(gradient))
+    if failed:
+        stop = "non-finite"
+    elif result.success:
+        stop = "converged"
+    else:
+        stop = "budget" if result.status == 1 else "line search"
+    small = gradient <= max(1e-3, 1e-6 * abs(result.fun))
+    return dict(
+        stop=stop,
+        gradient=gradient,
+        failed=failed,
+        settled=not failed and bool(result.success or small),
+    )
+
+
 class _Problem:
     def __init__(self, parts, modalities, responses, kernels, reference, bands):
         self.parts, self.modalities, self.bands = parts, modalities, bands
@@ -495,14 +521,19 @@ class _Problem:
         """Best of several starts that differ in the free lags."""
         base, bounds = self.start(), self.all_bounds()
         lag_index, best = self.lag_coordinates(), None
+        unsettled = 0
         for fraction in starts if lag_index else (None,):
             x0 = base.copy()
             for i in lag_index:
                 lo, hi = bounds[i]
                 x0[i] = lo + fraction * (hi - lo)
             result = minimize(self.objective, x0, method="L-BFGS-B", bounds=bounds)
+            result.search = _endpoint(result)
+            unsettled += not result.search["settled"]
+            # A finite early stop still competes on objective, just as before.
             if best is None or result.fun < best.fun:
                 best = result
+        best.search["unsettled"] = unsettled
         return best
 
 
@@ -636,6 +667,10 @@ def estimate_responses(
                 tested or parts, modalities, responses, kernels, reference, noise_bands
             )
         best = problem.solve(fractions)
+        if best.search["failed"]:
+            notes.append(f"round {number + 1} ended with a non-finite objective or gradient")
+        elif not best.search["settled"]:
+            notes.append(f"round {number + 1} did not converge ({best.search['stop']})")
         if number + 1 < rounds:
             fitted = problem.fit_spectrum(best.x)
             spectrum = "flat" if fitted is None else _matern_like(*fitted)
@@ -664,9 +699,16 @@ def estimate_responses(
         # Tested on the first round, whose loadings were fitted under the starting responses.
         # Later rounds fit loadings under responses estimated from these same data, which
         # favours the data over surrogates.
-        coupling = _coupling(
+        coupling, test_notes = _coupling(
             first, owns, modalities, estimated, fractions, surrogates, random_state, n_jobs
         )
+        notes.extend(test_notes)
+        status = "tested"
+    else:
+        status = "untested"
+        notes.append("coupling test was not run, so estimates are conditional on coupling")
+    if not best.search["settled"]:
+        status = "not converged"
     gains = np.zeros(len(modalities))
     gains[problem.gain_index] = best.x[problem.n_kernel : problem.n_kernel + problem.n_gain]
     noise = best.x[problem.n_kernel + problem.n_gain :].reshape(len(modalities), noise_bands)
@@ -679,6 +721,8 @@ def estimate_responses(
         noise={m: tuple(float(v) for v in row) for m, row in zip(modalities, noise)},
         objective=float(best.fun),
         notes=tuple(notes),
+        status=status,
+        search=best.search,
     )
 
 
@@ -711,7 +755,7 @@ def _alignment(owns, i, kernels, phases):
 
 
 def _surrogate_objective(problem, owns, i, phases, starts):
-    """Best objective of one surrogate of modality ``i``; ``problem`` is left unchanged."""
+    """Best objective and search diagnostics of one surrogate of modality ``i``."""
     surrogate = copy.copy(problem)
     surrogate.parts = [copy.copy(part) for part in problem.parts]
     runs = len(surrogate.parts) // 2
@@ -723,7 +767,8 @@ def _surrogate_objective(problem, owns, i, phases, starts):
             part.weighted, part.gram = part.weighted.copy(), part.gram.copy()
             part.weighted[i] = (part.weighted[i] * turn) @ rotation
             part.gram[i] = rotation.T @ part.gram[i] @ rotation
-    return float(surrogate.solve(starts).fun)
+    best = surrogate.solve(starts)
+    return float(best.fun), best.search
 
 
 def _coupling(problem, owns, modalities, estimated, fractions, surrogates, random_state, n_jobs=1):
@@ -755,8 +800,12 @@ def _coupling(problem, owns, modalities, estimated, fractions, surrogates, rando
     starts = fractions[:: max(1, len(fractions) // 3)]
     problem = copy.copy(problem)
     problem.parts = [part.thinned(TEST_STRIDE) for part in problem.parts]
-    observed = problem.solve(starts).fun
-    result = {}
+    observed = problem.solve(starts)
+    result, notes = {}, []
+    if observed.search["failed"]:
+        notes.append("coupling search on the data failed, so p-values are undefined")
+    elif not observed.search["settled"]:
+        notes.append(f"coupling search on the data did not converge ({observed.search['stop']})")
     for m in estimated:
         i = modalities.index(m)
         # Phases are drawn in order here, so the test does not depend on n_jobs.
@@ -765,12 +814,22 @@ def _coupling(problem, owns, modalities, estimated, fractions, surrogates, rando
             for _ in range(surrogates)
         ]
         tasks = [(problem, owns, i, drawn, starts) for drawn in phases]
-        null = ordered_tasks(_surrogate_objective, tasks, n_jobs)
-        null = np.array(null)
-        spread = null.std()
+        fits = ordered_tasks(_surrogate_objective, tasks, n_jobs)
+        # Failed searches would otherwise count as evidence against the null.
+        null = np.array([value for value, search in fits if not search["failed"]])
+        omitted = len(fits) - len(null)
+        if omitted:
+            notes.append(f"{m} omitted {omitted} of {surrogates} non-finite surrogate fits")
+        usable = not observed.search["failed"] and len(null) > 0
+        spread = null.std() if usable else 0.0
         result[m] = dict(
-            p_value=float((1 + (null <= observed).sum()) / (surrogates + 1)),
-            z=float((observed - null.mean()) / spread) if spread > 0 else float("nan"),
-            surrogates=int(surrogates),
+            p_value=float((1 + (null <= observed.fun).sum()) / (len(null) + 1))
+            if usable
+            else np.nan,
+            z=float((observed.fun - null.mean()) / spread) if spread > 0 else np.nan,
+            surrogates=len(null),
+            nonfinite=omitted,
+            unsettled=sum(not search["settled"] for _, search in fits if not search["failed"]),
+            search=observed.search,
         )
-    return result
+    return result, notes

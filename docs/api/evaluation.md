@@ -61,7 +61,7 @@ Unsupported folds raise a clear error; they are not silently discarded.
 available CPUs). Inner native restart parallelism is suppressed in workers.
 ## compare_models
 
-`from multimodalsrm import compare_models` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/selection.py#L243)
+`from multimodalsrm import compare_models` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/selection.py#L246)
 
 ```python
 compare_models(models, data, *, targets, sources=('within', 'across', 'both'))
@@ -74,7 +74,7 @@ A model with any failed source prediction has undefined scores for every
 source; successful raw predictions are retained for inspection.
 ## select_model
 
-`from multimodalsrm import select_model` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/selection.py#L296)
+`from multimodalsrm import select_model` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/selection.py#L331)
 
 ```python
 select_model(
@@ -99,11 +99,13 @@ Exact ties use candidate names. Finite unfinished optimization remains
 eligible, with warnings and stopping records separate from score validity.
 `status` is ok, no_eligible_candidate, or refit_failed. A failed refit
 retains the selected name but returns no deployable estimator.
+`at_bounds` and `notes` flag a selected latent ridge or timescale at
+either end of a grid of at least two distinct values.
 `n_jobs` parallelizes independent folds, preserving common support across
 candidates within each fold. Inner native restart workers are suppressed.
 ## nested_cross_validate
 
-`from multimodalsrm import nested_cross_validate` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/selection.py#L408)
+`from multimodalsrm import nested_cross_validate` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/selection.py#L447)
 
 ```python
 nested_cross_validate(

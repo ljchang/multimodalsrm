@@ -18,6 +18,7 @@ from sklearn.base import clone
 
 from ._parallel import ordered_tasks
 from .data import normalize_data
+from .estimator import MultimodalSRM
 from .validation import LeaveOneRunOut, common_valid_mask, score_prediction
 
 
@@ -41,6 +42,8 @@ class ModelSelectionResult:
     metric: str
     status: str
     refit_diagnostics: dict | None = None
+    at_bounds: dict = field(default_factory=dict)
+    notes: tuple = ()
 
 
 @dataclass
@@ -262,6 +265,16 @@ def _fit(estimator, train, affinity, **identity):
             model.fit(train, affinity=affinity)
     except Exception as error:
         record.update(status="fit_failed", error=f"{type(error).__name__}: {error}")
+    if record["status"] == "ok" and isinstance(model, MultimodalSRM):
+        settings = {"latent_ridge": model.latent_ridge_}
+        if model.temporal_strength is None:
+            # Retain the exact grid value instead of undoing ridge * timescale**2.
+            settings["latent_timescale"] = (
+                model.latent_timescale
+                if model.latent_timescale is not None
+                else model.configuration_["latent_penalty"]["latent_timescale"]
+            )
+        record["latent_penalty"] = settings
     history = getattr(model, "objective_history_", [])
     record.update(
         converged=bool(getattr(model, "converged_", False)),
@@ -293,6 +306,28 @@ def _aggregate(rows, metric, evaluation_weights):
     )
 
 
+def _grid_edges(folds, selected):
+    """Use resolved settings so omitted defaults participate in the grid."""
+    grid = {r["candidate"]: r["latent_penalty"] for r in folds if "latent_penalty" in r}
+    edges, notes = {}, []
+    for name in ("latent_ridge", "latent_timescale"):
+        values = {
+            candidate: penalty[name] for candidate, penalty in grid.items() if name in penalty
+        }
+        if selected not in values or len(set(values.values())) < 2:
+            continue
+        value = values[selected]
+        if value == min(values.values()):
+            edge = "lower"
+        elif value == max(values.values()):
+            edge = "upper"
+        else:
+            continue
+        edges[name] = edge
+        notes.append(f"selected {name} = {value:g} is at the {edge} edge of the candidate grid")
+    return edges, tuple(notes)
+
+
 def select_model(
     candidates,
     data,
@@ -313,6 +348,8 @@ def select_model(
     eligible, with warnings and stopping records separate from score validity.
     ``status`` is ok, no_eligible_candidate, or refit_failed. A failed refit
     retains the selected name but returns no deployable estimator.
+    ``at_bounds`` and ``notes`` flag a selected latent ridge or timescale at
+    either end of a grid of at least two distinct values.
     ``n_jobs`` parallelizes independent folds, preserving common support across
     candidates within each fold. Inner native restart workers are suppressed.
     """
@@ -379,6 +416,8 @@ def select_model(
         metric,
         "ok" if best else "no_eligible_candidate",
     )
+    if best is not None:
+        result.at_bounds, result.notes = _grid_edges(folds, result.best_name)
     if best is not None and refit:
         result.best_estimator, result.refit_diagnostics = _fit(
             candidates[result.best_name], data, affinity, candidate=result.best_name

@@ -65,6 +65,23 @@ def test_interior_fit_reports_no_bound_and_does_not_warn():
     assert report["free_parameters"] == 2
 
 
+def test_interior_bounds_distinguish_defaults_from_explicit_limits():
+    # The same endpoints can be derived from the starting width or given explicitly.
+    for bounds, source in [({}, "default"), ({"width": (0.4, 1.2)}, "explicit")]:
+        responses = {
+            "reference": Response(Identity(), estimate=False),
+            "signal": Response(Gaussian(0.8, 0.2), bounds=bounds),
+        }
+        model, caught = fit((-1, 2), responses=responses)
+        report = model.optimization_diagnostics_["response_bounds"]
+        assert not caught and not report["at_bounds"]
+        limits = report["parameters"]["signal"]
+        assert limits["width"]["source"] == source
+        assert limits["width"]["bounds"] == pytest.approx((0.4, 1.2))
+        assert limits["lag"]["source"] == "default"
+        assert "reference" not in report["parameters"]
+
+
 def test_convergence_at_a_bound_with_an_outward_gradient_warns():
     # The delay the data support lies above the upper lag bound.
     model, caught = fit((-1.0, 0.4))

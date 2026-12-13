@@ -137,6 +137,8 @@ however steeply the objective still falls outside them. `converged_` is
 then true for the bounded problem only. `fit` warns when that happens and
 `optimization_diagnostics_["response_bounds"]` lists each parameter at a
 bound with its gradient and whether the objective decreases beyond it.
+Its `parameters` entry gives every free parameter's limits and their
+source, including defaults derived from the starting kernel.
 
 ### MultimodalSRM.fit
 
