@@ -209,7 +209,8 @@ def make_blocks(
                 if weights[m] <= 0 or m not in kernels.get(s, {}):
                     continue
                 support = envelopes[m]
-                key = (r, m, ts.times.tobytes(), tuple(kernels[s][m].parameters.items()))
+                kernel = kernels[s][m]
+                key = (r, m, ts.times.tobytes(), type(kernel), tuple(kernel.parameters.items()))
                 cached = None if operator_cache is None else operator_cache.get(key)
                 if cached is None:
                     H, valid = observation_operator(grids[r], ts.times, kernels[s][m], support)
@@ -284,21 +285,43 @@ def _penalty(
     return result
 
 
-def _latent_block_normal(block, loading):
-    """Contract observed features before assembling the latent normal matrix.
+def _latent_normals(blocks, loadings, group_index):
+    """Yield contributions to each latent group on a single run.
 
-    At row t the sufficient statistics are W.T diag(c_t) W and
-    W.T (c_t * x_t). This is exactly the observation-space weighted quadratic,
-    including feature-specific missingness, without forming kron(H, W).
+    For feature-independent row weights c the normal is
+    kron(H.T diag(c) H, W.T W). Cached operators are shared by identity.
+    Use the final normalized weights, including zeros for missing rows.
     """
+    batches = {}
+    for b in blocks:
+        index = group_index[b.subject]
+        c = b.coefficients
+        if not np.all(c == c[:, :1]):
+            yield index, _feature_weighted_normal(b, loadings[b.subject][b.modality])
+            continue
+        key = (id(b.H), c.dtype, c[:, 0].tobytes())
+        batches.setdefault(key, {}).setdefault(index, []).append(b)
+
+    for by_index in batches.values():
+        first = next(iter(by_index.values()))[0]
+        h = first.H
+        temporal = h.T @ h.multiply(first.coefficients[:, :1])
+        for index, batch in by_index.items():
+            # Only blocks addressing the same latent coordinates can be summed.
+            gram = projected = 0
+            for b in batch:
+                w = loadings[b.subject][b.modality]
+                gram += w.T @ w
+                projected += (b.coefficients * b.values) @ w
+            normal = sparse.kron(temporal, gram, format="csr")
+            yield index, (normal, np.asarray(h.T @ projected).ravel())
+
+
+def _feature_weighted_normal(block, loading):
+    """Feature-specific masks require a separate W.T diag(c_t) W at each row."""
     h, c = block.H, block.coefficients
     k = loading.shape[1]
     rhs = np.asarray(h.T @ ((c * block.values) @ loading)).ravel()
-    if np.all(c == c[:, :1]):
-        # Complete feature rows share a temporal weight: one temporal Gram.
-        temporal = h.T @ h.multiply(c[:, :1])
-        return sparse.kron(temporal, loading.T @ loading, format="csr"), rhs
-
     gram = np.einsum("tf,fi,fj->tij", c, loading, loading, optimize=True)
     rows, cols, values = [], [], []
     for i in range(k):
@@ -353,11 +376,9 @@ def solve_latents(
             q[[0, -1]] *= 0.5
             anchor_rhs = strength * q[:, None] * population_reference[r] / (n * len(grids))
             rhs += np.tile(anchor_rhs.ravel(), n)
-        for b in blocks:
-            if b.run != r:
-                continue
-            local_normal, local_rhs = _latent_block_normal(b, loadings[b.subject][b.modality])
-            offset = group_index[b.subject] * size
+        run_blocks = (b for b in blocks if b.run == r)
+        for index, (local_normal, local_rhs) in _latent_normals(run_blocks, loadings, group_index):
+            offset = index * size
             coo = local_normal.tocoo()
             normal += sparse.csr_matrix(
                 (coo.data, (coo.row + offset, coo.col + offset)),

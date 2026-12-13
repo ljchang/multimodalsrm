@@ -27,6 +27,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **R-MSRM reuses temporal Grams and conditions once for `predict(source="both")`.**
+  Participants with the same observation operator and per-row weights share
+  the temporal part of the latent solve. On synthetic data with 27 participants,
+  20 and 16 features, 500 samples at 1 Hz and three shared factors, fitting
+  one Gaussian response with the other fixed went from 9.79 to 2.28 s.
+  Predicting the second modality for all 27 participants went from 2.43 to
+  0.10 s (medians of three single-threaded runs). With a different 50-sample
+  gap per participant, fitting took about 13.7 s either way.
 - **`whittle_estimate` solves each set of frequencies in the latent's
   coordinates.** A set's system had one row per window and factor, and it was
   solved and its determinant taken separately. It is now one Cholesky factor with
