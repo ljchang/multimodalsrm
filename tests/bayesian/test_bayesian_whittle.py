@@ -475,6 +475,47 @@ def test_hessian_in_blocks_equals_the_hessian_in_one_piece(gaussian, monkeypatch
     assert np.allclose(blocks, whole, rtol=1e-9, atol=1e-9 * np.abs(whole).max())
 
 
+def test_cholesky_covariance_and_errors_match_eigen_solution(gaussian, monkeypatch):
+    from multimodalsrm.bayesian import whittle
+
+    _, _, estimator, result = gaussian
+    x, data = result.x, estimator.likelihood.data
+    with monkeypatch.context() as patch:
+        patch.setattr(np.linalg, "eigh", lambda H: pytest.fail("unexpected eigen fallback"))
+        cov, info = estimator._covariance(x, data)
+    monkeypatch.setattr(whittle, "_cholesky_covariance", lambda H, indices, rtol: None)
+    reference, expected = estimator._covariance(x, data)
+    assert info == expected == result.hessian
+    np.testing.assert_allclose(cov, reference, rtol=1e-10, atol=1e-14)
+    np.testing.assert_allclose(np.sqrt(cov.diagonal()), np.sqrt(reference.diagonal()), rtol=1e-10)
+    np.testing.assert_allclose(
+        estimator._derived(x, cov)[1], estimator._derived(x, reference)[1], rtol=1e-10
+    )
+
+
+@pytest.mark.parametrize(
+    "smallest,dropped,negative",
+    [(1.01e-9, 0, 0), (1e-9, 1, 0), (0.0, 1, 0), (-0.1, 1, 1)],
+)
+def test_covariance_uses_eigen_cutoff_and_counts(
+    gaussian, monkeypatch, smallest, dropped, negative
+):
+    from multimodalsrm.bayesian import whittle
+
+    _, _, estimator, result = gaussian
+    H = np.eye(len(result.x))
+    first, second = estimator.free.values()
+    H[first, first], H[second, second] = smallest, 0.5
+    monkeypatch.setattr(estimator, "_hessian", lambda v, d: (H, "central differences"))
+    monkeypatch.setattr(estimator, "_rotations", lambda v: None)
+    monkeypatch.setattr(whittle, "cho_solve", lambda *a, **kw: pytest.fail("expected eigen path"))
+    cov, info = estimator._covariance(result.x, None)
+    assert info == dict(method="central differences", dropped=dropped, negative=negative)
+    expected = np.diag([0.0 if dropped else 1 / smallest, 2.0])
+    np.testing.assert_allclose(cov, expected)
+    np.testing.assert_allclose(np.sqrt(cov.diagonal()), np.sqrt(expected.diagonal()))
+
+
 def test_worker_processes_reproduce_the_serial_surrogates_and_bootstrap():
     design = gaussian_design()
     data = simulate(design, 3, participants=3, duration=80.0)
@@ -636,6 +677,52 @@ def test_search_endpoints_say_how_they_ended(gaussian, monkeypatch):
     assert whittle._ended(None, 5.0, 1e-9, "line search", 1, 0)["settled"]
     assert not whittle._ended(None, 5.0, 1.0, "line search", 1, 0)["settled"]
     assert whittle._ended(None, 5.0, np.nan, "converged", 1, 0)["failed"]
+
+
+def test_small_objective_decrease_is_not_stationarity_with_a_tight_prior():
+    design = gaussian_design()
+    data = simulate(design, 0, participants=3, duration=100.0, factors=1)
+    options = spec(design, factors=1)
+    options["priors"].filters["slow"]["width"] = Prior.lognormal(np.log(1.65), 1e-9)
+    result = whittle_estimate(data, noise="white", scan_step=7.0, hessian=False, **options)
+    assert result.search["stop"] == "converged"
+    assert result.search["gradient"] > max(1e-3, 1e-6 * abs(result.objective))
+    assert not result.search["settled"]
+    assert result.peak_delay["slow"].status == "not converged"
+    assert any("objective" in note and "gradient" in note for note in result.notes)
+
+
+def test_ordinary_search_and_timing_stay_settled(gaussian):
+    _, _, estimator, result = gaussian
+    tested = estimator.fit(surrogates=2, alpha=0.5, hessian=False)
+    assert tested.search == result.search
+    assert result.search["stop"] == "converged" and result.search["settled"]
+    assert result.search["unsettled"] == tested.coupling["slow"]["unsettled"] == 0
+    assert result.peak_delay["slow"].status == "untested"
+    assert tested.peak_delay["slow"].established
+    np.testing.assert_array_equal(tested.x, result.x)
+
+
+def test_unsettled_coupling_search_on_the_data_cannot_establish_timing(gaussian, monkeypatch):
+    _, _, estimator, _ = gaussian
+    search = estimator._search
+    untapered = estimator._untapered()
+    observed = untapered.data_for(estimator.problem)
+    monkeypatch.setattr(untapered, "data_for", lambda problem: observed)
+
+    def unsettled_data(lik, d, x0):
+        best, profiles, runs = search(lik, d, x0)
+        if d is observed:
+            best = {**best, "settled": False}
+        return best, profiles, runs
+
+    monkeypatch.setattr(estimator, "_search", unsettled_data)
+    result = estimator.fit(surrogates=2, alpha=0.5, hessian=False)
+    assert result.search["settled"] and result.coupling["slow"]["p"] <= 0.5
+    assert result.coupling["slow"]["unsettled"] == 1
+    assert result.peak_delay["slow"].status == "not converged"
+    assert not result.relative_width["slow"].established
+    assert any("coupling" in note and "gradient" in note for note in result.notes)
 
 
 def test_an_unsettled_search_is_reported_and_establishes_nothing(monkeypatch):
