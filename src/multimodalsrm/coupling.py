@@ -30,8 +30,12 @@ class CouplingResult:
     between two subgroups on held-out blocks. ``timing_eligible`` records
     whether the data checks passed. It does not establish a fitted timing.
 
-    ``participants`` gives the IDs used per modality. ``clocks[run][modality]``
-    records rate in Hz, start in seconds, sample count and masked rows.
+    ``participants`` gives the IDs assigned per modality. ``clocks[run][modality]``
+    records rate in Hz, start in seconds, sample count and rows with any gap.
+    ``block_counts[run, index]`` gives the complete participant counts in
+    reference and target order for every proposed block, including dropped ones.
+    ``support_blocks`` counts validation blocks with both subgroups represented
+    per modality when checking timing.
     ``windows`` lists (run, original block index, start, duration, frequencies
     in Hz) for retained blocks. ``dropped`` counts losses by cause. ``units``
     counts independently signed groups and ``patterns`` includes the observation.
@@ -67,6 +71,8 @@ class CouplingResult:
     timing_reason: str | None = None
     support: dict = field(default_factory=dict)
     support_reason: str | None = None
+    block_counts: dict = field(default_factory=dict)
+    support_blocks: dict = field(default_factory=dict)
 
     @property
     def subjects(self):
@@ -122,10 +128,15 @@ class CouplingResult:
         if self.p is None:
             lines.append(f"p-value, effect and delay unavailable ({self.reason})")
         else:
+            counts = [self.block_counts[run, j] for run, j, *_ in self.windows]
+            people = []
+            for side, total in zip(zip(*counts), self.subjects):
+                lo, hi = min(side), max(side)
+                used = str(lo) if lo == hi else f"{lo}–{hi}"
+                people.append(used if lo == total else f"{used} of {total}")
             lines.append(
                 f"p = {self.p:.5g} ({self.patterns} sign patterns, {self.units} {self.group}), "
-                f"{self.blocks}/{self.proposed} blocks, {self.subjects[0]} and "
-                f"{self.subjects[1]} participants"
+                f"{self.blocks}/{self.proposed} blocks, {' and '.join(people)} participants"
             )
             for name, value, interval, reason in (
                 ("Held-out effect (signed cosine)", self.r, self.r_ci, self.effect_reason),
@@ -164,8 +175,8 @@ class _View:
     times: np.ndarray
     dt: float
     values: np.ndarray
-    valid: np.ndarray
-    subgroup: np.ndarray
+    valid: np.ndarray  # time by participant
+    owner: np.ndarray  # participant index of each feature column
 
 
 def _matched_runs(data, result):
@@ -195,14 +206,16 @@ def _matched_runs(data, result):
             if any(not np.array_equal(data[i][run][name].times, times) for i in ids):
                 raise ValueError(f"participant clocks differ for {name} in run {run}")
             # Exclude the other arm before combining masks or reading values.
-            valid = np.logical_and.reduce([s.mask.all(axis=1) for s in series])
+            valid = np.column_stack([s.mask.all(axis=1) for s in series])
             values = np.concatenate([s.values for s in series], axis=1)
-            values[~valid] = 0
             counts = [s.values.shape[1] for s in series]
-            subgroup = np.repeat(np.arange(len(people)) % 2 == 0, counts)
-            pair.append(_View(times, dt, values, valid, subgroup))
+            owner = np.repeat(np.arange(len(people)), counts)
+            pair.append(_View(times, dt, values, valid, owner))
             result.clocks[run][name] = dict(
-                rate=1 / dt, start=float(times[0]), samples=len(times), masked=int((~valid).sum())
+                rate=1 / dt,
+                start=float(times[0]),
+                samples=len(times),
+                masked=int((~valid).any(axis=1).sum()),
             )
         runs[run] = pair
     return runs
@@ -230,6 +243,7 @@ def _blocks(runs, result):
     result.dropped = {"samples": 0, "mask": 0}
     slices = []
     mirrors = []
+    present = []
     for run, pair in runs.items():
         start = max(v.times[0] for v in pair)
         stop = min(v.times[-1] + v.dt for v in pair)
@@ -244,22 +258,38 @@ def _blocks(runs, result):
         edges = start + np.arange(count + 1) * length
         for j, left in enumerate(edges[:-1]):
             rows = [slice(*np.searchsorted(v.times, edges[j : j + 2] - 1e-8)) for v in pair]
-            if any(s.stop - s.start < 10 for s in rows):
-                result.dropped["samples"] += 1
-                continue
-            if any(not v.valid[s].all() for v, s in zip(pair, rows)):
-                result.dropped["mask"] += 1
+            complete = [v.valid[s].all(axis=0) for v, s in zip(pair, rows)]
+            counts = tuple(int(keep.sum()) for keep in complete)
+            result.block_counts[run, j] = counts
+            # A single missing feature removes only its owner for this block.
+            # Use the same participants for the Fourier and line calculations.
+            short = any(s.stop - s.start < 10 for s in rows)
+            usable = not short and min(counts) >= 2
+            for v, s, keep in zip(pair, rows, complete):
+                v.valid[s] = keep if usable else False
+            if not usable:
+                result.dropped["samples" if short else "mask"] += 1
                 continue
             result.windows.append((run, j, left, length, tuple(freq)))
             mirrors.append((run, min(j, count - 1 - j)))
             slices.append(rows)
+            present.append(complete)
     if result.blocks < 6:
-        raise ValueError("fewer than six complete blocks")
+        reason = "fewer than six complete blocks"
+        if result.dropped["mask"]:
+            reason += " (need at least two complete participants per modality in each block)"
+        raise ValueError(reason)
+    # Keep each person's columns in fixed positions. Zeros contribute neither
+    # power to the block norm nor cross-products to the PCA Gram matrix.
+    for pair in runs.values():
+        for v in pair:
+            if not v.valid.all():
+                v.values[~v.valid[:, v.owner]] = 0
     spectra = ([], [])
     for (run, _, left, length, freq), rows in zip(result.windows, slices):
         for z, v, s in zip(spectra, runs[run], rows):
             z.append(_coefficients(v, s, left, length, freq))
-    return spectra, mirrors
+    return spectra, mirrors, [np.stack(side) for side in zip(*present)]
 
 
 def _project(blocks, rank):
@@ -286,14 +316,19 @@ def _line_screen(runs, weights, result):
         peaks = []
         for v, w in zip(pair, weights):
             n = len(v.times)
-            if not v.valid.any():
+            valid = v.valid.sum(axis=1) >= 2
+            if not valid.any():
                 break
             signal = v.values @ w
-            signal -= signal[v.valid].mean(axis=0)
-            signal[~v.valid] = 0.0
+            if not v.valid.all():
+                # Changes in who contributes must not create steps from different baselines.
+                mean = v.values.sum(axis=0) / np.maximum(1, v.valid.sum(axis=0)[v.owner])
+                signal -= v.valid[:, v.owner] @ (mean[:, None] * w)
+            signal -= signal[valid].mean(axis=0)
+            signal[~valid] = 0.0
             band = slice(16, int(1.6 * n) + 1)  # Four cycles through 80% of Nyquist.
             power = abs(np.fft.rfft(signal, n=4 * n, axis=0)[band]) ** 2
-            fraction = 2 * power / (v.valid.sum() * (signal**2).sum(axis=0) + 1e-20)
+            fraction = 2 * power / (valid.sum() * (signal**2).sum(axis=0) + 1e-20)
             result.line = max(result.line, float(fraction.max(initial=0)))
             peaks.append(np.fft.rfftfreq(4 * n, v.dt)[band][fraction.max(axis=1) >= 0.125])
         if len(peaks) == 2:
@@ -397,38 +432,56 @@ def _cosine_interval(pairs):
     return mean, max(-1.0, mean - half), min(1.0, mean + half)
 
 
-def _heldout_effect(spectra, result):
+def _heldout_effect(spectra, present, pair, result):
     if result.blocks < 7:
         raise ValueError("fewer than seven blocks")
     # Only the training prefix determines the directions, their signs and the lag.
     n = max(2, min(result.blocks - 5, round(0.35 * result.blocks)))
     result.ntrain = n
-    result.nscore = result.blocks - n - 1
+    # A person absent throughout discovery has no learned loading. Select
+    # validation blocks by mask alone, never by the sign or size of the score.
+    trained = [side[:n].any(axis=0) for side in present]
+    known = [side & seen for side, seen in zip(present, trained)]
+    usable = (known[0].sum(axis=1) >= 2) & (known[1].sum(axis=1) >= 2)
+    validation = np.flatnonzero(usable[n + 1 :]) + n + 1
+    result.nscore = len(validation)
+    if result.nscore < 4:
+        raise ValueError(
+            "fewer than four held-out blocks with two trained participants per modality"
+        )
     train = [z[:n] for z in spectra]
     weights = [_project(z, result.rank) for z in train]
+    for w, view, seen in zip(weights, pair, trained):
+        w[~seen[view.owner]] = 0
     fit = _curves(result.windows[:n], train, weights).sum(axis=0)
     i = np.argmax((fit**2).sum(axis=1))
     u, _, vh = np.linalg.svd(fit[i].reshape(result.rank, result.rank))
     a, b = weights[0] @ u[:, 0], weights[1] @ vh[0]
     result.train_lag = float(_LAGS[i])
     scores = []
-    for j in range(n + 1, result.blocks):
+    for j in validation:
         freq = np.asarray(result.windows[j][-1])
         phase = np.exp(2j * np.pi * freq * result.train_lag)
         scores.append((spectra[0][j] @ a, (spectra[1][j] @ b) * phase))
     result.r, lo, hi = _cosine_interval(scores)
     result.r_ci = (lo, hi)
-    return a, b
+    return (a, b), known, validation
 
 
-def _within_support(spectra, pair, directions, result):
-    # Alternate people again within each arm, keeping the discovery loadings.
+def _within_support(spectra, pair, directions, known, validation, result):
+    # Subgroups stay fixed across blocks, even when someone is absent.
+    shared = {}
+    for name, side in zip(result.participants, known):
+        both = side[:, ::2].any(axis=1) & side[:, 1::2].any(axis=1)
+        shared[name] = validation[both[validation]]
+        result.support_blocks[name] = len(shared[name])
     support = {}
     for name, z, view, w in zip(result.participants, spectra, pair, directions):
-        first = view.subgroup
+        if len(shared[name]) < 4:
+            raise ValueError(f"fewer than four held-out blocks with both subgroups in {name}")
+        first = view.owner % 2 == 0
         support[name] = _cosine_interval(
-            (block[:, first] @ w[first], block[:, ~first] @ w[~first])
-            for block in z[result.ntrain + 1 :]
+            (z[j][:, first] @ w[first], z[j][:, ~first] @ w[~first]) for j in shared[name]
         )
     result.support = support
 
@@ -442,12 +495,15 @@ def evaluate_coupling(data, reference, target, *, rank=1, seed=0, reverse_contro
     The reference uses even positions and the target uses odd positions, starting at zero.
     Run order follows the first participant. Clocks must be regular and
     shared within each modality and run. Rates and start times may differ
-    between modalities.
+    between modalities. A gap in any feature excludes that participant for
+    the block. At least two complete people per side must remain in each
+    of at least six blocks. The participant split never changes.
 
     Choose ``rank`` (1 to 3 principal directions per modality) in advance.
     The test searches delays from −6 to 6 seconds and flips whole blocks or
     reflected block pairs together across all directions and frequencies.
-    Under the null the units must allow independent fair sign flips.
+    Under the null the units must allow independent fair sign flips given
+    the observed masks. Do not choose gaps based on the signs of responses.
     Through 12 units the test enumerates signs. Otherwise it uses 999 random
     draws plus the observed statistic. The nonnegative integer ``seed`` also
     controls the delay interval.
@@ -467,7 +523,7 @@ def evaluate_coupling(data, reference, target, *, rank=1, seed=0, reverse_contro
         if not isinstance(seed, (int, np.integer)) or seed < 0:
             raise ValueError("seed must be a nonnegative integer")
         runs = _matched_runs(normalize_data(data), result)
-        spectra, mirrors = _blocks(runs, result)
+        spectra, mirrors, present = _blocks(runs, result)
         weights = [_project(z, rank) for z in spectra]
         _line_screen(runs, weights, result)
         curves = _curves(result.windows, spectra, weights)
@@ -479,8 +535,9 @@ def evaluate_coupling(data, reference, target, *, rank=1, seed=0, reverse_contro
         result.effect_reason = result.timing_reason = "reversal control"
         return result
     _delay(curves, result)
+    pair = next(iter(runs.values()))
     try:
-        directions = _heldout_effect(spectra, result)
+        directions, known, validation = _heldout_effect(spectra, present, pair, result)
     except (ValueError, np.linalg.LinAlgError) as exc:
         result.effect_reason = str(exc)
         result.support_reason = "held-out effect unavailable"
@@ -491,7 +548,7 @@ def evaluate_coupling(data, reference, target, *, rank=1, seed=0, reverse_contro
         result.support_reason = "held-out interval does not establish positive alignment"
     else:
         try:
-            _within_support(spectra, next(iter(runs.values())), directions, result)
+            _within_support(spectra, pair, directions, known, validation, result)
         except ValueError as exc:
             result.support_reason = str(exc)
     return result

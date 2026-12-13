@@ -16,8 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   groups of people. `CouplingResult` reports a block sign-test p-value,
   held-out alignment, delay intervals and agreement within each modality,
   or explains why an estimate is unavailable. The diagnostic supports
-  different sampling rates and start times. Both estimators and their
-  timing statuses are unchanged.
+  different sampling rates and start times. Each block uses the people
+  with complete data in their assigned modality, with at least two per
+  group. `block_counts` reports both counts even for dropped blocks.
+  Both estimators and their timing statuses are unchanged.
 - **Participant jackknife for `estimate_responses`.** With at least three
   participants, `jackknife=True` refits the model once per omitted participant
   and reports standard errors for all three relative timing quantities.

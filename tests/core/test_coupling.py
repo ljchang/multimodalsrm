@@ -29,6 +29,37 @@ def observations(seed=0, duration=600, *, unequal=False, envelope_null=False):
     return data
 
 
+def mask_gap(data, person, name, rows):
+    s = data[person]["movie"][name]
+    x, mask = s.values.copy(), s.mask.copy()
+    mask[rows, -1] = False
+    x[rows, -1] = np.nan
+    data[person]["movie"][name] = TimeSeries(x, s.times, mask)
+
+
+def test_complete_data_matches_original_diagnostic():
+    # Complete-data reference from 1e4b3cd. Allow for floating-point differences across BLASes.
+    result = evaluate_coupling(observations(), "A", "B")
+    assert result.block_counts == {("movie", j): (3, 3) for j in range(20)}
+    assert result.support_blocks == {"A": 12, "B": 12}
+    assert (result.ntrain, result.nscore, result.train_lag) == (7, 12, 1.5)
+    assert result.p == 1 / 512
+    assert result.lag_ci == (1.375, 1.625)
+    assert result.timing_eligible
+    assert_allclose(
+        [result.line, result.test_stat, result.r, *result.r_ci, result.lag],
+        [
+            0.097393496821,
+            0.934740098850,
+            0.967036205441,
+            0.951070523797,
+            0.983001887085,
+            1.450443847671,
+        ],
+        rtol=1e-11,
+    )
+
+
 def test_native_clocks_delay_and_support():
     result = evaluate_coupling(observations(unequal=True), "A", "B")
     assert isinstance(result, CouplingResult)
@@ -77,27 +108,125 @@ def test_reverse_control_needs_mirror_groups_and_suppresses_estimates():
     assert not result.timing_eligible
 
 
-def test_masks_drop_whole_blocks_only_in_the_assigned_arm():
+def test_masks_exclude_only_incomplete_people_in_the_assigned_arm():
     data = observations()
-    for i, sample in [(0, 34), (1, 110)]:
-        original = data[i]["movie"]["A"]
-        x = original.values.copy()
-        mask = original.mask.copy()
-        mask[sample, 1] = False
-        x[sample, 1] = np.nan
-        data[i]["movie"]["A"] = TimeSeries(x, original.times, mask)
+    mask_gap(data, 0, "A", 34)
+    mask_gap(data, 1, "A", 110)
     result = evaluate_coupling(data, "A", "B")
     assert result.p is not None
     assert result.clocks["movie"]["A"]["masked"] == 1
-    assert result.blocks == 19 and result.proposed == 20
-    assert result.dropped["mask"] == 1
-    assert [w[1] for w in result.windows[:3]] == [0, 2, 3]
+    assert result.blocks == result.proposed == 20
+    assert result.dropped["mask"] == 0
+    assert result.block_counts["movie", 1] == (2, 3)
+    assert result.block_counts["movie", 3] == (3, 3)
+    assert "2–3 of 3 and 3 participants" in result.summary()
+    # Even observed features of the incomplete person are excluded for the entire block.
+    s = data[0]["movie"]["A"]
+    x = s.values.copy()
+    x[30:60] = 1e8
+    data[0]["movie"]["A"] = TimeSeries(x, s.times, s.mask)
+    assert evaluate_coupling(data, "A", "B") == result
     # Changing all unused participants' measurements cannot change either PCA or the screen.
     for i, runs in data.items():
         name = "B" if i % 2 == 0 else "A"
         t = runs["movie"][name].times
         runs["movie"][name] = TimeSeries(1e4 * np.cos(t[:, None]), t)
     assert evaluate_coupling(data, "A", "B") == result
+
+
+def test_blocks_need_two_people_on_each_side_and_keep_original_indices():
+    data = observations()
+    for i in (1, 5):
+        mask_gap(data, i, "B", 30)
+    result = evaluate_coupling(data, "A", "B")
+    assert result.blocks == 19 and result.proposed == 20
+    assert result.dropped["mask"] == 1
+    assert result.block_counts["movie", 1] == (3, 1)
+    assert [w[1] for w in result.windows[:3]] == [0, 2, 3]
+    assert result.units == 10
+    for i in (1, 5):
+        mask_gap(data, i, "B", slice(30, 480))
+    result = evaluate_coupling(data, "A", "B")
+    assert result.blocks == 5 and len(result.block_counts) == 20
+    assert result.p is None and "two complete participants" in result.reason
+
+
+def test_changing_contributors_preserve_the_exact_sign_distribution():
+    # This six-block example has no ties and passes the line screen for every sign pattern.
+    data = observations(3, duration=180)
+    for j in range(6):
+        mask_gap(data, 2 * (j % 3) + 1, "B", 30 * j + 1)
+        mask_gap(data, 2 * ((j + 1) % 3), "A", 30 * j + 20)
+    target = {i: data[i]["movie"]["B"] for i in (1, 3, 5)}
+    probabilities = []
+    for pattern in range(32):
+        signs = 1 - 2 * ((pattern >> np.arange(6)) % 2)
+        for i, s in target.items():
+            x = s.values * np.repeat(signs, 30)[:, None]
+            data[i]["movie"]["B"] = TimeSeries(x, s.times, s.mask)
+        probabilities.append(evaluate_coupling(data, "A", "B").p)
+    assert sorted(probabilities) == list(np.arange(1, 33) / 32)
+
+
+def test_changes_in_participant_baselines_do_not_create_spectral_lines():
+    data = observations(4)
+    for i, runs in data.items():
+        name = "AB"[i % 2]
+        s = runs["movie"][name]
+        if i in (0, 3):  # People need not have the same number of features.
+            runs["movie"][name] = TimeSeries(s.values[:, :1], s.times)
+        mask_gap(data, i, name, slice(30 * i, 30 * i + 60))
+    before = evaluate_coupling(data, "A", "B")
+    for i, runs in data.items():
+        name = "AB"[i % 2]
+        s = runs["movie"][name]
+        runs["movie"][name] = TimeSeries(s.values + 1000 * (i + 1), s.times, s.mask)
+    after = evaluate_coupling(data, "A", "B")
+    assert before.p == after.p and before.p is not None
+    assert_allclose(before.line, after.line, atol=1e-12)
+    assert_allclose(before.lag_profile, after.lag_profile, atol=1e-12)
+
+
+def test_rotating_gaps_on_native_clocks_keep_the_split_and_delay():
+    data = observations(unequal=True)
+    baseline = evaluate_coupling(data, "A", "B")
+    for _, j, start, length, _ in baseline.windows:
+        for name, i in (("A", 2 * (j % 3)), ("B", 2 * (j % 3) + 1)):
+            times = data[i]["movie"][name].times
+            mask_gap(data, i, name, np.searchsorted(times, start + length / 2))
+    result = evaluate_coupling(data, "A", "B")
+    assert result.participants == baseline.participants
+    assert result.windows == baseline.windows
+    assert set(result.block_counts.values()) == {(2, 2)}
+    assert result.patterns == baseline.patterns
+    assert result.lag_ci[0] < 1.5 < result.lag_ci[1]
+    assert result.support_blocks == {"A": 6, "B": 6}
+    assert result.timing_eligible
+
+
+def test_validation_needs_two_contributors_seen_in_training():
+    data = observations()
+    mask_gap(data, 0, "A", slice(0, 210))
+    mask_gap(data, 4, "A", slice(240, 360))
+    result = evaluate_coupling(data, "A", "B")
+    assert result.blocks == 20 and result.nscore == 8
+    assert result.support_blocks == {"A": 8, "B": 8}
+    assert result.r is not None
+    mask_gap(data, 4, "A", slice(240, 600))
+    result = evaluate_coupling(data, "A", "B")
+    assert result.p <= 0.05 and result.nscore == 0
+    assert result.r is None and "trained participants" in result.effect_reason
+    assert not result.timing_eligible
+
+
+def test_subgroups_are_fixed_even_when_a_person_is_absent():
+    data = observations()
+    # Person 2 alone forms the second subgroup of (0, 2, 4).
+    mask_gap(data, 2, "A", slice(240, 600))
+    result = evaluate_coupling(data, "A", "B")
+    assert result.lag is not None and result.r_ci[0] > 0
+    assert result.support_blocks == {"A": 0, "B": 12}
+    assert not result.timing_eligible and "both subgroups in A" in result.support_reason
 
 
 def test_runs_do_not_cross_boundaries_and_preserve_order():

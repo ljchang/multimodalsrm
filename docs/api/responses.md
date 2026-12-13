@@ -463,7 +463,7 @@ effect once the prior and the bounds are centred on it. Returns
 to merge into `BayesianPriors(filters=...)` beside any shape priors.
 ## evaluate_coupling
 
-`from multimodalsrm import evaluate_coupling` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/coupling.py#L436)
+`from multimodalsrm import evaluate_coupling` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/coupling.py#L489)
 
 ```python
 evaluate_coupling(data, reference, target, *, rank=1, seed=0, reverse_control=False)
@@ -477,12 +477,15 @@ least four people across runs. Fix the participant order before analysis.
 The reference uses even positions and the target uses odd positions, starting at zero.
 Run order follows the first participant. Clocks must be regular and
 shared within each modality and run. Rates and start times may differ
-between modalities.
+between modalities. A gap in any feature excludes that participant for
+the block. At least two complete people per side must remain in each
+of at least six blocks. The participant split never changes.
 
 Choose `rank` (1 to 3 principal directions per modality) in advance.
 The test searches delays from −6 to 6 seconds and flips whole blocks or
 reflected block pairs together across all directions and frequencies.
-Under the null the units must allow independent fair sign flips.
+Under the null the units must allow independent fair sign flips given
+the observed masks. Do not choose gaps based on the signs of responses.
 Through 12 units the test enumerates signs. Otherwise it uses 999 random
 draws plus the observed statistic. The nonnegative integer `seed` also
 controls the delay interval.
@@ -528,6 +531,8 @@ CouplingResult(
     timing_reason=None,
     support=dict(),
     support_reason=None,
+    block_counts=dict(),
+    support_blocks=dict(),
 )
 ```
 
@@ -562,6 +567,8 @@ CouplingResult(
 | `timing_reason` | `str &#124; None` | `None` |
 | `support` | `dict` | `dict() (new per instance)` |
 | `support_reason` | `str &#124; None` | `None` |
+| `block_counts` | `dict` | `dict() (new per instance)` |
+| `support_blocks` | `dict` | `dict() (new per instance)` |
 
 Evidence for coupling of the target to the reference across different people.
 
@@ -580,8 +587,12 @@ approximate 95% interval. Positive means the target comes later.
 between two subgroups on held-out blocks. `timing_eligible` records
 whether the data checks passed. It does not establish a fitted timing.
 
-`participants` gives the IDs used per modality. `clocks[run][modality]`
-records rate in Hz, start in seconds, sample count and masked rows.
+`participants` gives the IDs assigned per modality. `clocks[run][modality]`
+records rate in Hz, start in seconds, sample count and rows with any gap.
+`block_counts[run, index]` gives the complete participant counts in
+reference and target order for every proposed block, including dropped ones.
+`support_blocks` counts validation blocks with both subgroups represented
+per modality when checking timing.
 `windows` lists (run, original block index, start, duration, frequencies
 in Hz) for retained blocks. `dropped` counts losses by cause. `units`
 counts independently signed groups and `patterns` includes the observation.
