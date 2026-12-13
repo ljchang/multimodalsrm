@@ -332,45 +332,58 @@ def smoother(problem, run, times, query_modality=-1):
     return one
 
 
-def project(problem, draws, run, times, *, key, include_noise, latent_loading):
-    """Project smoothed factor moments without building a dense time covariance."""
+def project(problem, draws, run, times, *, keys, include_noise, directions=None):
+    """Smooth once per draw for all features of one modality or latent directions."""
     jax, jnp, _, _ = runtime()
-    modality = -1 if key is None else problem.modalities.index(key[1])
+    modalities = {None if key is None else key[1] for key in keys}
+    if len(modalities) != 1:
+        raise ValueError("state-space prediction requires one query modality")
+    name = next(iter(modalities))
+    latent = name is None
+    if latent:
+        directions = np.broadcast_to(
+            np.eye(problem.features)[: len(keys)] if directions is None else directions,
+            (len(draws), len(keys), problem.features),
+        )
+        if not np.isfinite(directions).all():
+            raise ValueError("latent directions must be finite")
+    else:
+        indices = {key: i for i, key in enumerate(problem.keys)}
+        if any(key not in indices for key in keys):
+            raise ValueError("query mapping is unavailable")
+        target = np.array([indices[key] for key in keys])
+        groups = np.array([problem.groups.index(key[:2]) for key in keys])
+    modality = -1 if latent else problem.modalities.index(name)
     smooth = smoother(problem, run, np.asarray(times), modality)
     output = problem.response_state_space.outputs[modality]
     response_variance = float(output @ output)
 
-    def one(x):
+    def one(x, loading):
         mean, covariance = smooth(x)
         prior_variance = response_variance
         if problem.parameterized_responses:
             output = problem.response_state_space.realize(x, problem.indices)[2][modality]
             prior_variance = output @ output
-        weights, offsets, noise, _, _ = problem.arrays(x)
-        if key is None:
-            loading = (
-                jnp.eye(problem.features)[0]
-                if latent_loading is None
-                else jnp.asarray(latent_loading)
-            )
+        if latent:
             offset, measurement = 0.0, 0.0
         else:
-            index = problem.keys.index(key)
-            loading = weights.reshape(len(problem.keys), problem.features)[index]
-            offset = offsets[index]
-            measurement = noise[problem.groups.index(key[:2])] if include_noise else 0.0
+            weights, offsets, noise, _, _ = problem.arrays(x)
+            loading = weights.reshape(len(problem.keys), problem.features)[target]
+            offset = offsets[target]
+            measurement = noise[groups] if include_noise else 0.0
         return (
-            mean @ loading + offset,
-            jnp.einsum("i,tij,j->t", loading, covariance, loading) + measurement,
-            jnp.sum(loading**2) * prior_variance + measurement,
+            mean @ loading.T + offset,
+            jnp.einsum("fi,tij,fj->tf", loading, covariance, loading) + measurement,
+            jnp.sum(loading**2, axis=1) * prior_variance + measurement,
         )
 
     evaluate = jax.jit(jax.vmap(one))
-    means = np.empty((len(draws), len(times)))
+    means = np.empty((len(draws), len(times), len(keys)))
     variances = np.empty_like(means)
     for start in range(0, len(draws), 16):
         ds = slice(start, start + 16)
-        mean, variance, prior = (np.asarray(v) for v in evaluate(jnp.asarray(draws[ds])))
+        batch = directions[ds] if latent else None
+        mean, variance, prior = (np.asarray(v) for v in evaluate(jnp.asarray(draws[ds]), batch))
         if not np.isfinite(mean).all() or not np.isfinite(variance).all():
             raise FloatingPointError("nonfinite state-space posterior prediction")
         if np.any(variance < -1e-9 * np.maximum(1.0, np.abs(prior[:, None]))):

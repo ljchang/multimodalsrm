@@ -1,6 +1,7 @@
 """Conditional Gaussian components using the same covariance as fitting."""
 
 from collections.abc import Mapping
+from dataclasses import replace
 
 import numpy as np
 
@@ -54,6 +55,16 @@ def selected_draws(model, max_draws, *, return_indices=False):
     return selected
 
 
+def _batch_projector(problem):
+    if problem.linear_algebra == "state_space":
+        from .state_space import project
+    elif problem.linear_algebra == "grouped" and not problem.run_baseline_sd:
+        from .grouped_prediction import project
+    else:
+        return None
+    return project
+
+
 def project(problem, draws, run, times, *, key, include_noise, latent_loading=None):
     """Return draw/time means and variances for one feature, or shared latent.
 
@@ -80,27 +91,13 @@ def project(problem, draws, run, times, *, key, include_noise, latent_loading=No
             )
 
     query_modality = -1 if key is None else problem.modalities.index(key[1])
-    if problem.linear_algebra == "state_space":
-        from .state_space import project as state_project
-
-        return state_project(
-            problem,
-            draws,
-            run,
-            times,
-            key=key,
-            include_noise=include_noise,
-            latent_loading=latent_loading,
-        )
-
     directions = np.broadcast_to(
         np.eye(problem.features)[0] if latent_loading is None else latent_loading,
         (len(draws), problem.features),
     )
-    if problem.linear_algebra == "grouped" and not problem.run_baseline_sd:
-        from .grouped_prediction import project as grouped_project
-
-        means, variances = grouped_project(
+    batch = _batch_projector(problem)
+    if batch is not None:
+        means, variances = batch(
             problem,
             draws,
             run,
@@ -245,6 +242,47 @@ def queries(model, times):
     return {r: validate_times(t) for r, t in requested.items()}
 
 
+POOLED_KEYS = 512
+
+
+def target_results(model, run, times, draws, *, include_noise):
+    """State-space targets with the same response share one smoother across subjects."""
+    keys_by_group = {}
+    for key in model.problem_.keys:
+        keys_by_group.setdefault(key[:2], []).append(key)
+    pooled = model.problem_.linear_algebra == "state_space"
+    batches, open_batch = [], {}
+    for subject, modalities in model.targets_.items():
+        for modality in modalities:
+            group = (subject, modality)
+            groups = open_batch.get(modality) if pooled else None
+            # A batch's moments are held for all its keys at once, so it is closed at
+            # POOLED_KEYS: memory stays near one subject's share, as when each had its own.
+            if groups is None or (
+                sum(map(len, groups.values())) + len(keys_by_group[group]) > POOLED_KEYS
+            ):
+                groups = open_batch[modality] = {}
+                batches.append(groups)
+            groups[group] = keys_by_group[group]
+    results = {}
+    for groups in batches:
+        keys = [key for group_keys in groups.values() for key in group_keys]
+        series = result(model, run, times, draws, keys, include_noise=include_noise)
+        if len(groups) == 1:
+            results[next(iter(groups))] = series
+            continue
+        start = 0
+        for group, group_keys in groups.items():
+            columns = slice(start, start + len(group_keys))
+            results[group] = replace(
+                series,
+                component_means=series.component_means[..., columns],
+                component_variances=series.component_variances[..., columns],
+            )
+            start += len(group_keys)
+    return results
+
+
 def result(model, run, times, draws, keys, *, include_noise, draw_indices=None):
     features = model.problem_.features
     rotation = (
@@ -256,10 +294,9 @@ def result(model, run, times, draws, keys, *, include_noise, draw_indices=None):
         from .posterior_coordinates import rotations
 
         rotation = rotations(model.problem_, draws, model._factor_anchor_keys_, draw_indices)
-    if model.problem_.linear_algebra == "grouped" and not model.problem_.run_baseline_sd:
-        from .grouped_prediction import project as grouped_project
-
-        means, variances = grouped_project(
+    batch = _batch_projector(model.problem_)
+    if batch is not None:
+        means, variances = batch(
             model.problem_,
             draws,
             run,

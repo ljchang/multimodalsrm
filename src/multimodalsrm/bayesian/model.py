@@ -905,7 +905,7 @@ class BayesianMultimodalSRM(BaseEstimator):
         Output nesting is subject/run/modality. ``max_draws=None`` uses all
         retained draws; otherwise selection is balanced across chains.
         """
-        from .prediction import queries, result, selected_draws
+        from .prediction import queries, selected_draws, target_results
 
         check_is_fitted(self, "parameter_draws_")
         if self.targets_ is None:
@@ -915,12 +915,10 @@ class BayesianMultimodalSRM(BaseEstimator):
         draw_set = selected_draws(self, max_draws)
         output = {}
         for run, query in queries(self, times).items():
+            results = target_results(self, run, query, draw_set, include_noise=include_noise)
             for s, modalities in self.targets_.items():
                 for m in modalities:
-                    keys = [k for k in self.problem_.keys if k[:2] == (s, m)]
-                    output.setdefault(s, {}).setdefault(run, {})[m] = result(
-                        self, run, query, draw_set, keys, include_noise=include_noise
-                    )
+                    output.setdefault(s, {}).setdefault(run, {})[m] = results[s, m]
         return output
 
     def calibrate(self, data, *, search=None, random_state=None, progress=None):

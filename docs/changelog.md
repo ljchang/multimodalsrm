@@ -9,6 +9,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`hessian=False` for `whittle_estimate` and `WhittleEstimator.fit`.** Skips the
+  Hessian when only the estimate, bootstrap standard errors or the coupling test
+  are wanted. The inverse-Hessian standard errors and `covariance` are then nan,
+  and nothing checks that the estimate is a minimum.
+
+### Changed
+
+- **`whittle_estimate` solves each set of frequencies in the latent's
+  coordinates.** A set's system had one row per window and factor, and it was
+  solved and its determinant taken separately. It is now one Cholesky factor with
+  one row per alias and factor, so its cost no longer grows with the number of
+  distinct missing-sample patterns. Values, gradients and Hessian-vector products
+  agree with the earlier ones to rounding. On recordings of 27 participants with
+  36 features and 504 samples (3,876 parameters, 11 windows), one evaluation with
+  its gradient went from 24.1 to 8.7 ms on eight CPU cores and from 4.05 to
+  3.17 ms on an NVIDIA RTX PRO 6000. With two windows and complete data it is
+  unchanged.
+- **Responses integrated by quadrature are cheaper in `whittle_estimate`.** For
+  Gamma, DoubleGamma and Bateman responses the moments with the latent summed
+  over the response's nodes at every separation; they now look the nodes up. With
+  a Gamma response at two sampling rates (4 participants, 240 s), one evaluation
+  went from 1.1 to 0.33 ms together with the change above. Values are unchanged.
+- **`whittle_estimate` no longer prepares what only the exact density reads.**
+  The grouped model's table of time separations takes time and memory
+  proportional to the square of a run's time nodes and was built for every fit
+  and bootstrap refit; it is now built when the exact density is first evaluated
+  (`exact_map`). Preparing one dataset of 27 participants with 504 samples in two
+  modalities went from 0.59 s and 134 MiB to 0.14 s and 32 MiB. The window
+  correlations between every pair of blocks, which only the full expected
+  periodogram uses, are built on first use too.
+- **State-space `predict` and `infer_latent` run one smoother per run and output
+  modality.** They ran one per feature, each compiled separately, and returned
+  the same factor moments every time. Target participants that ask for the same
+  modality share a smoother, up to 512 features at a time. Predicting 36 features
+  for 27 participants with 504 samples and three factors went from about 7 s to
+  0.2 s per call on a CPU; means and variances agree to rounding (4.4e-16).
+
 ## [0.3.2] — 2026-11-30
 
 ### Added

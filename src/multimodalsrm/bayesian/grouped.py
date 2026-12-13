@@ -1,6 +1,7 @@
 """Exact Gaussian reduction over repeated shared response functionals."""
 
 from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
 
@@ -13,7 +14,14 @@ class GroupedSystem:
     times: np.ndarray
     modalities: np.ndarray
     observation_nodes: np.ndarray
-    covariance_pairs: CovariancePairs | None
+    covariance_lookup: bool
+
+    @cached_property
+    def covariance_pairs(self) -> CovariancePairs | None:
+        # Whittle fits share these nodes but never need the quadratic lookup.
+        if self.covariance_lookup:
+            return CovariancePairs.prepare(self.times, self.modalities)
+        return None
 
     @classmethod
     def prepare(cls, times, modalities, *, covariance_lookup=True):
@@ -24,12 +32,7 @@ class GroupedSystem:
         ]
         times = np.array([t for _, t in lookup])
         modalities = np.array([m for m, _ in lookup], dtype=int)
-        return cls(
-            times,
-            modalities,
-            np.array(nodes, dtype=int),
-            CovariancePairs.prepare(times, modalities) if covariance_lookup else None,
-        )
+        return cls(times, modalities, np.array(nodes, dtype=int), covariance_lookup)
 
 
 def operands(problem, x, run):
