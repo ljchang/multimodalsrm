@@ -35,6 +35,8 @@ PAGES = {
             "LagScan",
             "peak_delay",
             "lag_priors",
+            "evaluate_coupling",
+            "CouplingResult",
             "estimate_responses",
             "SpectralResponses",
             "SpectralTiming",
