@@ -688,3 +688,48 @@ def test_a_failed_search_never_wins_and_cannot_pass_the_coupling_test(gaussian, 
     assert np.isnan(unusable.peak_delay["slow"].se)
     assert unusable.peak_delay["slow"].status == "not converged"
     assert any("the estimate is unusable" in note for note in unusable.notes)
+
+
+def test_coherent_sets_solved_per_alias_equal_the_system_per_block():
+    """Mixed rates and several windows: more blocks in a set than aliases, and more than one alias."""
+    design = dict(
+        fast=modality(Identity(), 5, 0.30),
+        slow=modality(Gaussian(2.2, -1.5), 4, 0.35, free=GAUSSIAN, dt=2.0, start=0.7),
+    )
+    data = simulate(design, 16, participants=4, duration=120.0)
+    keep = np.ones(120, bool)
+    keep[30:45] = False
+    series = data["s1"]["run"]["fast"]
+    data["s1"]["run"]["fast"] = TimeSeries(np.asarray(series.values)[keep], series.times[keep])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        estimator = WhittleEstimator(data, noise="diag_ou", **spec(design))
+    likelihood, problem = estimator.likelihood, estimator.problem
+    st = likelihood.struct["run"]
+    assert st.E > st.set_fine.shape[1] > 1 and st._r is None
+    general = CoherentWhittle(problem, "diag_ou", coherent=False)
+    general._set_moments = likelihood._set_moments
+    rng = np.random.default_rng(0)
+    x = jnp.asarray(problem.initial + 0.05 * rng.normal(size=len(problem.initial)))
+    e = jnp.asarray(likelihood.start_extras() + 0.3 * rng.normal(size=likelihood.n_extra))
+    value = float(likelihood.nll_physical(x, e, likelihood.data))
+    assert value == pytest.approx(float(general.nll_physical(x, e, likelihood.data)), rel=1e-12)
+    gradient = jax.grad(likelihood.nll_physical)(x, e, likelihood.data)
+    reference = jax.grad(general.nll_physical)(x, e, likelihood.data)
+    assert np.allclose(gradient, reference, rtol=1e-9, atol=1e-9)
+
+
+def test_the_hessian_can_be_left_out(gaussian):
+    design, data, _, result = gaussian
+    estimator = WhittleEstimator(data, noise="white", **spec(design))
+    estimator._hessian = None  # any use of it would fail
+    quick = estimator.fit(hessian=False, bootstrap=2)
+    assert np.array_equal(quick.x, result.x) and quick.objective == result.objective
+    assert quick.hessian == dict(method="none", dropped=0, negative=0) and not quick.notes
+    assert np.isnan(quick.covariance).all() and np.isnan(quick.parameters["slow", "lag"][1])
+    delay = quick.peak_delay["slow"]
+    assert np.isnan(delay.se) and delay.se_bootstrap > 0 and np.isfinite(delay.interval()[0])
+    again = whittle_estimate(data, noise="white", hessian=False, **spec(design))
+    assert (
+        np.array_equal(again.x, result.x) and again.seconds["hessian"] < result.seconds["hessian"]
+    )

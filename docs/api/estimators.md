@@ -593,7 +593,7 @@ target. Existing MAP `transform` remains a fixed-parameter operation.
 
 ## whittle_estimate
 
-`from multimodalsrm.bayesian import whittle_estimate` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L1126)
+`from multimodalsrm.bayesian import whittle_estimate` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L1142)
 
 ```python
 whittle_estimate(
@@ -610,6 +610,7 @@ whittle_estimate(
     alpha=0.05,
     random_state=0,
     n_jobs=1,
+    hessian=True,
     **options,
 )
 ```
@@ -618,8 +619,8 @@ Estimate shared response timing of the GP model in the frequency domain.
 
 A fast alternative to the exact MAP fit of `BayesianMultimodalSRM` for
 shared responses on regularly sampled data. See `WhittleEstimator` for the
-arguments, `WhittleEstimator.fit` for `surrogates`, `bootstrap` and
-`alpha`, and `WhittleResult` for what is returned.
+arguments, `WhittleEstimator.fit` for `surrogates`, `bootstrap`,
+`alpha` and `hessian`, and `WhittleResult` for what is returned.
 
 What it does not provide: absolute lags or widths, intervals with guaranteed
 coverage, reliable widths or standard errors when a block of samples is
@@ -694,6 +695,7 @@ WhittleEstimator.fit(
     alpha=0.05,
     random_state=0,
     n_jobs=1,
+    hessian=True,
 )
 ```
 
@@ -718,6 +720,12 @@ n_jobs : int
     compiles its own copy of the model, so it pays off when a search takes
     longer than that. Leave it at 1 on a GPU: the workers would compete for
     the device's memory, and a search there is fast already.
+hessian : bool
+    Whether to compute the Hessian at the estimate. Without it the
+    inverse-Hessian standard errors and `covariance` are nan, and nothing
+    checks that the estimate is a minimum; the estimate, the bootstrap and
+    the coupling test are the same. Its cost grows with the square of the
+    number of parameters.
 
 ### WhittleEstimator.infer_latent
 

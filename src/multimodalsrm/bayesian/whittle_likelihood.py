@@ -159,9 +159,8 @@ class Run:
         transformed = np.fft.fft(fine, n=L, axis=1)
         ones = np.fft.fft(np.ones(N), n=L)
         nb = n[self.block_modality].astype(float)
-        self.r = np.real(
-            np.fft.ifft(transformed[:, None, :] * np.conj(transformed[None, :, :]), axis=2)
-        ) / np.sqrt(nb[:, None, None] * nb[None, :, None])
+        self._transformed, self._r = transformed, None
+        own = np.real(np.fft.ifft(np.abs(transformed) ** 2, axis=1)) / nb[:, None]
         self.r_latent = np.real(
             np.fft.ifft(transformed * np.conj(ones)[None, :], axis=1)
         ) / np.sqrt(nb[:, None] * N)
@@ -174,7 +173,7 @@ class Run:
             t = np.arange(2 * n[m])
             t = np.where(t < n[m], t, t - 2 * n[m])
             self.tau_own.append(t.astype(float))
-            self.r_own.append(self.r[b, b, (t * R[m]) % L])
+            self.r_own.append(own[b, (t * R[m]) % L])
         self.count = int(sum(n[self.key_modality]))
         self._alias_sets()
         pieces = {}
@@ -187,6 +186,22 @@ class Run:
             (b, np.array([q for q, _ in items]), np.array([index for _, index in items]))
             for (b, _), items in sorted(classes.items())
         ]
+
+    @property
+    def r(self):
+        """Window correlations between every pair of blocks, at every fine-grid separation.
+
+        Only the full expected periodogram needs them. They take the square of the
+        number of blocks times twice the run's fine-grid length, so they are built
+        when first asked for.
+        """
+        if self._r is None:
+            t = self._transformed
+            nb = self.n[self.block_modality].astype(float)
+            self._r = np.real(
+                np.fft.ifft(t[:, None, :] * np.conj(t[None, :, :]), axis=2)
+            ) / np.sqrt(nb[:, None, None] * nb[None, :, None])
+        return self._r
 
     def _alias_sets(self):
         B, N = self.B, self.N
@@ -377,8 +392,11 @@ class CoherentWhittle:
             own = temporal_values(tau, jnp.zeros(1), jnp.zeros(1), length)
         else:
             impulse = (jnp.zeros(1), jnp.ones(1))
+            # ``pair`` sums over its left nodes at every separation and looks its right
+            # ones up, so the response's many nodes go on the right; the covariance is
+            # even, which is why the separation changes sign with the order.
             per = [
-                self.rq.pair(tau + st.starts[m], self.rq.nodes(x, m), impulse, length)
+                self.rq.pair(-(tau + st.starts[m]), impulse, self.rq.nodes(x, m), length)
                 for m in range(self.M)
             ]
             with_latent = jnp.stack([per[m] for m in bm])
@@ -395,13 +413,18 @@ class CoherentWhittle:
             return full[st.set_k, st.set_blk[:, :, None], st.set_blk[:, None, :]] * jnp.asarray(
                 st.set_mask
             )
+        gain = self._set_gain(st, x)
+        return jnp.einsum("seq,sfq->sef", gain, jnp.conj(gain))
+
+    def _set_gain(self, st, x):
+        """Each set's coherent signal moments are ``gain @ gain^H``: one column per alias."""
+        _, jnp, _, _ = runtime()
         cross, power = self._latent_moments(st, x)
-        gain = (
+        return (
             cross[st.set_blk[:, :, None], st.set_fine[:, None, :]]
             / jnp.sqrt(power[st.set_fine])[:, None, :]
             * jnp.asarray(st.set_member)
         )
-        return jnp.einsum("seq,sfq->sef", gain, jnp.conj(gain))
 
     # ---- private noise -------------------------------------------------------------------
     def _block_noise(self, st, block, groups, extras, white):
@@ -447,7 +470,15 @@ class CoherentWhittle:
         D = precision[st.set_blk, st.set_idx] * present[:, :, None, None]
         U = score[st.set_blk, st.set_idx]
         U = jnp.where(jnp.asarray(st.set_sgn)[:, :, None] < 0, jnp.conj(U), U)
-        U = (U * present[:, :, None]).reshape(st.S, E * K)
+        U = U * present[:, :, None]
+        if self.coherent:
+            logdet, quadratic = self._coherent_terms(st, x, D, U)
+            return (
+                total
+                + jnp.sum(jnp.asarray(st.set_weight) * (logdet + quadratic))
+                + 0.5 * st.count * np.log(2 * np.pi)
+            )
+        U = U.reshape(st.S, E * K)
         moments = self._set_moments(st, x)
         system = jnp.eye(E * K)[None] + jnp.einsum("jbc,jckl->jbkcl", moments, D).reshape(
             st.S, E * K, E * K
@@ -563,6 +594,26 @@ class CoherentWhittle:
         )
         determined = determined & determined[mirror]
         return Z, variance, determined
+
+    def _coherent_terms(self, st, x, D, U):
+        """Log determinant and quadratic form of every set, in the latent's coordinates.
+
+        With signal moments ``G G^H`` and ``F = G (x) I``, a set's system is
+        ``I + F F^H D``. Its determinant is that of ``I + F^H D F`` and its quadratic
+        form is ``-b^H (I + F^H D F)^{-1} b`` with ``b = F^H U``. That matrix is
+        Hermitian positive definite and has one row per alias and factor, not one per
+        block and factor, so one Cholesky factor gives both terms.
+        """
+        jax, jnp, _, _ = runtime()
+        gain = self._set_gain(st, x)
+        size = gain.shape[2] * self.K
+        inner = jnp.einsum("seq,sekl,ser->sqkrl", jnp.conj(gain), D, gain)
+        system = jnp.eye(size)[None] + inner.reshape(st.S, size, size)
+        b = jnp.einsum("seq,sek->sqk", jnp.conj(gain), U).reshape(st.S, size)
+        factor = jnp.linalg.cholesky(system)
+        z = jax.scipy.linalg.solve_triangular(factor, b[:, :, None], lower=True)[:, :, 0]
+        logdet = 2 * jnp.sum(jnp.log(jnp.real(jnp.diagonal(factor, axis1=1, axis2=2))), axis=1)
+        return logdet, -jnp.sum(jnp.abs(z) ** 2, axis=1)
 
     def nll_physical(self, x, e, data):
         return sum(self._run_nll(x, e, run, data[run]) for run in self.struct)
