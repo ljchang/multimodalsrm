@@ -33,6 +33,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Faster R-MSRM fits with different gaps per participant.** The latent
+  solver combines loading Grams by observation row when participants share
+  an operator and latent coordinates. This also handles feature-specific masks.
+  On synthetic data with 500 samples at 1 Hz, 20 and 16 features, three shared
+  factors and a different 50-sample gap per participant, fitting one Gaussian
+  response with the other fixed went from 3.11 to 0.97 s for 27 participants
+  and from 7.08 to 1.91 s for 60. With the second modality sampled at 0.5 Hz
+  over the same interval, fits went from 3.23 to 0.87 s and from 6.54 to
+  1.47 s, respectively (medians of three single-threaded runs).
 - **Whittle standard errors need only part of the inverse Hessian.** When
   a shifted Cholesky factorization rules out any discarded directions,
   `whittle_estimate` solves for the free response columns. Other fits keep
@@ -52,8 +61,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   20 and 16 features, 500 samples at 1 Hz and three shared factors, fitting
   one Gaussian response with the other fixed went from 9.79 to 2.28 s.
   Predicting the second modality for all 27 participants went from 2.43 to
-  0.10 s (medians of three single-threaded runs). With a different 50-sample
-  gap per participant, fitting took about 13.7 s either way.
+  0.10 s (medians of three single-threaded runs).
 - **`whittle_estimate` solves each set of frequencies in the latent's
   coordinates.** A set's system had one row per window and factor, and it was
   solved and its determinant taken separately. It is now one Cholesky factor with

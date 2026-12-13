@@ -135,20 +135,34 @@ def test_latent_update_matches_observation_space_least_squares(pooling, common_w
 
 @pytest.mark.parametrize("pooling", ["shared", "population", "neighborhood", "components"])
 @pytest.mark.parametrize(
-    "case, grams",
+    "case, shared, components, individual",
     [
-        ("complete", 2),
-        ("missing", 3),
-        ("mixed_rates", 3),
-        ("two_runs", 4),
-        ("individual_responses", 3),
-        ("unequal_mass", 3),
-        ("feature_mask", 2),
+        # Weighted operator products per run for (x, y). Two factors need
+        # three products when contracting the row-specific loading Grams.
+        ("complete", (1, 1), (1, 1), (1, 1)),
+        ("missing", (2, 1), (2, 1), (2, 1)),
+        ("mixed_rates", (1, 2), (1, 2), (1, 2)),
+        ("two_runs", (1, 1), (1, 1), (1, 1)),
+        ("individual_responses", (1, 2), (1, 2), (1, 2)),
+        ("unequal_mass", (2, 1), (2, 1), (2, 1)),
+        ("feature_mask", (3, 1), (4, 1), (4, 1)),
+        # Five distinct gaps. Components pool four subjects and leave one alone.
+        ("gaps", (3, 3), (4, 4), (5, 5)),
+        ("gaps_repeated", (2, 2), (2, 2), (2, 2)),
+        ("gaps_feature_masks", (3, 3), (4, 4), (9, 5)),
+        ("gaps_two_runs", (3, 3), (4, 4), (5, 5)),
+        ("gaps_mixed_rates", (3, 4), (4, 4), (5, 5)),
+        ("gaps_omitted_times", (5, 3), (5, 4), (5, 5)),
+        ("gaps_individual_responses", (3, 5), (4, 5), (5, 5)),
+        ("gaps_fixed", (3, 3), (4, 4), (5, 5)),
     ],
 )
-def test_temporal_gram_reuse_matches_per_block_design(monkeypatch, pooling, case, grams):
+def test_temporal_gram_reuse_matches_per_block_design(
+    monkeypatch, pooling, case, shared, components, individual
+):
     rng = np.random.default_rng(21)
-    subjects = ["a", "b", "c"]
+    gaps = case.startswith("gaps")
+    subjects = list("abcde" if gaps else "abc")
     responses = {
         "x": Response(Identity(), estimate=False),
         "y": Response(
@@ -156,12 +170,14 @@ def test_temporal_gram_reuse_matches_per_block_design(monkeypatch, pooling, case
         ),
     }
     weights = {"x": 1.0, "y": 2.0}
-    runs = ["r", "s"] if case == "two_runs" else ["r"]
+    runs = ["r", "s"] if case in ("two_runs", "gaps_two_runs", "gaps_fixed") else ["r"]
     data, kernels, loadings = {}, {}, {}
-    for s in subjects:
+    for i, s in enumerate(subjects):
         kernels[s] = {m: response.initial_kernel() for m, response in responses.items()}
         if case == "individual_responses" and s == "c":
             kernels[s]["y"] = Gaussian(0.55)
+        if case == "gaps_individual_responses":
+            kernels[s]["y"] = Gaussian(0.3 + i * 0.05)
         loadings[s] = {m: rng.normal(size=(3, 2)) for m in responses}
         data[s] = {}
         for r in runs:
@@ -170,8 +186,17 @@ def test_temporal_gram_reuse_matches_per_block_design(monkeypatch, pooling, case
                 if case == "unequal_mass" and s == "c" and m == "y":
                     continue  # Same x operator and mask, different normalized weights.
                 step = 2 if case == "mixed_rates" and s == "c" and m == "y" else 1
-                t = np.arange(9.0)[::step]
+                if case == "gaps_mixed_rates" and m == "y" and s != "e":
+                    step = 2
+                t = np.arange(13.0)[::step]
+                if case == "gaps_omitted_times" and m == "x":
+                    t = np.delete(t, i + 1)
                 mask = np.ones((len(t), 3), dtype=bool)
+                if gaps:
+                    start = 1 + (i % 2 if case == "gaps_repeated" else i)
+                    mask[start : start + 2] = False
+                if case == "gaps_feature_masks" and m == "x" and i < 2:
+                    mask[-3:, i] = False
                 if case == "missing" and s != "c" and m == "x":
                     mask[2:5] = False
                 if case == "feature_mask" and s == "c" and m == "x":
@@ -191,6 +216,9 @@ def test_temporal_gram_reuse_matches_per_block_design(monkeypatch, pooling, case
         reach=reach,
     )
     blocks = objective.PreparedBlocks(blocks, grids, responses)(kernels)
+    affinity = {s: {} for s in subjects}
+    for s in subjects[1:-1]:
+        affinity[s]["a"] = affinity["a"][s] = 1.0
     args = dict(
         blocks=blocks,
         grids=grids,
@@ -201,26 +229,79 @@ def test_temporal_gram_reuse_matches_per_block_design(monkeypatch, pooling, case
         strength=0.2,
         ridge=0.13,
         temporal=0.07,
-        affinity={"a": {"b": 1.0}, "b": {"a": 1.0}, "c": {}},
+        affinity=affinity,
     )
+    if case == "gaps_fixed":
+        args["fixed_latents"] = {"a": {"r": rng.normal(size=(len(grids["r"]), 2))}}
+        if pooling == "population":
+            args["population_reference"] = {
+                r: rng.normal(size=(len(grid), 2)) for r, grid in grids.items()
+            }
     expected = dense_latent_oracle(args)
     # Count weighted observation operators, excluding penalty matrix operations.
-    operators = {id(b.H) for b in blocks}
+    operators = {id(b.H): (b.run, b.modality) for b in blocks}
     multiply = sparse.csr_matrix.multiply
     calls = []
 
     def count_weights(h, weights):
         if id(h) in operators:
-            calls.append(h)
+            calls.append(operators[id(h)])
         return multiply(h, weights)
 
     monkeypatch.setattr(sparse.csr_matrix, "multiply", count_weights)
     actual, _ = objective.solve_latents(**args)
-    # A feature-specific mask needs a weighted operator for each factor pair.
-    assert len(calls) == grams + (4 if case == "feature_mask" else 0)
+    counts = {"shared": shared, "components": components}.get(pooling, individual)
+    for r in runs:
+        assert (calls.count((r, "x")), calls.count((r, "y"))) == counts
     for s in subjects:
         for r in runs:
             np.testing.assert_allclose(actual[s][r], expected[s][r], atol=3e-12, rtol=3e-12)
+
+
+@pytest.mark.parametrize(
+    "k, patterns, products, expansions",
+    [(1, 1, 1, 1), (1, 2, 1, 0), (3, 2, 2, 2), (3, 3, 6, 0), (3, 7, 6, 0)],
+)
+def test_gap_assembly_crossover(monkeypatch, k, patterns, products, expansions):
+    """Count both operations to tell the paths apart either side of the crossover."""
+    rng = np.random.default_rng(17)
+    t = np.arange(10.0)
+    h = sparse.eye(len(t), format="csr")
+    blocks, loadings = [], {}
+    for i in range(8):
+        s = str(i)
+        c = np.ones((len(t), 4))
+        c[i % patterns] = 0
+        blocks.append(
+            objective.ObservationBlock(
+                s, "r", "x", rng.normal(size=c.shape), c > 0, t, h, c, c.any(axis=1)
+            )
+        )
+        loadings[s] = {"x": rng.normal(size=(4, k))}
+
+    multiply, kron = sparse.csr_matrix.multiply, sparse.kron
+    counts = {"products": 0, "expansions": 0}
+
+    def count_weights(operator, weights):
+        counts["products"] += int(operator is h)
+        return multiply(operator, weights)
+
+    def count_expansions(*args, **kwargs):
+        counts["expansions"] += 1
+        return kron(*args, **kwargs)
+
+    monkeypatch.setattr(sparse.csr_matrix, "multiply", count_weights)
+    monkeypatch.setattr(sparse, "kron", count_expansions)
+    normals = list(objective._latent_normals(blocks, loadings, dict.fromkeys(loadings, 0)))
+    assert counts == {"products": products, "expansions": expansions}
+    design = np.vstack([np.kron(h.toarray(), loadings[b.subject]["x"]) for b in blocks])
+    weighted = design.T * np.concatenate([b.coefficients.ravel() for b in blocks])
+    expected_rhs = weighted @ np.concatenate([b.values.ravel() for b in blocks])
+    actual = sum(m.toarray() for _, (m, _) in normals)
+    np.testing.assert_allclose(actual, weighted @ design, atol=3e-12, rtol=3e-12)
+    np.testing.assert_allclose(
+        sum(rhs for _, (_, rhs) in normals), expected_rhs, atol=3e-12, rtol=3e-12
+    )
 
 
 def test_latent_update_avoids_observation_by_latent_workspace(monkeypatch):

@@ -286,56 +286,108 @@ def _penalty(
 
 
 def _latent_normals(blocks, loadings, group_index):
-    """Yield contributions to each latent group on a single run.
+    """Yield normal equations for one run, sharing cached operators by identity.
 
-    For feature-independent row weights c the normal is
-    kron(H.T diag(c) H, W.T W). Cached operators are shared by identity.
-    Use the final normalized weights, including zeros for missing rows.
+    Keep temporal Grams used by multiple latent groups separate. Within a
+    group, collect the remaining weight patterns and feature-specific masks
+    for each operator before choosing which dimension to contract first.
     """
-    batches = {}
+    by_weight = {}
+    by_group = {}
     for b in blocks:
         index = group_index[b.subject]
         c = b.coefficients
-        if not np.all(c == c[:, :1]):
-            yield index, _feature_weighted_normal(b, loadings[b.subject][b.modality])
-            continue
-        key = (id(b.H), c.dtype, c[:, 0].tobytes())
-        batches.setdefault(key, {}).setdefault(index, []).append(b)
+        if np.all(c == c[:, :1]):
+            # Include the final normalization and zeros for missing rows.
+            key = (id(b.H), c.dtype, c[:, 0].tobytes())
+            by_weight.setdefault(key, {}).setdefault(index, []).append(b)
+        else:
+            _, masked = by_group.setdefault((index, id(b.H)), ([], []))
+            masked.append(b)
 
-    for by_index in batches.values():
-        first = next(iter(by_index.values()))[0]
-        h = first.H
+    for groups in by_weight.values():
+        if len(groups) > 1:
+            # Only the temporal Gram can be shared across latent coordinates.
+            first = next(iter(groups.values()))[0]
+            temporal = first.H.T @ first.H.multiply(first.coefficients[:, :1])
+            for index, batch in groups.items():
+                yield index, _kronecker_normal(batch, loadings, temporal)
+        else:
+            index, batch = next(iter(groups.items()))
+            batches, _ = by_group.setdefault((index, id(batch[0].H)), ([], []))
+            batches.append(batch)
+
+    for (index, _), (batches, masked) in by_group.items():
+        # Per distinct weight pattern: one temporal product, one Kronecker
+        # expansion and one sparse addition. Row-wise: K(K+1)/2 products for
+        # the whole group, whatever the number of patterns. The expansions
+        # and additions cost more than the products: measured at K = 2, 3 and
+        # 5, row-wise costs about 2.5 patterns' worth, so it wins from three.
+        if not masked:
+            first = batches[0][0]
+            k = loadings[first.subject][first.modality].shape[1]
+            if len(batches) <= min(2, k * (k + 1) // 2):
+                for batch in batches:
+                    yield index, _kronecker_normal(batch, loadings)
+                continue
+        yield index, _row_weighted_normal(batches, masked, loadings)
+
+
+def _loading_sums(batch, loadings):
+    gram = projected = 0
+    for b in batch:
+        w = loadings[b.subject][b.modality]
+        gram += w.T @ w
+        projected += (b.coefficients * b.values) @ w
+    return gram, projected
+
+
+def _kronecker_normal(batch, loadings, temporal=None):
+    first = batch[0]
+    h = first.H
+    if temporal is None:
         temporal = h.T @ h.multiply(first.coefficients[:, :1])
-        for index, batch in by_index.items():
-            # Only blocks addressing the same latent coordinates can be summed.
-            gram = projected = 0
-            for b in batch:
-                w = loadings[b.subject][b.modality]
-                gram += w.T @ w
-                projected += (b.coefficients * b.values) @ w
-            normal = sparse.kron(temporal, gram, format="csr")
-            yield index, (normal, np.asarray(h.T @ projected).ravel())
+    gram, projected = _loading_sums(batch, loadings)
+    return sparse.kron(temporal, gram, format="csr"), np.asarray(h.T @ projected).ravel()
 
 
-def _feature_weighted_normal(block, loading):
-    """Feature-specific masks require a separate W.T diag(c_t) W at each row."""
-    h, c = block.H, block.coefficients
-    k = loading.shape[1]
-    rhs = np.asarray(h.T @ ((c * block.values) @ loading)).ravel()
-    gram = np.einsum("tf,fi,fj->tij", c, loading, loading, optimize=True)
+def _row_weighted_normal(batches, masked, loadings):
+    """Sum W.T diag(c_t) W per observation row before applying the common H.
+
+    For scalar row weights this is c_t * (W.T W). Linearity gives the
+    (i, j) factor block H.T diag(gram[:, i, j]) H, symmetric in i and j.
+    """
+    gram = projected = 0
+    for batch in batches:
+        b = batch[0]
+        loading_gram, projection = _loading_sums(batch, loadings)
+        gram += b.coefficients[:, :1, None] * loading_gram
+        projected += projection
+    for b in masked:
+        w = loadings[b.subject][b.modality]
+        gram += np.einsum("tf,fi,fj->tij", b.coefficients, w, w, optimize=True)
+        projected += (b.coefficients * b.values) @ w
+
+    h = (masked[0] if masked else batches[0][0]).H
+    k = gram.shape[1]
     rows, cols, values = [], [], []
     for i in range(k):
-        for j in range(k):
+        for j in range(i + 1):
             temporal = (h.T @ h.multiply(gram[:, i, j, None])).tocoo()
+            # Time-major order: latent coordinate (t, i) is at t * k + i.
             rows.append(temporal.row * k + i)
             cols.append(temporal.col * k + j)
             values.append(temporal.data)
+            if i != j:
+                rows.append(temporal.row * k + j)
+                cols.append(temporal.col * k + i)
+                values.append(temporal.data)
     size = h.shape[1] * k
     normal = sparse.coo_matrix(
         (np.concatenate(values), (np.concatenate(rows), np.concatenate(cols))),
         shape=(size, size),
     ).tocsr()
-    return normal, rhs
+    return normal, np.asarray(h.T @ projected).ravel()
 
 
 def solve_latents(
@@ -379,11 +431,14 @@ def solve_latents(
         run_blocks = (b for b in blocks if b.run == r)
         for index, (local_normal, local_rhs) in _latent_normals(run_blocks, loadings, group_index):
             offset = index * size
-            coo = local_normal.tocoo()
-            normal += sparse.csr_matrix(
-                (coo.data, (coo.row + offset, coo.col + offset)),
-                shape=(n * size, n * size),
-            )
+            if n == 1:
+                normal += local_normal
+            else:
+                coo = local_normal.tocoo()
+                normal += sparse.csr_matrix(
+                    (coo.data, (coo.row + offset, coo.col + offset)),
+                    shape=(n * size, n * size),
+                )
             rhs[offset : offset + size] += local_rhs
         fixed_latents = fixed_latents or {}
         fixed_indices, fixed_values = [], []
@@ -396,16 +451,19 @@ def solve_latents(
                     raise ValueError("fixed latent donors in a shared group must agree")
                 fixed_indices.extend(range(i * size, (i + 1) * size))
                 fixed_values.extend(fixed[0].ravel())
-        fixed_indices = np.asarray(fixed_indices, dtype=int)
-        free = np.setdiff1d(np.arange(n * size), fixed_indices)
         z = np.zeros(n * size)
-        z[fixed_indices] = fixed_values
-        conditional_rhs = rhs[free] - normal[free][:, fixed_indices] @ z[fixed_indices]
-        if len(free):
-            z[free] = spsolve(normal[free][:, free].tocsc(), conditional_rhs)
-        residual = np.linalg.norm((normal @ z - rhs)[free]) / max(
-            np.linalg.norm(conditional_rhs), 1e-15
-        )
+        if fixed_indices:
+            free = np.setdiff1d(np.arange(n * size), fixed_indices)
+            z[fixed_indices] = fixed_values
+            conditional_rhs = rhs[free] - (normal @ z)[free]
+            system = normal[free][:, free]
+        else:
+            # No fixed donors: avoid slicing copies of the entire sparse matrix.
+            free, system, conditional_rhs = slice(None), normal, rhs
+        if conditional_rhs.size:
+            z[free] = spsolve(system.tocsc(), conditional_rhs)
+        error = (normal @ z - rhs)[free]
+        residual = np.linalg.norm(error) / max(np.linalg.norm(conditional_rhs), 1e-15)
         success = bool(np.isfinite(z).all() and residual < 1e-7)
         diagnostics.append(
             dict(
