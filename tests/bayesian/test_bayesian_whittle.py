@@ -610,6 +610,86 @@ def test_arguments_are_validated(gaussian):
         estimator.fit(alpha=1.0)
 
 
+def test_search_endpoints_say_how_they_ended(gaussian, monkeypatch):
+    from multimodalsrm.bayesian import whittle
+
+    _, data, estimator, result = gaussian
+    assert result.search["stop"] in ("converged", "line search") and result.search["settled"]
+    assert result.search["gradient"] < 1e-3
+    exact = estimator.exact_map(result, data)
+    assert exact["settled"] and np.isfinite(exact["gradient"])
+
+    def bowl(u):
+        return float(u @ u), 2 * u
+
+    done = whittle._minimize(bowl, np.ones(3))
+    assert done["stop"] == "converged" and done["settled"] and not done["failed"]
+    monkeypatch.setitem(whittle.OPTIMIZER, "maxiter", 1)
+    steep = whittle._minimize(
+        lambda u: (float(1e4 * u @ u + np.sum(u**4)), 2e4 * u + 4 * u**3), np.ones(3)
+    )
+    assert steep["stop"] == "budget" and not steep["settled"] and not steep["failed"]
+    rejected = whittle._minimize(lambda u: (np.nan, u), np.ones(3))
+    assert rejected["failed"] and rejected["stop"] == "non-finite" and not rejected["settled"]
+    assert whittle._better(done, rejected) and not whittle._better(rejected, done)
+    # A line search that gives up at a stationary point is still settled; elsewhere it is not.
+    assert whittle._ended(None, 5.0, 1e-9, "line search", 1, 0)["settled"]
+    assert not whittle._ended(None, 5.0, 1.0, "line search", 1, 0)["settled"]
+    assert whittle._ended(None, 5.0, np.nan, "converged", 1, 0)["failed"]
+
+
+def test_an_unsettled_search_is_reported_and_establishes_nothing(monkeypatch):
+    from multimodalsrm.bayesian import whittle
+
+    design = gaussian_design()
+    data = simulate(design, 12, participants=3, duration=160.0)
+    monkeypatch.setitem(whittle.OPTIMIZER, "maxiter", 2)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result = whittle_estimate(data, noise="white", surrogates=2, alpha=0.5, **spec(design))
+    assert result.search["stop"] == "budget" and not result.search["settled"]
+    assert result.search["unsettled"] > 0 and result.coupling["slow"]["unsettled"] > 0
+    assert any("ran out of iterations before converging" in note for note in result.notes)
+    assert result.peak_delay["slow"].status == "not converged"
+    assert not result.relative_width["slow"].established
+
+
+def test_a_failed_search_never_wins_and_cannot_pass_the_coupling_test(gaussian, monkeypatch):
+    design, data, _, _ = gaussian
+    estimator = WhittleEstimator(data, noise="white", **spec(design))
+    solve = estimator._solve
+    lost = dict(objective=np.nan, gradient=np.nan, stop="non-finite", failed=True, settled=False)
+
+    def first_scan_point_fails(lik, d, u0, pin=None):
+        fit = solve(lik, d, u0, pin)
+        grid = estimator.scans["slow", "lag"]
+        return {**fit, **lost} if pin is not None and pin[1][0] == grid[0] else fit
+
+    estimator._solve = first_scan_point_fails
+    scanned = estimator.fit()
+    assert np.isnan(scanned.scan["slow", "lag"]["objective"][0])
+    assert scanned.search["settled"] and np.isfinite(scanned.objective)
+
+    def data_search_fails(lik, d, u0, pin=None):
+        fit = solve(lik, d, u0, pin)
+        return {**fit, **lost} if lik is not estimator.likelihood and d is untapered else fit
+
+    untapered = estimator._untapered().data_for(estimator.problem)
+    monkeypatch.setattr(estimator._untapered(), "data_for", lambda problem: untapered)
+    estimator._solve = data_search_fails
+    tested = estimator.fit(surrogates=2, alpha=0.5)
+    assert np.isnan(tested.coupling["slow"]["p"])
+    assert any("p-values are undefined" in note for note in tested.notes)
+    assert tested.peak_delay["slow"].status.startswith("not established")
+
+    estimator._solve = lambda lik, d, u0, pin=None: {**solve(lik, d, u0, pin), **lost}
+    unusable = estimator.fit()
+    assert unusable.hessian["method"] == "none" and np.isnan(unusable.covariance).all()
+    assert np.isnan(unusable.peak_delay["slow"].se)
+    assert unusable.peak_delay["slow"].status == "not converged"
+    assert any("the estimate is unusable" in note for note in unusable.notes)
+
+
 def test_coherent_sets_solved_per_alias_equal_the_system_per_block():
     """Mixed rates and several windows: more blocks in a set than aliases, and more than one alias."""
     design = dict(

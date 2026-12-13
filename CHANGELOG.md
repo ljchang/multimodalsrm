@@ -46,6 +46,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for 27 participants with 504 samples and three factors went from about 7 s to
   0.2 s per call on a CPU; means and variances agree to rounding (4.4e-16).
 
+### Fixed
+
+- **`whittle_estimate` could report an estimate from a search that had not
+  finished.** A search counted as failed only when its objective was not finite,
+  and why the optimizer stopped was discarded, so a search that ran out of
+  iterations or found no acceptable step was reported like a converged one. The
+  result now has `search` (`stop`, `gradient`, `settled`, `unsettled`); an
+  estimate that is not settled gets a note and its timing has status
+  `"not converged"`. A scan point whose search failed can no longer be chosen as
+  the best one, a failed estimate has no standard errors, and a coupling test
+  whose search on the data failed reports `p = nan` in place of a p-value that
+  could read as significant. `exact_map` returns `stop`, `gradient` and
+  `settled` too.
+
 ## [0.3.2] — 2026-11-30
 
 ### Added
