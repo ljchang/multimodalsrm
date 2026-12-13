@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from scipy import sparse
 
-from multimodalsrm import objective
+from multimodalsrm import Gaussian, Identity, Response, TimeSeries, objective
 from multimodalsrm.grouping import latent_groups
 
 
@@ -131,6 +131,96 @@ def test_latent_update_matches_observation_space_least_squares(pooling, common_w
     for s, runs in expected.items():
         for r, z in runs.items():
             np.testing.assert_allclose(actual[s][r], z, atol=3e-12, rtol=3e-12)
+
+
+@pytest.mark.parametrize("pooling", ["shared", "population", "neighborhood", "components"])
+@pytest.mark.parametrize(
+    "case, grams",
+    [
+        ("complete", 2),
+        ("missing", 3),
+        ("mixed_rates", 3),
+        ("two_runs", 4),
+        ("individual_responses", 3),
+        ("unequal_mass", 3),
+        ("feature_mask", 2),
+    ],
+)
+def test_temporal_gram_reuse_matches_per_block_design(monkeypatch, pooling, case, grams):
+    rng = np.random.default_rng(21)
+    subjects = ["a", "b", "c"]
+    responses = {
+        "x": Response(Identity(), estimate=False),
+        "y": Response(
+            Gaussian(0.4), pooling="none", fixed={"lag": 0.0}, bounds={"width": (0.2, 0.6)}
+        ),
+    }
+    weights = {"x": 1.0, "y": 2.0}
+    runs = ["r", "s"] if case == "two_runs" else ["r"]
+    data, kernels, loadings = {}, {}, {}
+    for s in subjects:
+        kernels[s] = {m: response.initial_kernel() for m, response in responses.items()}
+        if case == "individual_responses" and s == "c":
+            kernels[s]["y"] = Gaussian(0.55)
+        loadings[s] = {m: rng.normal(size=(3, 2)) for m in responses}
+        data[s] = {}
+        for r in runs:
+            data[s][r] = {}
+            for m in responses:
+                if case == "unequal_mass" and s == "c" and m == "y":
+                    continue  # Same x operator and mask, different normalized weights.
+                step = 2 if case == "mixed_rates" and s == "c" and m == "y" else 1
+                t = np.arange(9.0)[::step]
+                mask = np.ones((len(t), 3), dtype=bool)
+                if case == "missing" and s != "c" and m == "x":
+                    mask[2:5] = False
+                if case == "feature_mask" and s == "c" and m == "x":
+                    mask[2:5, 1] = False
+                data[s][r][m] = TimeSeries(rng.normal(size=mask.shape), t, mask)
+
+    reach = objective.response_reach(responses)
+    grids, domains = objective.build_grids(data, 1.0, reach)
+    blocks = objective.make_blocks(
+        data,
+        grids,
+        domains,
+        objective.fit_preprocessing(data, weights),
+        kernels,
+        responses,
+        weights,
+        reach=reach,
+    )
+    blocks = objective.PreparedBlocks(blocks, grids, responses)(kernels)
+    args = dict(
+        blocks=blocks,
+        grids=grids,
+        subjects=subjects,
+        loadings=loadings,
+        features=2,
+        pooling=pooling,
+        strength=0.2,
+        ridge=0.13,
+        temporal=0.07,
+        affinity={"a": {"b": 1.0}, "b": {"a": 1.0}, "c": {}},
+    )
+    expected = dense_latent_oracle(args)
+    # Count weighted observation operators, excluding penalty matrix operations.
+    operators = {id(b.H) for b in blocks}
+    multiply = sparse.csr_matrix.multiply
+    calls = []
+
+    def count_weights(h, weights):
+        if id(h) in operators:
+            calls.append(h)
+        return multiply(h, weights)
+
+    monkeypatch.setattr(sparse.csr_matrix, "multiply", count_weights)
+    actual, _ = objective.solve_latents(**args)
+    # A feature-specific mask needs a weighted operator for each factor pair.
+    assert len(calls) == grams + (4 if case == "feature_mask" else 0)
+    for s in subjects:
+        for r in runs:
+            np.testing.assert_allclose(actual[s][r], expected[s][r], atol=3e-12, rtol=3e-12)
 
 
 def test_latent_update_avoids_observation_by_latent_workspace(monkeypatch):
