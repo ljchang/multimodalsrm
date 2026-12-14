@@ -12,13 +12,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Cross-participant coupling diagnostic.** `evaluate_coupling` tests for a
-  consistent lagged relation between two modalities recorded in different
-  groups of people. `CouplingResult` reports a block sign-test p-value,
+  consistent lagged relation between modalities across different people.
+  It combines balanced participant splits in one block sign test. Each
+  person contributes both modalities across splits, and reordering the
+  roster leaves the result unchanged. `CouplingResult` reports a p-value,
   held-out alignment, delay intervals and agreement within each modality,
   or explains why an estimate is unavailable. The diagnostic supports
   different sampling rates and start times. Each block uses the people
   with complete data in their assigned modality, with at least two per
-  group. `block_counts` reports both counts even for dropped blocks.
+  group. `block_counts` and `block_splits` report availability by block.
   Both estimators and their timing statuses are unchanged.
 - **Participant jackknife for `estimate_responses`.** With at least three
   participants, `jackknife=True` refits the model once per omitted participant

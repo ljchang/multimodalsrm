@@ -37,27 +37,47 @@ def mask_gap(data, person, name, rows):
     data[person]["movie"][name] = TimeSeries(x, s.times, mask)
 
 
-def test_complete_data_matches_original_diagnostic():
-    # Complete-data reference from 1e4b3cd. Allow for floating-point differences across BLASes.
+def test_every_split_is_disjoint_and_has_its_complement():
     result = evaluate_coupling(observations(), "A", "B")
-    assert result.block_counts == {("movie", j): (3, 3) for j in range(20)}
+    assert result.block_counts == {("movie", j): (6, 6) for j in range(20)}
+    assert result.block_splits == {("movie", j): 20 for j in range(20)}
     assert result.support_blocks == {"A": 12, "B": 12}
-    assert (result.ntrain, result.nscore, result.train_lag) == (7, 12, 1.5)
-    assert result.p == 1 / 512
-    assert result.lag_ci == (1.375, 1.625)
-    assert result.timing_eligible
-    assert_allclose(
-        [result.line, result.test_stat, result.r, *result.r_ci, result.lag],
-        [
-            0.097393496821,
-            0.934740098850,
-            0.967036205441,
-            0.951070523797,
-            0.983001887085,
-            1.450443847671,
-        ],
-        rtol=1e-11,
-    )
+    assert len(set(result.splits)) == 20  # All balanced assignments of six people.
+    for a, b in result.splits:
+        assert len(a) == len(b) == 3
+        assert set(a).isdisjoint(b) and set(a + b) == set(range(6))
+        assert (b, a) in result.splits
+    assert "20 splits" in result.summary()
+
+
+def test_roster_order_has_no_effect_even_with_gaps_and_mixed_ids():
+    data = observations()
+    mask_gap(data, 0, "A", 34)
+    mask_gap(data, 2, "B", 201)
+    data["person"] = data.pop(5)
+    result = evaluate_coupling(data, "A", "B", rank=2)
+    assert result.p is not None and result.r is not None
+    for j in range(1, len(data)):
+        ids = list(data)
+        rotated = {i: data[i] for i in ids[j:] + ids[:j]}
+        assert evaluate_coupling(rotated, "A", "B", rank=2) == result
+
+
+def test_larger_odd_roster_uses_both_modalities_and_ignores_order():
+    rng = np.random.default_rng(91)
+    data = {
+        i: {name: TimeSeries(rng.normal(size=(504, 2)), np.arange(504)) for name in "AB"}
+        for i in range(27)
+    }
+    result = evaluate_coupling(data, "A", "B", rank=2)
+    assert result.p is not None
+    assert (len(result.splits), result.units, result.patterns) == (64, 8, 128)
+    for i in data:
+        assert sum(i in a for a, _ in result.splits) == 32
+        assert sum(i in b for _, b in result.splits) == 32
+    for offset in (1, 5, 9, 13):
+        rotated = {i: data[i] for i in np.roll(list(data), offset).tolist()}
+        assert evaluate_coupling(rotated, "A", "B", rank=2) == result
 
 
 def test_native_clocks_delay_and_support():
@@ -65,8 +85,8 @@ def test_native_clocks_delay_and_support():
     assert isinstance(result, CouplingResult)
     assert result.status == "tested"
     assert result.p <= 0.05
-    assert result.participants == {"A": (0, 2, 4), "B": (1, 3, 5)}
-    assert result.subjects == (3, 3)
+    assert result.participants == {"A": tuple(range(6)), "B": tuple(range(6))}
+    assert result.subjects == (6, 6)
     assert result.clocks["movie"]["B"]["start"] == 0.81
     assert result.clocks["movie"]["B"]["rate"] == pytest.approx(1 / 2.1)
     assert result.windows[0][2] == 0.81
@@ -108,47 +128,61 @@ def test_reverse_control_needs_mirror_groups_and_suppresses_estimates():
     assert not result.timing_eligible
 
 
-def test_masks_exclude_only_incomplete_people_in_the_assigned_arm():
+def test_masks_exclude_only_incomplete_people_in_the_affected_modality():
     data = observations()
     mask_gap(data, 0, "A", 34)
     mask_gap(data, 1, "A", 110)
     result = evaluate_coupling(data, "A", "B")
     assert result.p is not None
-    assert result.clocks["movie"]["A"]["masked"] == 1
+    assert result.clocks["movie"]["A"]["masked"] == 2
     assert result.blocks == result.proposed == 20
     assert result.dropped["mask"] == 0
-    assert result.block_counts["movie", 1] == (2, 3)
-    assert result.block_counts["movie", 3] == (3, 3)
-    assert "2–3 of 3 and 3 participants" in result.summary()
+    assert result.block_counts["movie", 1] == (5, 6)
+    assert result.block_counts["movie", 3] == (5, 6)
+    assert "5–6 of 6 and 6 participants" in result.summary()
     # Even observed features of the incomplete person are excluded for the entire block.
     s = data[0]["movie"]["A"]
     x = s.values.copy()
     x[30:60] = 1e8
     data[0]["movie"]["A"] = TimeSeries(x, s.times, s.mask)
     assert evaluate_coupling(data, "A", "B") == result
-    # Changing all unused participants' measurements cannot change either PCA or the screen.
-    for i, runs in data.items():
-        name = "B" if i % 2 == 0 else "A"
-        t = runs["movie"][name].times
-        runs["movie"][name] = TimeSeries(1e4 * np.cos(t[:, None]), t)
-    assert evaluate_coupling(data, "A", "B") == result
 
 
-def test_blocks_need_two_people_on_each_side_and_keep_original_indices():
+def test_only_usable_splits_contribute_and_windows_keep_original_indices():
     data = observations()
     for i in (1, 5):
         mask_gap(data, i, "B", 30)
     result = evaluate_coupling(data, "A", "B")
+    assert result.blocks == 20 and result.block_splits["movie", 1] == 16
+    for i in (0, 2, 3):
+        mask_gap(data, i, "B", 30)
+    result = evaluate_coupling(data, "A", "B")
     assert result.blocks == 19 and result.proposed == 20
     assert result.dropped["mask"] == 1
-    assert result.block_counts["movie", 1] == (3, 1)
+    assert result.block_counts["movie", 1] == (6, 1)
+    assert result.block_splits["movie", 1] == 0
     assert [w[1] for w in result.windows[:3]] == [0, 2, 3]
     assert result.units == 10
-    for i in (1, 5):
+    for i in (0, 1, 2, 3, 5):
         mask_gap(data, i, "B", slice(30, 480))
     result = evaluate_coupling(data, "A", "B")
     assert result.blocks == 5 and len(result.block_counts) == 20
-    assert result.p is None and "two complete participants" in result.reason
+    assert result.p is None and "two participants" in result.reason
+
+
+def test_masks_remove_both_orientations_of_an_unusable_partition():
+    data = observations()
+    for i in (4, 5):
+        mask_gap(data, i, "A", slice(0, 590))
+    result = evaluate_coupling(data, "A", "B")
+    assert result.p is not None
+    # The two people missing A must be on opposite sides so that both
+    # orientations have at least two people contributing A.
+    assert len(result.splits) == 12
+    for a, b in result.splits:
+        assert (4 in a) != (5 in a)
+        assert (b, a) in result.splits
+    assert set(result.block_splits.values()) == {12}
 
 
 def test_changing_contributors_preserve_the_exact_sign_distribution():
@@ -157,7 +191,7 @@ def test_changing_contributors_preserve_the_exact_sign_distribution():
     for j in range(6):
         mask_gap(data, 2 * (j % 3) + 1, "B", 30 * j + 1)
         mask_gap(data, 2 * ((j + 1) % 3), "A", 30 * j + 20)
-    target = {i: data[i]["movie"]["B"] for i in (1, 3, 5)}
+    target = {i: data[i]["movie"]["B"] for i in data}
     probabilities = []
     for pattern in range(32):
         signs = 1 - 2 * ((pattern >> np.arange(6)) % 2)
@@ -197,22 +231,24 @@ def test_rotating_gaps_on_native_clocks_keep_the_split_and_delay():
     result = evaluate_coupling(data, "A", "B")
     assert result.participants == baseline.participants
     assert result.windows == baseline.windows
-    assert set(result.block_counts.values()) == {(2, 2)}
+    assert set(result.block_counts.values()) == {(5, 5)}
     assert result.patterns == baseline.patterns
     assert result.lag_ci[0] < 1.5 < result.lag_ci[1]
-    assert result.support_blocks == {"A": 6, "B": 6}
+    assert result.support_blocks == {"A": 10, "B": 10}
     assert result.timing_eligible
 
 
 def test_validation_needs_two_contributors_seen_in_training():
     data = observations()
-    mask_gap(data, 0, "A", slice(0, 210))
-    mask_gap(data, 4, "A", slice(240, 360))
+    for i in range(3):
+        mask_gap(data, i + 3, "A", slice(0, 210))
+        mask_gap(data, i, "A", slice(240, 360))
     result = evaluate_coupling(data, "A", "B")
     assert result.blocks == 20 and result.nscore == 8
     assert result.support_blocks == {"A": 8, "B": 8}
     assert result.r is not None
-    mask_gap(data, 4, "A", slice(240, 600))
+    for i in range(3):
+        mask_gap(data, i, "A", slice(240, 600))
     result = evaluate_coupling(data, "A", "B")
     assert result.p <= 0.05 and result.nscore == 0
     assert result.r is None and "trained participants" in result.effect_reason
@@ -221,12 +257,13 @@ def test_validation_needs_two_contributors_seen_in_training():
 
 def test_subgroups_are_fixed_even_when_a_person_is_absent():
     data = observations()
-    # Person 2 alone forms the second subgroup of (0, 2, 4).
-    mask_gap(data, 2, "A", slice(240, 600))
+    # In every usable three-person arm, 0 and 5 are in the same subgroup.
+    for i in range(1, 5):
+        mask_gap(data, i, "A", slice(240, 600))
     result = evaluate_coupling(data, "A", "B")
     assert result.lag is not None and result.r_ci[0] > 0
     assert result.support_blocks == {"A": 0, "B": 12}
-    assert not result.timing_eligible and "both subgroups in A" in result.support_reason
+    assert not result.timing_eligible and "both subgroups" in result.support_reason
 
 
 def test_runs_do_not_cross_boundaries_and_preserve_order():
@@ -285,14 +322,18 @@ def test_effect_uses_frozen_directions_and_sign():
 
 def test_one_pair_can_pass_detection_but_lacks_within_modality_support():
     data = observations()
-    for participant in range(2, len(data)):
-        view = data[participant]["movie"]
-        for name, s in view.items():
-            view[name] = TimeSeries(np.zeros_like(s.values), s.times)
+    rng = np.random.default_rng(879)
+    for i, runs in data.items():
+        for name, s in runs["movie"].items():
+            if (i, name) not in [(0, "A"), (1, "B")]:
+                runs["movie"][name] = TimeSeries(
+                    rng.normal(scale=0.1, size=s.values.shape), s.times
+                )
     result = evaluate_coupling(data, "A", "B")
     assert result.p <= 0.05 and result.lag is not None and result.r_ci[0] > 0
     assert not result.timing_eligible
-    assert "zero projected power" in result.support_reason
+    assert all(lo < 0 for _, lo, _ in result.support.values())
+    assert "exploratory" in result.summary()
 
 
 def test_training_rank_loss_withholds_only_the_effect():
@@ -405,20 +446,21 @@ def study_case(index):
 @pytest.mark.parametrize(
     "index,p,r,interval",
     [
-        (0, 0.218, -0.1238584790, (-0.2980975681, 0.0503806100)),
-        (5, 0.001, 0.8458061312, (0.8162544272, 0.8753578351)),
-        (14, 0.180, 0.1368333941, (-0.1178038318, 0.3914706200)),
+        (0, 0.286, -0.1468783199, (-0.3181190353, 0.0243623954)),
+        (5, 0.001, 0.8222439688, (0.7956372343, 0.8488507033)),
+        (14, 0.244, 0.1248777044, (-0.1172142555, 0.3669696644)),
     ],
 )
-def test_prototype_parity(index, p, r, interval):
-    # Frozen decision.py results for w_null, w_mixed and w_mixed_null at seed 121000.
+def test_joint_study_cases(index, p, r, interval):
+    # Joint profiles and held-out scores for w_null, w_mixed and w_mixed_null at seed 121000.
     result = evaluate_coupling(study_case(index), "A", "B", rank=2 if index else 1, seed=121000)
     assert result.p == p
+    assert len(result.splits) == 70
     assert result.ntrain == 11 and result.nscore == 20
     assert_allclose(result.r, r, atol=1e-9)
     assert_allclose(result.r_ci, interval, atol=1e-9)
     if index == 5:
-        assert result.lag == pytest.approx(2.1631131942)
+        assert result.lag == pytest.approx(2.1568423256)
         assert result.lag_ci == (1.875, 2.375)
         assert result.timing_eligible
     else:
