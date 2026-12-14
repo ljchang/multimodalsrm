@@ -8,7 +8,8 @@ cost grows linearly with the number of samples.
 Procedure
     1. Every series is multiplied by a Tukey window that tapers 10% at each end.
        Without it, slowly varying private noise leaks across frequencies and
-       biases the response width.
+       biases the response width. On internally refined slow clocks, the
+       taper is limited to about two GP length scales at each end.
     2. From the package's data-based start, each estimated response's timing
        parameter (its lag if free, otherwise its first free scale) is held at
        grid values across its bounds while everything else is fitted.
@@ -18,7 +19,8 @@ Procedure
        modality's shared loadings, releasing all parameters again.
     4. Standard errors come from the inverse Hessian, with the rotation of
        factors held fixed, and by the delta method for peak delays and widths.
-       ``bootstrap`` adds parametric-bootstrap standard errors.
+       ``bootstrap`` adds parametric-bootstrap standard errors. Alternatively
+       ``robust=True`` gives participant-robust errors and t intervals.
     5. ``coupling="blocks"`` checks each estimated modality against the reference
        on the original observations. The legacy alternative, ``surrogates``, tests
        each estimated modality's coupling to the others:
@@ -40,7 +42,7 @@ import numpy as np
 from scipy.linalg import cho_factor, cho_solve
 from scipy.linalg import norm as matrix_norm
 from scipy.optimize import minimize
-from scipy.stats import norm
+from scipy.stats import norm, t
 
 from .._parallel import ordered_tasks, worker_count
 from ..coupling import (
@@ -218,7 +220,7 @@ def _better(run, other):
 
 
 def _cholesky_covariance(H, indices, rtol):
-    """Selected inverse block, or None if an eigenvalue might need truncating."""
+    """Selected inverse columns, or None if an eigenvalue might need truncating."""
     n = len(H)
     # If H - shift*I is positive definite, lambda_min(H) > shift and
     # lambda_max(H) <= ||H||_1. Double the larger of the cutoff and the
@@ -238,7 +240,7 @@ def _cholesky_covariance(H, indices, rtol):
         return None
     rhs = np.zeros((n, len(indices)), order="F")
     rhs[indices, np.arange(len(indices))] = 1
-    return cho_solve(factor, rhs, check_finite=False)[indices]
+    return cho_solve(factor, rhs, check_finite=False)
 
 
 def _count(value, name):
@@ -260,21 +262,25 @@ class Timing:
     ``status`` reports convergence, bounds and evidence for the estimate.
     With ``coupling="blocks"``, only a peak delay can be established. The
     standard error describes the fitted model conditional on coupling.
+    ``df`` gives the degrees of freedom for a participant-robust t interval.
+    It is None for normal intervals.
     """
 
     value: float
     se: float
     status: str = "untested"
     se_bootstrap: float | None = None
+    df: int | None = None
 
     @property
     def established(self):
         return self.status == "established"
 
     def interval(self, level=0.90):
-        """Normal interval from the bootstrap standard error when present, else the Hessian's."""
+        """Two-sided interval, using Student t for participant-robust errors and normal otherwise."""
         se = self.se if self.se_bootstrap is None else self.se_bootstrap
-        half = norm.ppf(0.5 + level / 2) * se
+        distribution = norm if self.df is None else t(self.df)
+        half = distribution.ppf(0.5 + level / 2) * se
         return self.value - half, self.value + half
 
     def __str__(self):
@@ -297,6 +303,9 @@ class WhittleResult:
     parameters : dict
         ``(modality, parameter)`` to ``(value, standard error)`` for free response
         parameters. ``covariance`` holds their joint covariance in the same order.
+    participant_df : int or None
+        Degrees of freedom for participant-robust intervals. When set,
+        ``covariance`` and all response standard errors use participant influence.
     peak_delay, relative_width : dict
         Estimated modality to ``Timing``, relative to ``reference``. The relative
         width is the signed root of the difference of squared widths.
@@ -356,12 +365,17 @@ class WhittleResult:
     bootstrap: dict = field(default_factory=dict)
     notes: list = field(default_factory=list)
     coupling_results: dict[str, CouplingResult] = field(default_factory=dict, repr=False)
+    participant_df: int | None = None
 
     def summary(self):
         lines = [
             f"objective {self.objective:.2f}; reference modality {self.reference}; "
             f"{self.seconds['total']:.1f} s"
         ]
+        if self.participant_df is not None:
+            lines.append(
+                f"Participant-robust errors, t({self.participant_df}), conditional on this recording."
+            )
         for m in self.peak_delay:
             test = self.coupling.get(m)
             tested = f"p = {test['p']:.3f} ({test['surrogates']} surrogates)" if test else "not run"
@@ -676,22 +690,32 @@ class WhittleEstimator:
         basis = basis[:, size > 1e-10 * max(size.max(), 1e-300)]
         return basis if basis.shape[1] else None
 
-    def _covariance(self, v, d, rtol=1e-9):
-        """Inverse-Hessian covariance of the free response parameters."""
+    def _covariance(self, v, d, rtol=1e-9, *, robust=False):
+        """Inverse-Hessian or participant covariance of the free response parameters."""
         H, method = self._hessian(v, d)
         H = (H + H.T) / 2
         Q = self._rotations(v)
         if Q is not None:
             H = H + (np.trace(H) / len(H)) * (Q @ Q.T)
         indices = np.array(list(self.free.values()))
-        covariance = _cholesky_covariance(H, indices, rtol)
-        if covariance is not None:
-            return covariance, dict(method=method, dropped=0, negative=0)
-        values, vectors = np.linalg.eigh(H)
-        keep = values > rtol * values[-1]
-        rows = vectors[indices][:, keep]
-        info = dict(method=method, dropped=int((~keep).sum()), negative=int((values < 0).sum()))
-        return (rows / values[keep]) @ rows.T, info
+        columns = _cholesky_covariance(H, indices, rtol)
+        info = dict(method=method, dropped=0, negative=0)
+        if columns is None:
+            values, vectors = np.linalg.eigh(H)
+            keep = values > rtol * values[-1]
+            info.update(dropped=int((~keep).sum()), negative=int((values < 0).sum()))
+            rows = vectors[indices][:, keep]
+            if not robust:
+                return (rows / values[keep]) @ rows.T, info
+            if info["dropped"]:
+                return np.full((len(indices), len(indices)), np.nan), info
+            columns = vectors @ (rows / values).T
+        if not robust:
+            return columns[indices], info
+        influence = self.likelihood.participant_influence(v, d, columns)
+        centered = influence - influence.mean(axis=0)
+        n = len(centered)
+        return n / (n - 1) * (centered.T @ centered), info
 
     def _kernel(self, m, x):
         r = self.problem.responses[m]
@@ -923,6 +947,7 @@ class WhittleEstimator:
         random_state=0,
         n_jobs=1,
         hessian=True,
+        robust=False,
     ):
         """Estimate one dataset; ``data`` defaults to the data the estimator was built with.
 
@@ -947,6 +972,11 @@ class WhittleEstimator:
             Each surrogate repeats the whole search.
         bootstrap : int
             Parametric-bootstrap replicates for standard errors; 0 skips them.
+        robust : bool
+            Use a participant sandwich covariance and t intervals with one fewer
+            degree of freedom than participants. This measures roster variation
+            conditional on the shared recording. It cannot capture variation
+            across recordings. Requires the Hessian and no bootstrap.
         alpha : float
             Level for the legacy test. The block test always uses 0.05.
         random_state : int
@@ -970,6 +1000,13 @@ class WhittleEstimator:
         surrogates = _replicates(surrogates, "surrogates")
         _check_coupling(coupling, surrogates)
         bootstrap = _replicates(bootstrap, "bootstrap")
+        df = None
+        if robust:
+            if bootstrap or not hessian:
+                raise ValueError("robust=True requires hessian=True and bootstrap=0")
+            df = len({s for s, _ in self.problem.groups}) - 1
+            if df < 1:
+                raise ValueError("robust=True requires at least two participants")
         seed = _count(random_state, "random_state")
         if not 0 < alpha < 1:
             raise ValueError("alpha must lie strictly between 0 and 1")
@@ -992,7 +1029,7 @@ class WhittleEstimator:
             cov = np.full((len(names), len(names)), np.nan)
             info = dict(method="none", dropped=0, negative=0)
         else:
-            cov, info = self._covariance(v, d)
+            cov, info = self._covariance(v, d, robust=robust)
         se = np.sqrt(np.clip(np.diag(cov), 0, None))
         values, derived_se, indistinct = self._derived(x, cov)
         at_bounds, bounded = self._bounds(x, extras)
@@ -1037,6 +1074,7 @@ class WhittleEstimator:
             kernels={m: self._kernel(m, x) for m in p.modalities},
             parameters={k: (float(x[self.free[k]]), float(se[i])) for i, k in enumerate(names)},
             covariance=cov,
+            participant_df=df,
             peak_delay={},
             relative_width={},
             reference=self.reference,
@@ -1192,6 +1230,7 @@ class WhittleEstimator:
                     float(derived_se[2 * j + k]),
                     status if k == 0 else width_status,
                     None if extra_se[k] is None else float(extra_se[k]),
+                    df,
                 )
         self._fitted = (result, problem)
         finished = time.perf_counter()
@@ -1225,8 +1264,9 @@ class WhittleEstimator:
         times : array-like or mapping of run to array-like, optional
             Where to evaluate the latent, in timestamp units. By default each
             run's own grid at the finest sampling interval among its
-            modalities. The values are point evaluations of a band-limited
-            reconstruction: a finer grid interpolates and adds no information.
+            modalities. The latent grid may be finer internally when all
+            observation clocks are slow. Requested times evaluate that
+            band-limited reconstruction without adding information.
         participants : "all", "each" or a sequence of participant names
             ``"all"`` gives the group latent, conditioned on every
             participant. ``"each"`` gives one latent per participant,
@@ -1296,9 +1336,9 @@ class WhittleEstimator:
             Z, variance, determined = lik.latent_coefficients(v, d[run], run, select, shrink)
             N = st.N
             requested = times.get(run) if isinstance(times, dict) else times
-            grid = st.origin + st.dt0 * np.arange(N)
+            grid = st.origin + st.dt0 * np.arange(0, N, st.refinement)
             if requested is None:
-                at, values = grid, np.real(np.fft.ifft(Z, axis=0)) * np.sqrt(N)
+                at, values = grid, np.real(np.fft.ifft(Z, axis=0))[:: st.refinement] * np.sqrt(N)
             else:
                 at = np.asarray(requested, float)
                 index = np.fft.fftfreq(N) * N
@@ -1379,6 +1419,7 @@ def whittle_estimate(
     random_state=0,
     n_jobs=1,
     hessian=True,
+    robust=False,
     **options,
 ):
     """Estimate shared response timing of the GP model in the frequency domain.
@@ -1386,7 +1427,7 @@ def whittle_estimate(
     A fast alternative to the exact MAP fit of ``BayesianMultimodalSRM`` for
     shared responses on regularly sampled data. See ``WhittleEstimator`` for the
     arguments, ``WhittleEstimator.fit`` for ``coupling``, ``surrogates``, ``bootstrap``,
-    ``alpha`` and ``hessian``, and ``WhittleResult`` for what is returned.
+    ``alpha``, ``robust`` and ``hessian``, and ``WhittleResult`` for what is returned.
 
     What it does not provide: absolute lags or widths, intervals with guaranteed
     coverage, reliable widths or standard errors when a block of samples is
@@ -1410,4 +1451,5 @@ def whittle_estimate(
         random_state=random_state,
         n_jobs=n_jobs,
         hessian=hessian,
+        robust=robust,
     )

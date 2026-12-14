@@ -735,7 +735,8 @@ def estimate_responses(
     ``jackknife=True`` requires at least three participants. It refits all
     rounds once per omitted participant, starting from the full estimate
     without repeating the lag grid or coupling test. Timing standard errors
-    use the usable refits, including those at bounds. ``n_jobs`` runs surrogate
+    use the usable refits, including those at bounds. They cannot capture
+    recording-level variation shared by all participants. ``n_jobs`` runs surrogate
     and jackknife fits in that many worker processes (-1 for every core).
 
     Returns a ``SpectralResponses``. Inspect ``result.summary()`` before fitting
