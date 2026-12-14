@@ -147,21 +147,7 @@ class Gamma(Kernel):
         return gamma_distribution.pdf(x - self.lag, self.shape, scale=self.scale)
 
 
-@dataclass(frozen=True)
-class DoubleGamma(Kernel):
-    peak_shape: float = 6.0
-    peak_scale: float = 1.0
-    undershoot_shape: float = 16.0
-    undershoot_scale: float = 1.0
-    undershoot_ratio: float = 1 / 6
-    lag: float = 0.0
-    positive_parameters = (
-        "peak_shape",
-        "peak_scale",
-        "undershoot_shape",
-        "undershoot_scale",
-        "undershoot_ratio",
-    )
+class _DoubleGamma(Kernel):
     truncation = "each gamma survival probability 1e-8"
 
     def __post_init__(self):
@@ -193,6 +179,49 @@ class DoubleGamma(Kernel):
         ) - self.undershoot_ratio * gamma_distribution.pdf(
             x - self.lag, self.undershoot_shape, scale=self.undershoot_scale
         )
+
+
+@dataclass(frozen=True)
+class DoubleGamma(_DoubleGamma):
+    peak_shape: float = 6.0
+    peak_scale: float = 1.0
+    undershoot_shape: float = 16.0
+    undershoot_scale: float = 1.0
+    undershoot_ratio: float = 1 / 6
+    lag: float = 0.0
+    positive_parameters = (
+        "peak_shape",
+        "peak_scale",
+        "undershoot_shape",
+        "undershoot_scale",
+        "undershoot_ratio",
+    )
+    undershoot_scale_parameter = "undershoot_scale"
+
+
+@dataclass(frozen=True)
+class DilatedDoubleGamma(_DoubleGamma):
+    """Double gamma with shapes 6 and 16 and one scale in seconds.
+
+    Both lobes dilate about the onset ``lag``. Use ``Response.hrf()`` to learn
+    lag and peak_scale with the undershoot ratio fixed at one sixth.
+    """
+
+    peak_scale: float = 1.0
+    undershoot_ratio: float = 1 / 6
+    lag: float = 0.0
+    peak_shape = 6.0
+    undershoot_shape = 16.0
+    positive_parameters = ("peak_scale", "undershoot_ratio")
+    undershoot_scale_parameter = "peak_scale"
+
+    @property
+    def undershoot_scale(self):
+        """Equal to peak_scale for every response."""
+        return self.peak_scale
+
+
+_HRF_SD = {"peak_scale": 0.2, "lag": 1.0, "undershoot_ratio": 0.5}
 
 
 @dataclass(frozen=True)
@@ -272,18 +301,37 @@ class Normal:
 
 @dataclass(frozen=True)
 class KernelPrior:
+    """Quadratic penalty in kernel coordinates, with scalar or named precisions."""
+
     reference: object
-    strength: float
+    strength: float | Mapping
 
     def __post_init__(self):
-        if not np.isfinite(self.strength) or self.strength < 0:
-            raise ValueError("prior strength must be finite and nonnegative")
         if not isinstance(self.reference, (Kernel, Mapping)):
             raise ValueError("prior reference must be a kernel or named parameter mapping")
+        if isinstance(self.strength, Mapping):
+            names = (
+                self.reference.parameters if isinstance(self.reference, Kernel) else self.reference
+            )
+            if self.strength.keys() != names.keys():
+                raise ValueError("prior strengths must match the reference parameters")
+            object.__setattr__(self, "strength", dict(self.strength))
+            strengths = self.strength.values()
+        else:
+            strengths = (self.strength,)
+        if any(not np.isfinite(v) or v < 0 for v in strengths):
+            raise ValueError("prior strength must be finite and nonnegative")
         if isinstance(self.reference, Mapping):
             if not all(np.isfinite(v) for v in self.reference.values()):
                 raise ValueError("prior parameter values must be finite")
             object.__setattr__(self, "reference", dict(self.reference))
+
+    def _terms(self, kernel):
+        ref = self.reference.parameters if isinstance(self.reference, Kernel) else self.reference
+        for name, value in ref.items():
+            strength = self.strength[name] if isinstance(self.strength, Mapping) else self.strength
+            center = np.log(value) if name in kernel.positive_parameters else value
+            yield name, center, strength
 
 
 @dataclass(frozen=True)
@@ -312,6 +360,42 @@ class Response:
     pooling_strength: float = 1.0
     lag_prior: Normal | None = None
     prior: KernelPrior | None = None
+
+    @classmethod
+    def hrf(
+        cls, *, free_ratio=False, bounds=None, pooling="shared", pooling_strength=1.0, r_prior=False
+    ):
+        """Fit onset and common scale, optionally learning the undershoot ratio.
+
+        Provisional bounds in seconds are [0.4, 2.5] for peak_scale and
+        [-3, 3] for lag. The ratio is fixed at 1/6 or bounded by [0.001, 0.6].
+        Supply individual overrides in ``bounds``. For R-MSRM, ``r_prior=True``
+        adds the penalty matching the physical density of ``hrf_priors``.
+        """
+        kernel = DilatedDoubleGamma()
+        fixed = {} if free_ratio else {"undershoot_ratio": kernel.undershoot_ratio}
+        limits = {"peak_scale": (0.4, 2.5), "lag": (-3.0, 3.0), "undershoot_ratio": (0.001, 0.6)}
+        prior = None
+        if r_prior:
+            # In log coordinates the physical lognormal density has its
+            # quadratic centered at log(median) - variance.
+            ref = {}
+            for name, value in kernel.parameters.items():
+                if name not in fixed:
+                    ref[name] = (
+                        value * np.exp(-(_HRF_SD[name] ** 2))
+                        if name in kernel.positive_parameters
+                        else value
+                    )
+            prior = KernelPrior(ref, {name: 1 / _HRF_SD[name] ** 2 for name in ref})
+        return cls(
+            kernel,
+            fixed=fixed,
+            bounds={**limits, **(bounds or {})},
+            pooling=pooling,
+            pooling_strength=pooling_strength,
+            prior=prior,
+        )
 
     @classmethod
     def lag_only(

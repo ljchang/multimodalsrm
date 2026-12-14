@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Haemodynamic response with a common time scale.** `Response.hrf()` learns
+  onset and a single scale for both lobes of `DilatedDoubleGamma`, with an
+  optional free undershoot ratio. Use `hrf_priors` for GP and Whittle fits
+  or `r_prior=True` for R-MSRM, including partially pooled responses.
+  `KernelPrior` accepts a separate strength for each named parameter.
+
 - **Cross-participant coupling diagnostic.** `evaluate_coupling` tests for a
   consistent lagged relation between modalities across different people.
   It combines balanced participant splits in one block sign test. Each

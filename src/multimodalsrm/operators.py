@@ -14,6 +14,7 @@ from scipy.special import ndtr
 from .data import validate_times
 from .kernels import (
     BatemanSCR,
+    DilatedDoubleGamma,
     DoubleGamma,
     Gamma,
     Gaussian,
@@ -172,7 +173,7 @@ def observation_operator(grid, times, kernel, support=None):
     # This is integration accuracy, not an assertion of recoverable bandwidth.
     if isinstance(kernel, Gamma):
         resolution = kernel.scale / 2
-    elif isinstance(kernel, DoubleGamma):
+    elif isinstance(kernel, (DoubleGamma, DilatedDoubleGamma)):
         resolution = min(kernel.peak_scale, kernel.undershoot_scale) / 2
     else:
         resolution = None

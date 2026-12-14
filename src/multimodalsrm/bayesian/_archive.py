@@ -13,6 +13,7 @@ import numpy as np
 from ..data import TimeSeries, readonly_array
 from ..kernels import (
     BatemanSCR,
+    DilatedDoubleGamma,
     DoubleGamma,
     Gamma,
     Gaussian,
@@ -31,6 +32,7 @@ CLASSES = {
         Identity,
         Gaussian,
         Gamma,
+        DilatedDoubleGamma,
         DoubleGamma,
         BatemanSCR,
         Response,

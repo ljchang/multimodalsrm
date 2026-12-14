@@ -10,10 +10,10 @@ from functools import lru_cache
 import numpy as np
 
 from .. import _bateman
-from ..kernels import BatemanSCR, DoubleGamma, Gamma, Gaussian, Identity
+from ..kernels import BatemanSCR, DilatedDoubleGamma, DoubleGamma, Gamma, Gaussian, Identity
 from ._backend import runtime
 
-FAMILIES = (Identity, Gaussian, Gamma, DoubleGamma, BatemanSCR)
+FAMILIES = (Identity, Gaussian, Gamma, DoubleGamma, DilatedDoubleGamma, BatemanSCR)
 
 
 def validate_order(order):
@@ -183,7 +183,13 @@ class ResponseQuadrature:
             u, q = map(jnp.asarray, self.gaussian_rule)
             u, q = u * p["width"], q * p["width"]
             raw = jnp.exp(-0.5 * (u / p["width"]) ** 2)
-        elif type(kernel) in (Gamma, DoubleGamma):
+        elif type(kernel) in (Gamma, DoubleGamma, DilatedDoubleGamma):
+            if type(kernel) is DilatedDoubleGamma:
+                p.update(
+                    peak_shape=jnp.asarray(kernel.peak_shape),
+                    undershoot_shape=jnp.asarray(kernel.undershoot_shape),
+                    undershoot_scale=p["peak_scale"],
+                )
 
             def component(prefix, u):
                 a, s = p[prefix + "shape"], p[prefix + "scale"]

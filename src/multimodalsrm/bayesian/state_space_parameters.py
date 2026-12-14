@@ -8,7 +8,7 @@ from scipy.special import gammainc, gammaln
 from scipy.stats import gamma as gamma_distribution
 
 from .. import _bateman
-from ..kernels import BatemanSCR, DoubleGamma, Gamma, Gaussian, Identity
+from ..kernels import BatemanSCR, DilatedDoubleGamma, DoubleGamma, Gamma, Gaussian, Identity
 from ._backend import runtime
 from .state_space_gaussian import GAUSSIAN_ORDERS, gaussian_template
 from .state_space_responses import ResponseStateSpace
@@ -19,7 +19,11 @@ def _parts(kernel, p):
         return [(int(kernel.shape), p["scale"], 1.0)]
     return [
         (int(kernel.peak_shape), p["peak_scale"], 1.0),
-        (int(kernel.undershoot_shape), p["undershoot_scale"], -p["undershoot_ratio"]),
+        (
+            int(kernel.undershoot_shape),
+            p[kernel.undershoot_scale_parameter],
+            -p["undershoot_ratio"],
+        ),
     ]
 
 
@@ -51,6 +55,7 @@ def _parameter_box(response):
         BatemanSCR: {"rise", "decay", "lag"},
         Gaussian: {"width", "lag"},
         Gamma: {"scale", "lag"},
+        DilatedDoubleGamma: {"peak_scale", "undershoot_ratio", "lag"},
         DoubleGamma: {"peak_scale", "undershoot_scale", "undershoot_ratio", "lag"},
     }
     if type(kernel) not in allowed or set(response.free_parameters) - allowed[type(kernel)]:
@@ -107,7 +112,7 @@ def _gamma_bounds(kernel, box):
         return 1 / np.sqrt(norm2), tail / np.sqrt(norm2)
     n, m = kernel.peak_shape, kernel.undershoot_shape
     slo, shi = box["peak_scale"]
-    tlo, thi = box["undershoot_scale"]
+    tlo, thi = box[kernel.undershoot_scale_parameter]
     rlo, rhi = box["undershoot_ratio"]
     peak, qp, ep = component(n, shi)
     under, qu, eu = component(m, thi)
@@ -122,12 +127,17 @@ def _gamma_bounds(kernel, box):
             - (n + m - 1) * np.log(s + t)
         )
 
-    # A homogeneous function of degree -1 has no interior maximum. Check
-    # stationary points along the two lower-scale rectangle edges.
-    cross = max(
-        overlap(slo, np.clip((n - 1) * slo / m, tlo, thi)),
-        overlap(np.clip((m - 1) * tlo / n, slo, shi), tlo),
-    )
+    if type(kernel) is DilatedDoubleGamma:
+        # At each ratio the squared norm is proportional to 1 / scale.
+        # Bound all three terms together at the largest common scale.
+        cross = overlap(shi, shi)
+    else:
+        # A homogeneous function of degree -1 has no interior maximum. Check
+        # stationary points along the two lower-scale rectangle edges.
+        cross = max(
+            overlap(slo, np.clip((n - 1) * slo / m, tlo, thi)),
+            overlap(np.clip((m - 1) * tlo / n, slo, shi), tlo),
+        )
     end = max(qp * shi, qu * thi)
     mass_lower = 1 - ep - rhi
     norm2 = max(
@@ -281,7 +291,7 @@ class ParametricResponseStateSpace(ResponseStateSpace):
                 if type(kernel) is Gamma
                 else [
                     ("peak_scale", int(kernel.peak_shape)),
-                    ("undershoot_scale", int(kernel.undershoot_shape)),
+                    (kernel.undershoot_scale_parameter, int(kernel.undershoot_shape)),
                 ]
             )
             positions = []

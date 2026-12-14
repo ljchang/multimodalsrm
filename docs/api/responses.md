@@ -23,7 +23,7 @@ Finite response families inherit these operations from the kernel base class:
 
 ## Response
 
-`from multimodalsrm import Response` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/kernels.py#L290)
+`from multimodalsrm import Response` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/kernels.py#L338)
 
 ```python
 Response(
@@ -64,6 +64,26 @@ independent; both are R-MSRM only and need enough data per participant to
 determine a response for each. `pooling_strength` is `1 / sd**2` of
 the spread between participants under the default
 `MultimodalSRM(response_penalty_scaling="likelihood")`.
+
+### Response.hrf
+
+```python
+Response.hrf(
+    *,
+    free_ratio=False,
+    bounds=None,
+    pooling="shared",
+    pooling_strength=1.0,
+    r_prior=False,
+)
+```
+
+Fit onset and common scale, optionally learning the undershoot ratio.
+
+Provisional bounds in seconds are [0.4, 2.5] for peak_scale and
+[-3, 3] for lag. The ratio is fixed at 1/6 or bounded by [0.001, 0.6].
+Supply individual overrides in `bounds`. For R-MSRM, `r_prior=True`
+adds the penalty matching the physical density of `hrf_priors`.
 
 ### Response.lag_only
 
@@ -164,7 +184,7 @@ Gamma(shape=3.0, scale=1.0, lag=0.0)
 
 ## DoubleGamma
 
-`from multimodalsrm import DoubleGamma` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/kernels.py#L151)
+`from multimodalsrm import DoubleGamma` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/kernels.py#L185)
 
 ```python
 DoubleGamma(
@@ -187,13 +207,35 @@ DoubleGamma(
 | `undershoot_ratio` | `float` | `1 / 6` |
 | `lag` | `float` | `0.0` |
 
-### DoubleGamma.support
+## DilatedDoubleGamma
 
-`DoubleGamma.support` (property)
+`from multimodalsrm import DilatedDoubleGamma` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/kernels.py#L203)
+
+```python
+DilatedDoubleGamma(peak_scale=1.0, undershoot_ratio=1 / 6, lag=0.0)
+```
+
+
+| Field | Type | Default |
+| --- | --- | --- |
+| `peak_scale` | `float` | `1.0` |
+| `undershoot_ratio` | `float` | `1 / 6` |
+| `lag` | `float` | `0.0` |
+
+Double gamma with shapes 6 and 16 and one scale in seconds.
+
+Both lobes dilate about the onset `lag`. Use `Response.hrf()` to learn
+lag and peak_scale with the undershoot ratio fixed at one sixth.
+
+### DilatedDoubleGamma.undershoot_scale
+
+`DilatedDoubleGamma.undershoot_scale` (property)
+
+Equal to peak_scale for every response.
 
 ## BatemanSCR
 
-`from multimodalsrm import BatemanSCR` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/kernels.py#L199)
+`from multimodalsrm import BatemanSCR` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/kernels.py#L228)
 
 ```python
 BatemanSCR(rise=0.7, decay=3.0, lag=0.0)
@@ -220,7 +262,7 @@ normalization.
 
 ## SampledKernel
 
-`from multimodalsrm import SampledKernel` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/kernels.py#L235)
+`from multimodalsrm import SampledKernel` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/kernels.py#L264)
 
 ```python
 SampledKernel(lags, values)
@@ -238,7 +280,7 @@ SampledKernel(lags, values)
 
 ## Normal
 
-`from multimodalsrm import Normal` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/kernels.py#L264)
+`from multimodalsrm import Normal` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/kernels.py#L293)
 
 ```python
 Normal(mean, sd)
@@ -252,7 +294,7 @@ Normal(mean, sd)
 
 ## KernelPrior
 
-`from multimodalsrm import KernelPrior` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/kernels.py#L274)
+`from multimodalsrm import KernelPrior` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/kernels.py#L303)
 
 ```python
 KernelPrior(reference, strength)
@@ -262,11 +304,13 @@ KernelPrior(reference, strength)
 | Field | Type | Default |
 | --- | --- | --- |
 | `reference` | `object` | `required` |
-| `strength` | `float` | `required` |
+| `strength` | `float &#124; Mapping` | `required` |
+
+Quadratic penalty in kernel coordinates, with scalar or named precisions.
 
 ## Prior
 
-`from multimodalsrm.bayesian import Prior` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/priors.py#L10)
+`from multimodalsrm.bayesian import Prior` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/priors.py#L12)
 
 ```python
 Prior(family, loc=0.0, scale=1.0, lower=-np.inf, upper=np.inf)
@@ -329,7 +373,7 @@ NumPyro distribution; also defines the MAP log density.
 
 ## BayesianPriors
 
-`from multimodalsrm.bayesian import BayesianPriors` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/priors.py#L109)
+`from multimodalsrm.bayesian import BayesianPriors` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/priors.py#L111)
 
 ```python
 BayesianPriors(noise, loading_sd=1.0, offset_sd=1.0, filters=dict())
@@ -446,9 +490,22 @@ This is the timing quantity to compare across response families. For
 causal families the `lag` parameter is the onset, which trades off
 against the shape parameters; the peak is far better determined.
 Identity is an impulse at zero.
+## hrf_priors
+
+`from multimodalsrm.bayesian import hrf_priors` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/priors.py#L158)
+
+```python
+hrf_priors(responses)
+```
+
+Provisional filter priors for free DilatedDoubleGamma parameters.
+
+Return the modality mapping for `BayesianPriors(filters=...)`. Lag is
+normal (0, 1 s). Scale and ratio are lognormal with medians 1 and 1/6
+and log standard deviations 0.2 and 0.5. Response bounds truncate them.
 ## lag_priors
 
-`from multimodalsrm.bayesian import lag_priors` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/priors.py#L138)
+`from multimodalsrm.bayesian import lag_priors` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/priors.py#L140)
 
 ```python
 lag_priors(responses, *, sd=1.0)
