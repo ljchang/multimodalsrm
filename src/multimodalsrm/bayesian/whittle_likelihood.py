@@ -40,6 +40,13 @@ Private noise is white, or white plus one Ornstein-Uhlenbeck process per
 feature with a variance per participant and modality and a length scale per
 modality (``"diag_ou"``). ``"lowrank_ou"`` adds a unit-variance Matern-3/2
 process shared by the features of each participant and modality.
+
+For simultaneous recordings the individual drive can supply a fraction
+``q`` of each participant's latent variance. With coherent loading matrix
+``F_i`` in one alias set, the signal covariance between people i and j is
+``(1 - q) F_i F_j^H`` for different people and ``F_i F_i^H`` for one person.
+The shared and individual models fix q at zero and one respectively.
+The joint model estimates one q for all runs, factors and participants.
 """
 
 from math import lcm
@@ -289,7 +296,7 @@ class CoherentWhittle:
     ``objective_physical`` in physical ones.
     """
 
-    def __init__(self, problem, noise="diag_ou", *, taper=0.2, coherent=True):
+    def __init__(self, problem, noise="diag_ou", *, taper=0.2, coherent=True, latent="shared"):
         if noise not in NOISE:
             raise ValueError(f"noise must be one of {NOISE}")
         jax, _, _, _ = runtime()
@@ -298,6 +305,24 @@ class CoherentWhittle:
         self.G, self.nk, self.n = len(problem.groups), len(problem.keys), len(problem.names)
         self.rq = problem.response_quadrature
         self.struct = {run: Run(problem, run, taper) for run in problem.systems}
+        self.latent = latent
+        if latent not in ("shared", "individual", "joint"):
+            raise ValueError("latent must be 'shared', 'individual' or 'joint'")
+        people = {}
+        self.owner = np.array([people.setdefault(s, len(people)) for s, _ in problem.groups])
+        self.people = len(people)
+        self.first = np.unique(self.owner, return_index=True)[1]
+        if latent != "shared":
+            if not coherent:
+                raise ValueError("individual latents require the coherent likelihood")
+            if self.M < 2 or any(
+                len(np.unique(st.key_group)) != self.people * self.M for st in self.struct.values()
+            ):
+                raise ValueError(
+                    "individual latents require all participants and at least two modalities in every run"
+                )
+            if latent == "joint" and self.people < 2:
+                raise ValueError("joint latents require at least two participants")
         self.data = self._data(self.struct)
         runs = list(self.struct.values())
         self.ell_lo = np.log(np.max([run.steps for run in runs], axis=0))
@@ -311,6 +336,8 @@ class CoherentWhittle:
                     "within each run"
                 )
             sizes.update(V=self.nk, private_ell=self.M)
+        if latent == "joint":
+            sizes["fraction"] = 1
         self.slices, at = {}, 0
         for name, size in sizes.items():
             self.slices[name] = slice(at, at + size)
@@ -365,13 +392,20 @@ class CoherentWhittle:
             if name in self.slices:
                 fraction = jax.nn.sigmoid(e[self.slices[name]])
                 out[name] = jnp.exp(self.ell_lo + (self.ell_hi - self.ell_lo) * fraction)
+        if "fraction" in self.slices:
+            out["fraction"] = jax.nn.sigmoid(e[self.slices["fraction"]][0])
         return out
 
     def extra_log_prior(self, e):
         _, jnp, _, _ = runtime()
+        prior = 0.0
+        if "fraction" in self.slices:
+            prior = -0.5 * (e[self.slices["fraction"]][0] / 3.0) ** 2
         if "tau2" not in self.slices:
-            return 0.0
-        prior = -0.5 * jnp.sum(((e[self.slices["tau2"]] - TAU2_PRIOR[0]) / TAU2_PRIOR[1]) ** 2)
+            return prior
+        prior = prior - 0.5 * jnp.sum(
+            ((e[self.slices["tau2"]] - TAU2_PRIOR[0]) / TAU2_PRIOR[1]) ** 2
+        )
         for name in ("ell", "private_ell"):
             if name in self.slices:
                 prior -= 0.5 * jnp.sum((e[self.slices[name]] / LENGTH_SCALE_PRIOR_SD) ** 2)
@@ -516,20 +550,29 @@ class CoherentWhittle:
         loadings = loadings.reshape(self.nk, K)[st.keys]
         extras = self.extras(e)
         residual = data["J"] - offsets[st.keys][:, None] * data["window"]
-        precision = jnp.zeros((st.B, st.nf_max, K, K))
-        score = jnp.zeros((st.B, st.nf_max, K), complex)
+        shared = self.latent == "shared"
+        shape = (st.B, st.nf_max) if shared else (self.people, st.B, st.nf_max)
+        precision = jnp.zeros((*shape, K, K))
+        score = jnp.zeros((*shape, K), complex)
         total = 0.0
         for block, groups, index in st.classes:
             nf = int(st.nf[st.block_modality[block]])
             noise, gram, projected, power, update = self._block_terms(
                 st, block, groups, index, extras, white, loadings, residual, jnp
             )
-            if weights is not None:
+            if shared and weights is not None:
                 # Weight conditional densities before integrating out the common latent.
                 gram = gram * weights[groups, None, None, None]
                 projected = projected * weights[groups, None, None]
-            precision = precision.at[block, :nf].add((gram / noise[:, :, None, None]).sum(0))
-            score = score.at[block, :nf].add((projected / noise[:, :, None]).sum(0))
+            gram = gram / noise[:, :, None, None]
+            projected = projected / noise[:, :, None]
+            if shared:
+                precision = precision.at[block, :nf].add(gram.sum(0))
+                score = score.at[block, :nf].add(projected.sum(0))
+            else:
+                owner = self.owner[groups]
+                precision = precision.at[owner, block, :nf].add(gram)
+                score = score.at[owner, block, :nf].add(projected)
             logdet = index.shape[1] * jnp.log(noise)
             if update is not None:
                 logdet = logdet + jnp.log1p(update)
@@ -537,6 +580,9 @@ class CoherentWhittle:
             if weights is not None:
                 per_frequency = per_frequency * weights[groups, None]
             total = total + jnp.sum(jnp.asarray(st.element_weight[block]) * per_frequency.sum(0))
+        if not shared:
+            correction = self._participant_terms(st, x, extras, precision, score, weights)
+            return total + correction + 0.5 * st.count * np.log(2 * np.pi)
         E = st.E
         present = jnp.asarray(st.set_present)
         D = precision[st.set_blk, st.set_idx] * present[:, :, None, None]
@@ -565,6 +611,85 @@ class CoherentWhittle:
             + 0.5 * st.count * np.log(2 * np.pi)
         )
 
+    def _participant_terms(self, st, x, extras, precision, score, weights):
+        """Eliminate each individual drive before the shared drive, one alias set at a time.
+
+        With noise-weighted Gram matrix A and projection b, conditioning on
+        the shared drive replaces (A, b) by (I + q A)^-1 (A, b). Weight these
+        conditional contributions before integrating out the shared drive.
+        """
+        _, jnp, _, _ = runtime()
+        gain = self._set_gain(st, x)
+        D = precision[:, st.set_blk, st.set_idx]
+        U = score[:, st.set_blk, st.set_idx]
+        U = jnp.where(st.set_sgn[None, :, :, None] < 0, jnp.conj(U), U)
+        q = extras.get("fraction", 1.0)
+        w = jnp.ones(self.people) if weights is None else weights[self.first]
+        fast = np.flatnonzero(st.R[st.block_modality] == 1)
+        if self.K == 1 and st.B == 2 and len(fast):
+            # One slow observation adds a rank-one update to independent fast aliases.
+            terms = self._two_clock_terms(st, fast[0], gain, D[..., 0, 0], U[..., 0], q, w)
+        else:
+            size = gain.shape[2] * self.K
+            A = jnp.einsum("seq,psekl,ser->psqkrl", jnp.conj(gain), D, gain)
+            A = A.reshape(self.people, st.S, size, size)
+            b = jnp.einsum("seq,psek->psqk", jnp.conj(gain), U).reshape(self.people, st.S, size, 1)
+            factor = jnp.linalg.cholesky(jnp.eye(size) + q * A)
+            z = self._whiten(factor, b)
+            terms = w @ self._cost(factor, z, q)
+            if self.latent == "joint":
+                # (I + q A)^-1 A = A - q A (I + q A)^-1 A.
+                V = self._whiten(factor, A)
+                adjoint = jnp.conj(V.swapaxes(-1, -2))
+                common = jnp.einsum("p,psij->sij", w, A - q * (adjoint @ V))
+                rhs = jnp.einsum("p,psij->sij", w, b - q * (adjoint @ z))
+                terms += self._common_terms(common, rhs, q)
+        return terms @ jnp.asarray(st.set_weight)
+
+    @staticmethod
+    def _whiten(factor, rhs):
+        jax, _, _, _ = runtime()
+        return jax.scipy.linalg.solve_triangular(factor, rhs, lower=True)
+
+    @staticmethod
+    def _cost(factor, z, scale):
+        _, jnp, _, _ = runtime()
+        diag = jnp.real(jnp.diagonal(factor, axis1=-2, axis2=-1))
+        return 2 * jnp.log(diag).sum(-1) - scale * jnp.sum(jnp.abs(z) ** 2, axis=(-2, -1))
+
+    def _common_terms(self, precision, rhs, q):
+        _, jnp, _, _ = runtime()
+        L = jnp.linalg.cholesky(jnp.eye(precision.shape[-1]) + (1 - q) * precision)
+        return self._cost(L, self._whiten(L, rhs), 1 - q)
+
+    def _two_clock_terms(self, st, fast, gain, D, U, q, weights):
+        """Scalar fast grid, one slower block. Apply the matrix determinant lemma twice."""
+        _, jnp, _, _ = runtime()
+        match = st.set_member & (st.set_blk == fast)[:, :, None]
+        rows = np.arange(st.S)[:, None]
+        idx = match.argmax(1)
+        a = gain[rows, idx, np.arange(idx.shape[1])] * match.any(1)
+        slow = (st.set_blk != fast) & st.set_present
+        j = slow.argmax(1)
+        h = gain[np.arange(st.S), j] * slow.any(1)[:, None]
+        d = D[:, rows, idx] * jnp.abs(a) ** 2
+        b = U[:, rows, idx] * jnp.conj(a) + U[:, np.arange(st.S), j, None] * jnp.conj(h)
+        slow_precision = D[:, np.arange(st.S), j]
+        t = 1 / (1 + q * d)
+        v = t * jnp.conj(h)
+        ratio = q * slow_precision * (t * jnp.abs(h) ** 2).sum(-1)
+        r = slow_precision / (1 + ratio)
+        z = t * b - q * r[..., None] * v * (v.conj() * b).sum(-1, keepdims=True)
+        ld = jnp.log1p(q * d).sum(-1) + jnp.log1p(ratio)
+        terms = weights @ (ld - q * (b.conj() * z).sum(-1).real)
+        if self.latent == "joint":
+            diag = jnp.einsum("p,psq->sq", weights, d * t)
+            common = jnp.einsum("p,ps,psq,psr->sqr", weights, r, v, v.conj())
+            common += diag[..., None] * jnp.eye(a.shape[-1])
+            rhs = jnp.einsum("p,psq->sq", weights, z)
+            terms += self._common_terms(common, rhs[..., None], q)
+        return terms
+
     # ---- latent reconstruction ------------------------------------------------------------
     def latent_coefficients(self, v, data, run, select=None, shrink=True):
         """Posterior of the latent's Fourier coefficients on a run's fine grid.
@@ -588,6 +713,8 @@ class CoherentWhittle:
         coefficient the data do not determine.
         """
         _, jnp, _, _ = runtime()
+        if self.latent != "shared" and (select is None or len(np.unique(self.owner[select])) != 1):
+            raise ValueError("select one participant to reconstruct an individual drive")
         p, st, K = self.problem, self.struct[run], self.K
         x, e = jnp.asarray(v[: self.n]), jnp.asarray(v[self.n :])
         loadings, offsets, white = p.arrays(x)[:3]
@@ -716,11 +843,9 @@ class CoherentWhittle:
         """Change in each free response per unit of participant weight, with priors fixed."""
         jax, jnp, _, _ = runtime()
         if self._influence is None:
-            ids = {}
-            owner = np.array([ids.setdefault(s, len(ids)) for s, _ in self.problem.groups])
 
             def weighted(x, data, weights):
-                w = weights[owner]
+                w = weights[self.owner]
                 return sum(
                     self._run_nll(x[: self.n], x[self.n :], run, data[run], w)
                     for run in self.struct
@@ -730,7 +855,7 @@ class CoherentWhittle:
 
             def influence(x, data, directions):
                 def score_at(y):
-                    return scores(y, data, jnp.ones(len(ids)))
+                    return scores(y, data, jnp.ones(self.people))
 
                 def along(direction):
                     return -jax.jvp(score_at, (x,), (direction,))[1]

@@ -59,6 +59,9 @@ def dense_nll(lik, x, e):
                 values.extend(r.conj() if st.set_sgn[s, i] < 0 else r)
                 blocks.append(noise[g, j])
         signal = moments[s][np.ix_(elements, elements)] * (w[indices] @ w[indices].T)
+        if lik.latent != "shared":
+            people = [lik.problem.groups[g][0] for g in st.key_group[indices]]
+            signal *= 1 - extras.get("fraction", 1) * np.not_equal.outer(people, people)
         covariance = signal + block_diag(*blocks)
         quadratic = np.vdot(values, np.linalg.solve(covariance, values)).real
         total += weight * (np.linalg.slogdet(covariance)[1] + quadratic)
@@ -89,6 +92,29 @@ def test_woodbury_matches_dense(taper, dt, missing, coherent):
     e = jnp.asarray(lik.start_extras() + 0.5 * rng.normal(size=lik.n_extra))
     value = float(lik.nll_physical(x, e, lik.data))
     assert value == pytest.approx(dense_nll(lik, x, e), rel=1e-12)
+
+
+@pytest.mark.parametrize("latent", ["joint", "individual"])
+@pytest.mark.parametrize("factors, missing", [(1, False), (2, True)])
+def test_participant_systems_match_dense(latent, factors, missing):
+    design = gaussian_design(dt=2.0)
+    data = masked_data(design) if missing else simulate(design, 3, participants=2, duration=40)
+    est = WhittleEstimator(data, latent=latent, noise="lowrank_ou", **spec(design, factors))
+    lik = est.likelihood
+    rng = np.random.default_rng(51)
+    x = jnp.asarray(est.problem.initial + 0.1 * rng.normal(size=lik.n))
+    e = jnp.asarray(lik.start_extras() + 0.5 * rng.normal(size=lik.n_extra))
+    value = float(lik.nll_physical(x, e, lik.data))
+    assert value == pytest.approx(dense_nll(lik, x, e), rel=1e-12)
+    if factors == 2:
+        assert est._rotations(np.r_[x, e]).shape[1] == (2 if latent == "individual" else 1)
+        # Rotate only one participant's factors.
+        rows = [i for i, key in enumerate(est.problem.keys) if key[0] == "s0"]
+        rotated = np.array(x)
+        w = rotated[: lik.nk * 2].reshape(-1, 2)
+        w[rows] = w[rows] @ [[0, 1], [-1, 0]]
+        after = float(lik.nll_physical(jnp.asarray(rotated), e, lik.data))
+        assert (after == pytest.approx(value, rel=1e-12)) == (latent == "individual")
 
 
 def test_zero_private_loadings_give_diag_ou():

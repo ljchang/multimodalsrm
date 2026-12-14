@@ -1107,3 +1107,51 @@ def test_participant_covariance_handles_rotations_and_repeated_fits(gaussian):
     assert robust.peak_delay["slow"].df == len(data) - 1
     ordinary = estimator.fit()
     np.testing.assert_array_equal(ordinary.covariance, original.covariance)
+
+
+@pytest.mark.parametrize("latent", ["individual", "joint"])
+def test_individual_drives_recover_timing(latent):
+    # Each person's two views are simultaneous. No shared trajectory.
+    design = gaussian_design(dt=2.0)
+    data = {f"s{i}": simulate(design, 80 + i, participants=1, factors=1)["s0"] for i in range(6)}
+    estimator = WhittleEstimator(data, **spec(design, 1), latent=latent, noise="white")
+    result = estimator.fit(robust=True)
+    assert result.latent == latent
+    assert 0.8 < result.individual_fraction <= 1
+    assert (result.individual_fraction == 1) == (latent == "individual")
+    delay = result.peak_delay["slow"]
+    assert delay.status == "untested"
+    assert abs(delay.value + 1.5) < 0.6
+    assert 0 < delay.se < 1
+    assert "individual variance fraction" in result.summary()
+    assert set(estimator.infer_latent(result, participants="each")) == set(data)
+    with pytest.raises(ValueError, match="participants"):
+        estimator.infer_latent(result)
+    with pytest.raises(ValueError, match="shared latent"):
+        estimator.exact_map(result)
+    for kw in [dict(coupling="blocks"), dict(surrogates=2)]:
+        with pytest.raises(ValueError, match="cross-person"):
+            estimator.fit(**kw)
+    draw = estimator.simulate(result.x, np.random.default_rng(77))
+    assert set(draw) == set(data)
+
+
+def test_joint_estimates_shared_drive_fraction():
+    design = gaussian_design()
+    data = simulate(design, 15, factors=1, participants=6)
+    result = whittle_estimate(
+        data, latent="joint", **spec(design, 1), noise="white", hessian=False, bootstrap=2
+    )
+    assert result.bootstrap["used"] == 2
+    assert 0 < result.individual_fraction < 0.2
+    assert abs(result.peak_delay["slow"].value + 1.5) < 0.6
+
+
+def test_individual_needs_simultaneous_roster():
+    design = gaussian_design()
+    data = simulate(design, 15, factors=1, participants=3)
+    with pytest.raises(ValueError, match="latent must"):
+        WhittleEstimator(data, latent="other", **spec(design, 1))
+    del data["s2"]["run"]["slow"]
+    with pytest.raises(ValueError, match="all participants"):
+        WhittleEstimator(data, latent="individual", **spec(design, 1))

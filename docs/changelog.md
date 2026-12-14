@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Simultaneous recordings in Whittle fits.** Use `latent="individual"`
+  for independent participant drives or `latent="joint"` to estimate a
+  mixture of shared and individual drives. Both use one response per
+  modality and report timing conditional on coupling. The default remains
+  `latent="shared"`.
+
 - **Participant uncertainty for Whittle fits.** Pass `robust=True` for
   participant-clustered standard errors and Student t intervals conditional
   on the recording. The inverse Hessian remains the default.

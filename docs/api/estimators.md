@@ -596,7 +596,7 @@ target. Existing MAP `transform` remains a fixed-parameter operation.
 
 ## whittle_estimate
 
-`from multimodalsrm.bayesian import whittle_estimate` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L1406)
+`from multimodalsrm.bayesian import whittle_estimate` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L1501)
 
 ```python
 whittle_estimate(
@@ -616,6 +616,7 @@ whittle_estimate(
     n_jobs=1,
     hessian=True,
     robust=False,
+    latent="shared",
     **options,
 )
 ```
@@ -623,7 +624,8 @@ whittle_estimate(
 Estimate shared response timing of the GP model in the frequency domain.
 
 A fast alternative to the exact MAP fit of `BayesianMultimodalSRM` for
-shared responses on regularly sampled data. See `WhittleEstimator` for the
+shared responses on regularly sampled data. Use `latent="individual"` or
+`"joint"` for simultaneous recordings. See `WhittleEstimator` for the
 arguments, `WhittleEstimator.fit` for `coupling`, `surrogates`, `bootstrap`,
 `alpha`, `robust` and `hessian`, and `WhittleResult` for what is returned.
 
@@ -632,7 +634,7 @@ coverage, reliable widths or standard errors when a block of samples is
 missing, or evidence of no coupling from a test that does not reject.
 ## WhittleEstimator
 
-`from multimodalsrm.bayesian import WhittleEstimator` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L397)
+`from multimodalsrm.bayesian import WhittleEstimator` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L408)
 
 ```python
 WhittleEstimator(
@@ -647,6 +649,7 @@ WhittleEstimator(
     scan_step=2.5,
     scan_points=4,
     response_quadrature_order=16,
+    latent="shared",
 )
 ```
 
@@ -670,6 +673,14 @@ noise : {"diag_ou", "white", "lowrank_ou"}
     per participant and modality, with a loading per feature and a length
     scale per modality. Within each run the group's features must share
     one missing-sample pattern.
+latent : {"shared", "individual", "joint"}
+    By default one latent process drives all participants. For simultaneous
+    data, "individual" gives each participant an independent process and
+    "joint" mixes shared and individual processes. Both require every
+    participant and modality in every run and at least two modalities.
+    The response per modality is common to all participants and factors.
+    The joint model uses the same loadings and spectrum for both processes
+    and a Normal(0, 3) prior on the logit of the individual fraction.
 reference : str, optional
     Modality that timing is reported against. Defaults to the first modality
     with a fixed response, or the first modality.
@@ -688,7 +699,7 @@ WhittleEstimator.simulate(v, rng, *, data=None, fine_dt=0.05)
 
 One dataset drawn from the model at parameters `v` and the sample times of `data`.
 
-Generated in the time domain: a fresh Matern-3/2 latent per run passed
+Fresh shared and/or individual Matern-3/2 draws per run pass
 through the responses, plus the fitted private noise components.
 Samples masked in `data` are masked in the result.
 
@@ -724,7 +735,8 @@ coupling : {None, "blocks"}
     Double gammas contribute 5 s to the planned window centre, target
     minus reference. Slow clocks use shorter blocks and local line checks.
     Widths remain conditional. By default no
-    test runs. Choose either blocks or positive `surrogates`.
+    test runs. Both blocks and surrogate tests require the shared latent
+    model. They cannot establish within-person timing.
 surrogates : int
     Phase-randomised surrogates per estimated modality for the legacy
     test. Zero skips it. The smallest attainable p-value is
@@ -794,7 +806,9 @@ participants : "all", "each" or a sequence of participant names
     participant. `"each"` gives one latent per participant,
     conditioned on that participant's data alone. A sequence conditions
     on those participants together (leave one out, for example). Every
-    version is in the same latent space.
+    version of a shared model is in the same latent space. Individual
+    and joint models require `"each"` and return the total drive given
+    that person's data alone. Independent drives have no common rotation.
 modalities : sequence of str, optional
     Condition on these modalities only. By default all of them.
 shrink : bool

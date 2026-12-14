@@ -333,6 +333,7 @@ result.kernels["rating"]
 
 | Argument or field | Meaning |
 | --- | --- |
+| `latent="shared"` | Which time courses drive the responses. For simultaneous recordings, see the individual and joint options below. |
 | `noise="diag_ou"` | Private noise is white plus one slowly varying process per feature, with a variance per participant and modality. `"white"` is the exact model's noise. |
 | `noise="lowrank_ou"` | Adds a private Matérn-3/2 process to `"diag_ou"` for each participant and modality. Features within that group have separate loadings and must share one missing-sample pattern per run. `result.noise[modality]` reports `private_length_scale` and `private_variance`, the median across participants of the summed squared loadings. A private variance above zero is not evidence of a private process: fitted to data without one it still takes up some of the noise. Choose between this and `"diag_ou"` by comparing fits, for example held-out likelihood. |
 | `coupling="blocks"` | Request [evidence for each fitted peak delay](#evidence-for-a-fitted-delay). The default is `None`. |
@@ -348,7 +349,48 @@ result.kernels["rating"]
 | `search` | `stop` records why the optimizer stopped. It is `"converged"` (gradient or objective decrease tolerance), `"budget"` (iterations ran out), `"line search"` (no acceptable step) or `"non-finite"`. `settled` requires a usable endpoint with `gradient`, the largest absolute gradient entry in unconstrained coordinates, at most `max(0.001, 1e-6 * abs(objective))`. With one factor the sign anchor must also be away from zero. A small objective decrease alone can give `"converged"` with `settled=False`. `unsettled` counts scans and releases that did not settle, including discarded attempts. |
 | `coupling` (legacy) | An unsettled main estimate or a finite but unsettled coupling search on the observed data gives a note and `"not converged"` timing. The latter still has a p-value. A failed main search has no standard errors, and a failed coupling search on the data has `p = nan`. The coupling test's `unsettled` count includes the observed data and usable surrogates. An unsettled surrogate alone does not veto timing. |
 | `WhittleEstimator(data, ...).fit(other)` | Compiles once for datasets with identical participants, features and sample times. `exact_map(result)` continues to the exact MAP from the estimate. |
-| `WhittleEstimator.infer_latent(result, ...)` | The latent time courses at the estimate, which `fit` does not return because the likelihood integrates the latent out. `participants="all"` (default) gives the group latent, `"each"` one latent per participant conditioned on that participant's data alone, and a list of names conditions on that subset; all are in the same latent space. `modalities=` restricts what is conditioned on. `times=` evaluates anywhere inside a run; the default is each run's grid at its finest sampling interval, and a finer grid interpolates without adding information. `shrink=False` drops the prior and returns the noise-weighted projection of the data through the loadings, the analogue of a shared response model's `W.T @ X`; it is unstable where the selected data barely constrain a factor. The group latent is not the mean of the per-participant ones, which are each shrunk by the prior on their own. Values are conditional on the fitted parameters, `std` is one value per factor, and a run is treated as periodic, so its first and last few length scales also carry information from its other end. |
+| `WhittleEstimator.infer_latent(result, ...)` | The latent time courses at the estimate, which `fit` does not return because the likelihood integrates the latent out. For shared drives, `participants="all"` (default) gives the group latent, `"each"` one latent per participant conditioned on that participant's data alone, and a list of names conditions on that subset; all are in the same latent space. `modalities=` restricts what is conditioned on. `times=` evaluates anywhere inside a run; the default is each run's grid at its finest sampling interval, and a finer grid interpolates without adding information. `shrink=False` drops the prior and returns the noise-weighted projection of the data through the loadings, the analogue of a shared response model's `W.T @ X`; it is unstable where the selected data barely constrain a factor. The group latent is not the mean of the per-participant ones, which are each shrunk by the prior on their own. Values are conditional on the fitted parameters, `std` is one value per factor, and a run is treated as periodic, so its first and last few length scales also carry information from its other end. |
+
+**Simultaneous recordings.** The default, `latent="shared"`, uses the same
+latent time courses across people. For recordings such as simultaneous EEG
+and fMRI at rest, each participant can instead have their own time courses.
+
+```python
+result = whittle_estimate(data, features=2, responses=responses, priors=priors, latent="individual")
+```
+
+Use `latent="individual"` when the two views of each person can covary even
+if different people have nothing in sync. Use `latent="joint"` when both
+kinds of variation are plausible. Supply simultaneous views on a common
+time axis, with all participants and at least two modalities in every
+run. Sampling rates may differ. A person with only one modality cannot
+supply a within-person timing comparison. Omit incomplete pairs before
+fitting. Check actual overlap and masks yourself.
+
+Both options fit one response per modality across participants and
+factors. In the joint model, the shared and individual drives use the same
+loadings, spectrum and filters. The fit estimates one `individual_fraction`
+for the whole dataset with a Normal(0, 3) prior on its logit. It describes
+the fraction of **latent** variance specific to a participant under these
+assumptions. It is fixed at zero in the shared model and one in the
+individual model. Compare the two fits if synchrony is uncertain.
+
+These options estimate timing **conditional on coupling**. A narrow
+interval can occur even for independent modalities. Timing remains
+untested unless a search or boundary warning takes precedence.
+`coupling="blocks"` and surrogate tests are disabled for both options.
+A cross-person test cannot establish within-person coupling. Check clock
+alignment, shared motion and physiological artefacts, repeat the fit
+across independent recordings and compare delays before interpreting
+them. A discrepancy warrants investigation. Agreement alone cannot
+validate a neural interpretation.
+
+With either option, `estimator.infer_latent(result, participants="each")`
+reconstructs each person's total drive from their own data alone. The
+joint fit does not decompose the reconstruction. Individual fits can
+rotate or reverse each person's factors independently, so their columns
+cannot be compared directly across participants. Group reconstruction
+and `exact_map` require the shared model.
 
 **Which interval to report.** By default, `result.peak_delay["rating"].interval(0.95)` gives a model-based normal interval. Use `robust=True` to ask how sensitive the estimate is to which participants were sampled. The fit measures the influence of each participant across all modalities and runs without refitting. This interval conditions on the recording. It cannot capture variation shared by everybody, such as a different stimulus or a common artefact. Both intervals can miss badly with weak coupling or a misspecified response. Neither corrects for selecting fits that pass the coupling test.
 
