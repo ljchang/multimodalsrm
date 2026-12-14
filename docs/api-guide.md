@@ -127,7 +127,7 @@ check = evaluate_coupling(training, "face", "rating", rank=2, seed=0)
 print(check.summary())
 ```
 
-This [standalone diagnostic](api/responses.md#evaluate_coupling) runs on the observations. It leaves the fits, coupling tests and timing statuses of both estimators unchanged. Use it on the training fold if the result will guide your analysis.
+Use this [standalone diagnostic](api/responses.md#evaluate_coupling) to inspect the observations directly. To use it in a timing decision, pass `coupling="blocks"` to either frequency-domain estimator. Use only the training fold if the result will guide your analysis.
 
 **Choose the pair and rank in advance.** Use at least four people, with both modalities and the same roster in every run. Use `rank=1` (the default), 2 or 3 principal directions per modality. A strong signal confined to one modality can occupy the first direction and hide coupling in another.
 
@@ -182,6 +182,41 @@ Reordering participants left all 1,440 checked results unchanged. With very stro
 
 Earlier single-split checks also found that erasing a 0.78 s clock offset reduced coverage to 118 of 326 returned intervals despite detection on all 450 datasets. In an independently written check (12 people, 600 s, 1 Hz against a 2.1 s sampling interval, a strong signal confined to each modality and autocorrelated private noise, about 400 datasets per design), the joint test rejected 23 of 398 uncoupled datasets and 25 of 400 with a common loudness envelope. It detected 312 of 400 coupled ones (233 of 399 with the envelope) and released a delay interval for 119 of those 312, of which 114 contained the true delay. One alternating split had rejected 17 and 14, and detected 200 and 140. These simulations do not establish calibration on real recordings.
 
+### Evidence for a fitted delay
+
+We recommend `coupling="blocks"` in `estimate_responses`, `WhittleEstimator.fit` and `whittle_estimate`. The estimator runs `evaluate_coupling` once for each estimated modality against the reference. It uses the original data, with times in seconds, rank `min(3, features)` and the diagnostic's default seed 0. The diagnostic has no effect on the fit and is skipped in jackknife and bootstrap refits. Each pair gets its own test. There is no adjustment for testing several modalities.
+
+Read `result.peak_delay[m].status` and `result.coupling_results[m].summary()`. The status follows these checks in order.
+
+1. An unsettled final search gives `"not converged"`. A response parameter on a bound gives `"at bound"`. With Whittle this includes the reference if its response is estimated. The reference's delay relative to itself cannot be established.
+2. With no test requested, a settled interior delay is `"untested"`. If the block test cannot run, the status is `"unavailable (...)"` with the reason.
+3. The block p-value must be at most 0.05. The fitted relative peak delay must lie within −6 to 6 s. Wider model bounds do not widen this search.
+4. The diagnostic must release a delay interval and a held-out effect interval. The lower limit of the effect interval must exceed zero. Both modalities must pass the subgroup agreement checks (`timing_eligible`).
+5. Both responses must be Gaussian or identity for this comparison. For example, a Gamma response can have a phase delay different from its peak. The fitted relative peak delay must lie inside the diagnostic's delay interval, including the endpoints.
+
+Missing intervals or support checks give `"unavailable (...)"`. Failed checks give `"not established (...)"` with a reason. Passing all checks gives `"established"`. This means the recordings support a delay estimate, which can be zero. The model's standard error and the block interval describe different uncertainties. Neither accounts for selecting estimates that passed these checks.
+
+**Widths stay conditional.** When the delay is established, `relative_width[m]` and the spectral `squared_width_difference[m]` say `"conditional on coupling"`. Otherwise they carry the delay's limitation. Their `established` properties are always false on the block route. Changes in how much signal is common at different frequencies can mimic smoothing.
+
+**Legacy comparisons.** To reproduce older analyses use `surrogates=N` alone. Combining it with `coupling="blocks"` raises an error. The legacy [phase test](model-mathematics.md#legacy-phase-surrogates) compares an estimated modality with all the others together. It keeps the original `result.coupling[m]` fields (`p_value` for spectral or `p` for Whittle, and `z` for both) and applies the old coupling decision to delays and widths alike. That label on a width is not independent evidence about smoothing. The block route stores only `coupling_results`, leaving `coupling` at its untested default.
+
+**How often did the estimators establish a delay?** We fitted both models to the same 300 simulated recordings per row, once with blocks and once with 19 surrogates. Each recording had six people, 504 s at 1 Hz and two modalities. We fixed the reference Gaussian (width 0.7 s) and estimated the second Gaussian (true width 1.65 s) with lag bounds ±6 s. There was one factor and one feature per modality except in the two-factor row, which used three features. Spectral used three rounds and three lag starts. Whittle used white noise and a 6 s scan step.
+
+Each entry counts recordings out of 300, including those with unavailable evidence in the denominator. Paired counts give **spectral / Whittle**. The block p-value is the same for both. In the first five rows there is no common drive across people and modalities. The step is a shared artefact. Only the last row has a shared drive.
+
+| Recording | Block p ≤ .05 | Legacy p ≤ .05 | Established with blocks | Established with surrogates |
+| --- | ---: | ---: | ---: | ---: |
+| Independent shared signals | 21 | 14 / 16 | 0 / 0 | 7 / 14 |
+| Common loud stretches | 20 | 118 / 230 | 0 / 0 | 60 / 163 |
+| Two factors confined to each modality | 15 | 167 / 14 | 0 / 0 | 117 / 10 |
+| Private noise only, correlation 0.95 within person | 19 | 300 / 300 | 0 / 0 | 298 / 0 |
+| One synchronised step | 14 | 83 / 268 | 0 / 0 | 35 / 229 |
+| One common drive, delay 2.5 s | 297 | 300 / 300 | 285 / 286 | 300 / 300 |
+
+With common loud stretches in both signal and noise, the legacy test rejected 39.3% and 76.7% of recordings and the estimators established false delays in 20.0% and 54.3%. With correlated private noise it rejected every time, but all Whittle fits hit a response bound. **A small p-value alone can mislead.** The full block decision gave zero false claims in each row (95% Wilson interval 0–1.3% per row). It established 95.0% and 95.3% of the strongly coupled delays. Three recordings failed the periodicity screen. Another 12 spectral and 11 Whittle estimates fell outside the block interval.
+
+Among established delays on the block route, mean error was under 0.002 s in magnitude for each model. Normal 95% model intervals covered the true delay in 265 of 285 spectral fits (participant jackknife) and 191 of 206 Whittle fits with finite Hessian errors. **The Hessian gave no standard error for 80 of 286 established Whittle delays.** A settled search does not guarantee usable curvature. These simulations do not measure performance for weak signals, other kernels or real recordings.
+
 ### Model-based standard errors for GP lags
 
 A GP-MSRM MAP fit gives one value per lag. `timing_report(uncertainty="laplace")` adds a standard error for each, from a Laplace approximation: the negative log posterior (latent GP marginalized) is expanded to second order at the MAP, and the inverse of its Hessian is taken as the covariance of the parameters.
@@ -224,7 +259,7 @@ result = whittle_estimate(
     responses=responses,
     priors=priors,
     noise="diag_ou",
-    surrogates=19,
+    coupling="blocks",
 )
 print(result.summary())
 result.peak_delay["rating"]  # Timing(value, se, status)
@@ -236,20 +271,21 @@ result.kernels["rating"]
 | --- | --- |
 | `noise="diag_ou"` | Private noise is white plus one slowly varying process per feature, with a variance per participant and modality. `"white"` is the exact model's noise. |
 | `noise="lowrank_ou"` | Adds a private Matérn-3/2 process to `"diag_ou"` for each participant and modality. Features within that group have separate loadings and must share one missing-sample pattern per run. `result.noise[modality]` reports `private_length_scale` and `private_variance`, the median across participants of the summed squared loadings. A private variance above zero is not evidence of a private process: fitted to data without one it still takes up some of the noise. Choose between this and `"diag_ou"` by comparing fits, for example held-out likelihood. |
-| `surrogates` | Number of phase-randomized surrogates for the coupling test of each estimated modality; 0 skips it. At least 19 are needed to reach `p = 0.05`. Every surrogate repeats the whole search. |
+| `coupling="blocks"` | Request [evidence for each fitted peak delay](#evidence-for-a-fitted-delay). The default is `None`. |
+| `surrogates` | Number of phase-randomized surrogates per modality for the legacy test. Zero skips it. At least 19 are needed to reach `p = 0.05`. Every surrogate repeats the whole search. |
 | `bootstrap` | Number of parametric-bootstrap replicates for standard errors; 0 skips them. |
 | `hessian=True` | Whether to compute the Hessian at the estimate. `False` leaves the inverse-Hessian standard errors and `covariance` as nan and skips the check that the estimate is a minimum; the estimate, the bootstrap and the coupling test are unchanged. On the recordings below the Hessian was 27 s of a 100 s fit. |
 | `covariance`, `hessian` | After adjusting for factor rotations, the estimator solves for just the free response columns of the inverse Hessian when a shifted Cholesky factorization puts all eigenvalues safely above the cutoff. The solve uses the unshifted matrix. Otherwise an eigendecomposition discards eigenvalues at or below `1e-9` times the largest. `hessian["dropped"]` counts discarded directions and `hessian["negative"]` counts strictly negative eigenvalues. Any negative eigenvalue makes the Hessian standard errors undefined. |
 | `n_jobs=1` | Worker processes for the surrogate searches and bootstrap refits, which are independent of one another; `-1` uses every core. Results do not depend on it. Each worker builds and compiles its own copy of the model, so it pays off when one search takes longer than a few seconds. Leave it at 1 on a GPU. |
 | `peak_delay`, `relative_width` | A `Timing` per estimated modality. The peak delay is relative to `reference`; the relative width is the signed root of the difference of squared widths. Only these relative quantities are identified. |
-| `Timing.status` | `"established"` requires both the main search and the coupling test's separate search on the observed data to settle, a passing coupling test and no response parameter of that modality on a bound. When the reference's response is estimated too, its test must also pass and its parameters must be off their bounds. Otherwise `"not converged"`, `"untested"`, `"at bound"` or `"not established (...)"`, and the standard error is conditional on a coupling that was not shown. |
+| `Timing.status` | See the [delay checks](#evidence-for-a-fitted-delay). For legacy surrogates both observed searches must settle, both relevant responses must be interior and both tests must pass when the reference is estimated too. `alpha` applies only to that legacy route. |
 | `at_bounds`, `nonfinite`, `notes` | Parameters resting on a bound, rejected non-finite objective evaluations, and conditions that limit the estimate. |
 | `search` | `stop` records why the optimizer stopped. It is `"converged"` (gradient or objective decrease tolerance), `"budget"` (iterations ran out), `"line search"` (no acceptable step) or `"non-finite"`. `settled` requires a usable endpoint with `gradient`, the largest absolute gradient entry in unconstrained coordinates, at most `max(0.001, 1e-6 * abs(objective))`. A small objective decrease alone can give `"converged"` with `settled=False`. `unsettled` counts scans and releases that did not settle. |
-| `coupling` | An unsettled main estimate or a finite but unsettled coupling search on the observed data gives a note and `"not converged"` timing. The latter still has a p-value. A failed main search has no standard errors, and a failed coupling search on the data has `p = nan`. The coupling test's `unsettled` count includes the observed data and usable surrogates. An unsettled surrogate alone does not veto timing. |
+| `coupling` (legacy) | An unsettled main estimate or a finite but unsettled coupling search on the observed data gives a note and `"not converged"` timing. The latter still has a p-value. A failed main search has no standard errors, and a failed coupling search on the data has `p = nan`. The coupling test's `unsettled` count includes the observed data and usable surrogates. An unsettled surrogate alone does not veto timing. |
 | `WhittleEstimator(data, ...).fit(other)` | Compiles once for datasets with identical participants, features and sample times. `exact_map(result)` continues to the exact MAP from the estimate. |
 | `WhittleEstimator.infer_latent(result, ...)` | The latent time courses at the estimate, which `fit` does not return because the likelihood integrates the latent out. `participants="all"` (default) gives the group latent, `"each"` one latent per participant conditioned on that participant's data alone, and a list of names conditions on that subset; all are in the same latent space. `modalities=` restricts what is conditioned on. `times=` evaluates anywhere inside a run; the default is each run's grid at its finest sampling interval, and a finer grid interpolates without adding information. `shrink=False` drops the prior and returns the noise-weighted projection of the data through the loadings, the analogue of a shared response model's `W.T @ X`; it is unstable where the selected data barely constrain a factor. The group latent is not the mean of the per-participant ones, which are each shrunk by the prior on their own. Values are conditional on the fitted parameters, `std` is one value per factor, and a run is treated as periodic, so its first and last few length scales also carry information from its other end. |
 
-**Speed.** A fit is a few thousand evaluations of the likelihood, so its cost is the cost of one evaluation. On recordings of 27 participants with 36 features and 504 samples each (3,876 parameters), one evaluation with its gradient took 0.24 s on eight CPU cores and 0.004 s on an NVIDIA RTX PRO 6000, with the same value; a complete fit with standard errors took 466 s and 100 s, with the same estimates. JAX uses a GPU when its CUDA build is installed and one is visible; nothing in the call changes. The coupling test and the bootstrap repeat the search, so on CPUs pass `n_jobs`.
+**Speed.** A fit is a few thousand evaluations of the likelihood, so its cost is the cost of one evaluation. On recordings of 27 participants with 36 features and 504 samples each (3,876 parameters), one evaluation with its gradient took 0.24 s on eight CPU cores and 0.004 s on an NVIDIA RTX PRO 6000, with the same value; a complete fit with standard errors took 466 s and 100 s, with the same estimates. JAX uses a GPU when its CUDA build is installed and one is visible; nothing in the call changes. Only the legacy surrogate test and bootstrap repeat the search. For these refits on CPUs pass `n_jobs`.
 
 Each modality's samples must lie on a regular grid within a run, and the slowest sampling interval must be a whole multiple of every other one (1 s with 2 s, not 2 s with 3 s). Every modality must be present in every run. Missing samples are simply absent. Responses are shared across participants.
 
@@ -260,9 +296,9 @@ Each modality's samples must lie on a regular grid within a run, and the slowest
 | Complete data, eight conditions (160 datasets) | No wrong optimum, no parameter at a bound. Where the exact MAP was also computed (100 datasets), every estimate lay within 1.13 standard errors of it. |
 | Accuracy on complete data | Peak delay: bias at most 0.03 s, standard deviation 0.04 to 0.10 s. Relative width: bias at most 0.06, standard deviation 0.05 to 0.20. The largest values are for a one-feature modality. |
 | 90% intervals on complete data, pooled | Covered the truth 88% (peak delay) and 91% (width) of the time from the Hessian, 91% and 90% from the bootstrap. Single conditions ranged from 75% to 100%. |
-| Coupling test on uncoupled data, 19 surrogates | 15 of 270 datasets reached `p <= 0.05` (5.6%) across near-unit-root noise, white noise, a 30% missing block, mixed missingness and two sampling rates. |
-| Coupling test on coupled data | The smallest attainable p-value in 43 of 43 tests. |
-| Time for search and standard errors, one laptop process | 3 to 8 s for two modalities, 60 s with missing samples, 64 to 82 s for three modalities at two rates. The coupling test took 35 to 120 s for two modalities and 28 to 43 minutes for three. |
+| Legacy test on uncoupled data, 19 surrogates | 15 of 270 datasets reached `p <= 0.05` (5.6%) across near-unit-root noise, white noise, a 30% missing block, mixed missingness and two sampling rates. |
+| Legacy test on coupled data | The smallest attainable p-value in 43 of 43 tests. |
+| Time for search and standard errors, one laptop process | 3 to 8 s for two modalities, 60 s with missing samples, 64 to 82 s for three modalities at two rates. The legacy test took 35 to 120 s for two modalities and 28 to 43 minutes for three. |
 
 **Missing blocks are the weak point.** A contiguous block of missing samples biases the relative width upward and makes the Hessian standard errors too small. `whittle_estimate` warns whenever samples are missing.
 
@@ -274,7 +310,7 @@ Each modality's samples must lie on a regular grid within a run, and the slowest
 
 Peak delays are much less affected (error 1.1 times the exact MAP's at 15% and 30%, 1.6 times at 50%), but their intervals still under-cover (65% to 85%). At a 50% block, 1 of 20 datasets ended in a wrong optimum with inflated loadings and a wide response. With missing blocks, use bootstrap standard errors, treat widths as unreliable, and prefer the exact MAP when it is affordable.
 
-**Not established by these runs.** Calibration of the coupling test with three or more modalities, more than two factors, a one-feature modality or sampling intervals that are not multiples of each other; power below 5% shared variance; the cost of `exact_map` at realistic sizes; and behaviour on empirical recordings, where the method has not been validated. A test that does not reject is not evidence of no coupling. The method does not choose the number of factors.
+**Not established by these runs.** Calibration of the legacy test with three or more modalities, more than two factors, a one-feature modality or sampling intervals that are not multiples of each other; power below 5% shared variance; the cost of `exact_map` at realistic sizes; and behaviour on empirical recordings, where the method has not been validated. A test that does not reject is not evidence of no coupling. The method does not choose the number of factors.
 
 The scan locates a basin; it is not itself a timing estimate. It needs modalities that are measurably coupled within participants. When it finds no reliable delay, `lag_init="scan"` warns and leaves the configured lags and bounds unchanged, and a `LagScan` reports `reliable=False` with the reasons.
 
@@ -297,12 +333,12 @@ responses = {
     ),
 }
 model = MultimodalSRM(features=3, latent_dt=1.0, responses=responses)
-result = estimate_responses(model, training, noise_bands=4, surrogates=200)
+result = estimate_responses(model, training, noise_bands=4, coupling="blocks")
 print(result.summary())  # inspect the timing and tests before proceeding
 fitted = model.set_params(responses=result.fixed_responses(model.responses)).fit(training)
 ```
 
-`fixed_responses` preserves the configuration and fixes every kernel at its value in `result.kernels`. The final call updates `model` in place. Setting `init="spectral"` alone still lets the alternating fit change free responses.
+The Gaussian rating delay can be checked directly. The Gamma peak for `bold` remains exploratory even if the pair shows coupling. `fixed_responses` preserves the configuration and fixes every kernel at its value in `result.kernels`. The final call updates `model` in place. Setting `init="spectral"` alone still lets the alternating fit change free responses.
 
 Each estimated modality `m` has three `SpectralTiming` results relative to `result.reference`.
 
@@ -312,7 +348,7 @@ Each estimated modality `m` has three `SpectralTiming` results relative to `resu
 | `result.squared_width_difference[m]` | `d = spread(m)² − spread(reference)²`, in squared timestamp units. Spread is the standard deviation of time weighted by the absolute kernel on 8,193 equally spaced support points, zero for Identity. This also covers Gamma, DoubleGamma and BatemanSCR. For Gaussians it agrees with the width parameter up to support truncation and quadrature. |
 | `result.relative_width[m]` | `sign(d) * sqrt(abs(d))` in timestamp units. A negative value means the estimated response is narrower. |
 
-Each has a `value`, a `status` and a standard error `se` that defaults to NaN. Read the timing's status separately from `result.status`. In order of precedence, an unsettled final search gives `"not converged"`, a parameter of that modality in `result.at_bounds` gives `"at bound"`, and skipping the coupling test gives `"untested"`. Otherwise `established` is true only for a coupling p-value at most 0.05. Larger or undefined p-values give `"not established (...)"`. This test assesses coupling, not whether a particular difference is nonzero. The summary brackets timing that has yet to be established.
+Each has a `value`, a `status` and a standard error `se` that defaults to NaN. Read the timing's status separately from `result.status`. In order of precedence, an unsettled final search gives `"not converged"`, a parameter of that modality in `result.at_bounds` gives `"at bound"`, and skipping the coupling test gives `"untested"`. With `coupling="blocks"` use the [delay checks](#evidence-for-a-fitted-delay). With legacy surrogates the p-value alone decides the remaining cases at 0.05. The summary brackets timing that has yet to be established.
 
 **Participant jackknife.** With at least three participants, use `estimate_responses(model, training, jackknife=True)` to get standard errors such as `result.peak_delay["rating"].se`. Each refit omits one participant across all runs and modalities, starts at the full-data estimate and repeats all rounds of cross-fitting. It skips the lag grid and the coupling test. The full-data estimates and timing status stay the same.
 
@@ -321,10 +357,10 @@ Each has a `value`, a `status` and a standard error `se` that defaults to NaN. R
 | Point | Detail |
 | --- | --- |
 | A reference is required | At least one modality must have a fixed response. Only responses relative to it are identified: with two Gaussian responses the data determine the lag difference and the difference of squared widths, so the reported width depends on the width you give the reference. |
-| Check `coupling` before reading a kernel | With the default `surrogates=0`, `coupling` is `None` and interior timing from a settled search is `"untested"`. Estimates are conditional on the modalities being coupled. With `surrogates > 0`, `"tested"` means the phase-randomization test ran. A large `p_value` means it found no evidence for a timing relation. |
-| Choosing among lag starts | The response fit and the coupling test (data and surrogates) choose the lowest objective among starts with a finite objective and gradient. An unsettled start can win. If all starts fail, `search["failed"]` is true and the estimate is unusable. |
+| Check `result.peak_delay[m].status` | Overall `result.status == "tested"` indicates that a test was requested. A pair can still lack usable data. Read `result.coupling_results[m]` for block evidence. |
+| Choosing among lag starts | The response fit and the legacy test (data and surrogates) choose the lowest objective among starts with a finite objective and gradient. An unsettled start can win. If all starts fail, `search["failed"]` is true and the estimate is unusable. |
 | Check `search` and `notes` | `search["stop"]` records how the final response search ended (`"converged"`, `"budget"`, `"line search"` or `"non-finite"`). A finite endpoint can settle on a small gradient even after an early stop. An unsettled final search takes precedence with `status="not converged"`. Notes flag problems in earlier rounds too. |
-| Check the test fits | In `coupling[modality]`, `search` describes the separate search on the data. `surrogates` counts usable fits, `unsettled` counts early stops among them that did not settle, and `nonfinite` counts fits excluded for a non-finite objective or gradient. If the data search failed or no usable surrogates remain, `p_value` and `z` are `NaN`. |
+| Check the legacy test fits | In `coupling[modality]`, `search` describes the separate search on the data. `surrogates` counts usable fits, `unsettled` counts early stops among them that did not settle, and `nonfinite` counts fits excluded for a non-finite objective or gradient. If the data search failed or no usable surrogates remain, `p_value` and `z` are `NaN`. |
 | Loadings and responses use different halves | Each run is split in two; loadings are fitted on one half and the response is estimated on the other, both ways. Without this, loadings fitted under an assumed lag carry that lag into the estimate when a modality's shared signal is weak. Each half therefore needs enough data for a fit. |
 | `noise_bands` | Lets each modality's noise level differ across frequency bands. Use a few bands when noise is autocorrelated, as in smoothed or imputed series. One band assumes white noise. |
 | `n_jobs` | `estimate_responses(..., n_jobs=8)` runs surrogate fits and participant jackknife refits in eight worker processes (`-1` for every core). |
@@ -369,7 +405,7 @@ A window mixes neighbouring frequencies, so on a short recording a wide response
 | 300 s | −0.11 | −0.04 |
 | 200 s | −0.24 | −0.08 |
 
-The coupling test, at `p <= 0.05` with 40 surrogates (nominal rate 4.9%):
+The legacy coupling test used 40 surrogates and `p <= 0.05` (nominal rate 4.9%).
 
 | Simulated data | Reached `p <= 0.05` |
 | --- | --- |

@@ -144,6 +144,21 @@ def test_spectral_timing_bound_is_local_to_the_estimated_modality():
     for quantities in (result.peak_delay, result.relative_width, result.squared_width_difference):
         assert quantities["third"].status == "at bound"
         assert quantities["slow"].status == "untested"
+    checked = estimate_responses(model(responses), data, rounds=1, coupling="blocks")
+    assert set(checked.coupling_results) == {"slow", "third"}
+    assert checked.coupling_results["slow"].rank == 2
+    assert checked.peak_delay["third"].status == "at bound"
+    assert checked.peak_delay["slow"].status.startswith("unavailable (")
+    assert checked.coupling_results["slow"].reason in checked.summary()
+
+
+def test_coupling_request_is_unambiguous():
+    configured = model(TWO_RESPONSES)
+    data = simulate(2, TWO, subjects=3, duration=96)
+    with pytest.raises(ValueError, match="cannot be requested together"):
+        estimate_responses(configured, data, coupling="blocks", surrogates=19)
+    with pytest.raises(ValueError, match="coupling must be"):
+        estimate_responses(configured, data, coupling=True)
 
 
 def test_participant_jackknife_preserves_full_fit_and_coupling():
@@ -225,7 +240,8 @@ def test_jackknife_omits_whole_participants_even_with_missing_modalities():
     assert serial.peak_delay == parallel.peak_delay
 
 
-def test_spectral_search_reports_exhausted_budget(monkeypatch):
+@pytest.mark.parametrize("coupling", [None, "blocks"])
+def test_spectral_search_reports_exhausted_budget(monkeypatch, coupling):
     minimize = spectral.minimize
 
     def one_iteration(*args, **kwargs):
@@ -233,7 +249,9 @@ def test_spectral_search_reports_exhausted_budget(monkeypatch):
 
     monkeypatch.setattr(spectral, "minimize", one_iteration)
     data = simulate(2, TWO, subjects=3, duration=96.0)
-    result = estimate_responses(model(TWO_RESPONSES), data, rounds=1, lag_starts=1)
+    result = estimate_responses(
+        model(TWO_RESPONSES), data, rounds=1, lag_starts=1, coupling=coupling
+    )
     assert np.isfinite(result.objective)
     assert result.search["stop"] == "budget" and not result.search["settled"]
     assert result.search["unsettled"] == 1 and not result.search["failed"]

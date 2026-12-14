@@ -3,11 +3,9 @@
 Two modalities share a latent signal. The slow one sees it through a Gaussian
 response of width 2.2 s that leads the fast one by 1.5 s. ``whittle_estimate``
 reports the slow modality's peak delay and width relative to the fast one, with
-standard errors, and a coupling test that decides whether the timing is
-established.
+standard errors. The block diagnostic checks the delay. The width is conditional.
 
-Run after installing multimodalsrm[bayesian] with JAX_ENABLE_X64=true. Takes
-about ten seconds, most of it the coupling test.
+Run after installing multimodalsrm[bayesian] with JAX_ENABLE_X64=true.
 """
 
 import numpy as np
@@ -45,7 +43,7 @@ def respond(kernel, fine_times, path, times):
     return np.stack([np.interp(source, fine_times, column) @ weights for column in path.T], axis=1)
 
 
-def simulate(seed, participants=4, duration=200.0, factors=2):
+def simulate(seed, participants=4, duration=600.0, factors=2):
     """Each modality: (true response, features, share of variance that is shared)."""
     design = {"fast": (Identity(), 5, 0.30), "slow": (Gaussian(2.2, -1.5), 4, 0.35)}
     rng = np.random.default_rng(seed)
@@ -87,14 +85,14 @@ def main():
         priors=priors,
         length_scale=LENGTH_SCALE,
         noise="white",  # the simulated private noise is white
-        surrogates=19,  # the fewest that can reach p = 0.05
+        coupling="blocks",
         random_state=0,
     )
     print(result.summary())
     delay, width = result.peak_delay["slow"], result.relative_width["slow"]
     low, high = delay.interval(0.90)
     print(f"Peak delay {delay.value:.2f} s, 90% interval {low:.2f} to {high:.2f} (true -1.50)")
-    print(f"Relative width {width.value:.2f} s (true 2.20); established: {delay.established}")
+    print(f"Relative width {width.value:.2f} s (true 2.20), {width.status}")
 
 
 if __name__ == "__main__":

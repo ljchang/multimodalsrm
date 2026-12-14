@@ -228,7 +228,7 @@ Independently transform this participant on new stimulus runs.
 
 ## WhittleResult
 
-`from multimodalsrm.bayesian import WhittleResult` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L271)
+`from multimodalsrm.bayesian import WhittleResult` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L281)
 
 ```python
 WhittleResult(
@@ -253,6 +253,7 @@ WhittleResult(
     coupling=dict(),
     bootstrap=dict(),
     notes=list(),
+    coupling_results=dict(),
 )
 ```
 
@@ -280,6 +281,7 @@ WhittleResult(
 | `coupling` | `dict` | `dict() (new per instance)` |
 | `bootstrap` | `dict` | `dict() (new per instance)` |
 | `notes` | `list` | `list() (new per instance)` |
+| `coupling_results` | `dict[str, CouplingResult]` | `dict() (new per instance)` |
 
 Estimate returned by `whittle_estimate`.
 
@@ -293,8 +295,11 @@ parameters : dict
 peak_delay, relative_width : dict
     Estimated modality to `Timing`, relative to `reference`. The relative
     width is the signed root of the difference of squared widths.
+coupling_results : dict
+    Each estimated modality other than the reference to its `CouplingResult`
+    when the block diagnostic was requested.
 coupling : dict
-    Estimated modality to the surrogate test: `p`, `z`, the surrogates'
+    Estimated modality to the legacy surrogate test: `p`, `z`, the surrogates'
     objectives and lags.
 at_bounds : list of str
     Response and noise parameters resting on a bound.
@@ -324,7 +329,7 @@ WhittleResult.summary()
 
 ## Timing
 
-`from multimodalsrm.bayesian import Timing` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L238)
+`from multimodalsrm.bayesian import Timing` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L248)
 
 ```python
 Timing(value, se, status="untested", se_bootstrap=None)
@@ -340,11 +345,9 @@ Timing(value, se, status="untested", se_bootstrap=None)
 
 One relative timing quantity with its standard error and status.
 
-`status` is `"established"` only when both searches on the data settled,
-the modality's coupling test passed and none of its response parameters rests on
-a bound. Otherwise it is `"not converged"`, `"untested"`, `"at bound"` or
-`"not established (...)"`
-and the standard error is conditional on a coupling that was not shown.
+`status` reports convergence, bounds and evidence for the estimate.
+With `coupling="blocks"`, only a peak delay can be established. The
+standard error describes the fitted model conditional on coupling.
 
 ### Timing.established
 

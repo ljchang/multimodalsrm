@@ -40,21 +40,28 @@ python examples/r_frequency_domain.py
 JAX_ENABLE_X64=true python examples/gp_frequency_domain.py
 ```
 
-The [R example](https://github.com/ljchang/multimodalsrm/blob/main/examples/r_frequency_domain.py) simulates eight participants and two modalities, one of which sees the shared latent through a Gaussian response of width 3 s that lags the other by 2 s. `estimate_responses` returns the width and lag relative to the reference modality and a coupling test. The script then repeats the estimate on data in which the two modalities share nothing, and finally fits the model with the responses fixed at the estimate. It prints, for example:
+Both examples request `coupling="blocks"`. The [R example](https://github.com/ljchang/multimodalsrm/blob/main/examples/r_frequency_domain.py) simulates eight participants. A Gaussian response of width 3 s delays the second modality by 2 s. Here are parts of the two summaries.
 
 ```text
-coupled: width 2.97 s, lag 2.05 s, coupling test p = 0.025 (z = -3.4)
-uncoupled: width 3.86 s, lag -6.57 s, coupling test p = 0.150 (z = -1.0)
+coupled
+slow: coupling test blocks p = 0.0019531, held-out r 0.756 [0.657, 0.855], delay interval [1.375, 2.125] s
+  peak delay                1.958 established
+  squared-width difference  [8.974] conditional on coupling
+  relative width            [2.996] conditional on coupling
+
+uncoupled
+slow: coupling test blocks p = 0.71289, held-out r 0.114 [-0.141, 0.369], delay interval unavailable
+  peak delay                [-2.273] not established (block test p = 0.71289 exceeds 0.05)
 ```
 
-The second line is the point of the test: an uncoupled modality still gets a width and a lag, and only the large `p` says they mean nothing. With 39 surrogates the smallest attainable `p` is 0.025.
+The uncoupled recording still gets a lag estimate. Only the first recording supports a delay, so the script uses that recording to fit the model with the estimated responses fixed.
 
-The [GP example](https://github.com/ljchang/multimodalsrm/blob/main/examples/gp_frequency_domain.py) draws the latent from the model's own Matérn-3/2 prior for four participants and estimates a Gaussian response that leads the reference by 1.5 s. `whittle_estimate` prints each estimated modality's peak delay and relative width with standard errors, the coupling test, and whether the timing is established:
+The [GP example](https://github.com/ljchang/multimodalsrm/blob/main/examples/gp_frequency_domain.py) draws a Matérn-3/2 latent for four participants. Here the response leads the reference by 1.5 s. The block interval checks the peak delay. The standard errors come from the Whittle fit.
 
 ```text
-slow: coupling test p = 0.050 (19 surrogates)
-  peak delay     -1.583 (SE 0.126)
-  relative width 2.110 (SE 0.179)
+slow: coupling test blocks p = 0.0019531, held-out r 0.656 [0.487, 0.826], delay interval [-1.625, -0.875] s
+  peak delay     -1.460 (SE 0.076) established
+  relative width [2.023] conditional on coupling (SE 0.100)
 ```
 
 Both scripts take seconds. See [how the estimators work](concepts.md#estimating-response-timing-in-the-frequency-domain) and the [settings guide](api-guide.md#estimating-shared-responses-in-the-frequency-domain) for arguments and limits.

@@ -463,7 +463,7 @@ effect once the prior and the bounds are centred on it. Returns
 to merge into `BayesianPriors(filters=...)` beside any shape priors.
 ## evaluate_coupling
 
-`from multimodalsrm import evaluate_coupling` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/coupling.py#L606)
+`from multimodalsrm import evaluate_coupling` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/coupling.py#L607)
 
 ```python
 evaluate_coupling(data, reference, target, *, rank=1, seed=0, reverse_control=False)
@@ -503,10 +503,11 @@ Automatic screens withhold the test for strong common tones but can miss
 them, and they do not detect repeated synchronised artefacts.
 
 Returns a `CouplingResult` with a p-value or the reason the test is
-unavailable. This diagnostic runs independently of either response estimator.
+unavailable. The diagnostic uses no fitted model parameters. Both response
+estimators can request it with `coupling="blocks"`.
 ## CouplingResult
 
-`from multimodalsrm import CouplingResult` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/coupling.py#L16)
+`from multimodalsrm import CouplingResult` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/coupling.py#L17)
 
 ```python
 CouplingResult(
@@ -672,7 +673,7 @@ Show the test, held-out effect, delay and limits on interpretation.
 
 ## estimate_responses
 
-`from multimodalsrm import estimate_responses` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L668)
+`from multimodalsrm import estimate_responses` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L687)
 
 ```python
 estimate_responses(
@@ -682,6 +683,7 @@ estimate_responses(
     reference=None,
     rounds=3,
     noise_bands=1,
+    coupling=None,
     surrogates=0,
     jackknife=False,
     lag_starts=5,
@@ -708,12 +710,17 @@ toward narrow widths on short recordings; the correction assumes a flat
 latent spectrum in the first round and uses the spectrum fitted in the round
 before after that. `noise_bands` lets
 each modality's noise level differ across that many frequency bands, which
-matters when noise is autocorrelated. `surrogates` is the number of
-phase-randomized surrogates per estimated modality for the coupling test
-(0 skips it; 200 resolves `p` to 0.005). The test is calibrated in
-simulations with two modalities, two factors, one run and complete
-participants. `lag_starts` is the number of
+matters when noise is autocorrelated. `lag_starts` is the number of
 starting lags tried across each lag's bounds.
+
+Request `coupling="blocks"` to run `evaluate_coupling` against the
+reference with times in seconds, rank `min(3, model.features)` and seed 0.
+For Gaussian or identity responses an interior, settled peak delay needs
+p <= 0.05, a positive held-out effect interval, within-modality support
+and agreement with the diagnostic's delay interval inside ±6 s. Widths
+cannot be established by this test. Alternatively, `surrogates` requests
+the legacy phase-randomization test (at least 19 to reach p = 0.05).
+By default neither test runs.
 
 `jackknife=True` requires at least three participants. It refits all
 rounds once per omitted participant, starting from the full estimate
@@ -733,7 +740,7 @@ trades them against each other: compare `peak_delay` of the result, not
 the individual parameters.
 ## SpectralResponses
 
-`from multimodalsrm import SpectralResponses` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L160)
+`from multimodalsrm import SpectralResponses` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L170)
 
 ```python
 SpectralResponses(
@@ -752,6 +759,7 @@ SpectralResponses(
     relative_width=dict(),
     at_bounds=(),
     jackknife=field(default=None, repr=False),
+    coupling_results=dict(),
 )
 ```
 
@@ -773,6 +781,7 @@ SpectralResponses(
 | `relative_width` | `dict[str, SpectralTiming]` | `dict() (new per instance)` |
 | `at_bounds` | `tuple[str, ...]` | `()` |
 | `jackknife` | `dict[str, int] &#124; None` | `field(default=None, repr=False)` |
+| `coupling_results` | `dict[str, CouplingResult]` | `dict() (new per instance)` |
 
 Response kernels estimated in the frequency domain.
 
@@ -788,9 +797,13 @@ estimated modality to a `SpectralTiming`. The first two subtract the
 reference's peak delay and squared temporal spread, respectively.
 Spread is the standard deviation of the absolute kernel normalized as a
 density, zero for Identity. Relative width is the signed square root of
-the squared-width difference. A timing is established only if the final
-search settled, the modality has no response parameter in `at_bounds`
-and its coupling p-value is at most 0.05.
+the squared-width difference. A timing requires a settled final search
+and no response parameter of that modality in `at_bounds`.
+
+With `coupling="blocks"`, `coupling_results` maps each estimated modality
+to its `CouplingResult` against the reference. Only a peak delay can be
+established. It must agree with a supported block delay as described in
+`estimate_responses`. Widths remain conditional on coupling.
 
 With `jackknife=True`, `jackknife` counts usable and failed participant
 omissions. Among usable fits it also counts those with a response at a
@@ -798,7 +811,7 @@ bound (`at_bounds`) and those whose final search did not settle
 (`unsettled`). Each timing's `se` is NaN when the jackknife was skipped
 or fewer than three fits were usable.
 
-`coupling` is present when surrogates were requested. For each estimated
+`coupling` is reserved for the legacy surrogate test. For each estimated
 modality it gives `p_value`, the share of phase-randomized surrogates
 that fit at least as well as the data, and `z`, the data's objective in
 standard deviations of the surrogates' (negative is better than
@@ -807,7 +820,7 @@ modality and the others was detected, and its kernel should not be
 interpreted.
 
 `status` is "untested" when the coupling test was skipped and "tested"
-when run. Check the p-values for evidence of coupling. An unsettled
+when requested. Check individual timing statuses for evidence. An unsettled
 final search takes precedence with "not converged". `search` gives
 its stop reason, largest absolute gradient entry, whether the endpoint
 failed or settled, and the number of unsettled starts in that round.
@@ -834,7 +847,7 @@ SpectralResponses.fixed_responses(responses)
 
 ## SpectralTiming
 
-`from multimodalsrm import SpectralTiming` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L127)
+`from multimodalsrm import SpectralTiming` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L135)
 
 ```python
 SpectralTiming(value, se=np.nan, status="untested")
@@ -857,7 +870,7 @@ Whether the search settled, the response is interior and coupling passed.
 
 ## transfer_function
 
-`from multimodalsrm import transfer_function` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L85)
+`from multimodalsrm import transfer_function` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L93)
 
 ```python
 transfer_function(kernel, omega)
