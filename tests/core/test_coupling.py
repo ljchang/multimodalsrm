@@ -1,11 +1,25 @@
-"""Standalone, synthetic checks of the cross-participant coupling diagnostic."""
+"""Synthetic checks of the cross-participant coupling diagnostic."""
+
+from dataclasses import replace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
 from scipy.ndimage import gaussian_filter1d
 
-from multimodalsrm import CouplingResult, TimeSeries, evaluate_coupling
+from multimodalsrm import (
+    CouplingResult,
+    Gamma,
+    Gaussian,
+    Identity,
+    MultimodalSRM,
+    Response,
+    TimeSeries,
+    estimate_responses,
+    evaluate_coupling,
+)
+from multimodalsrm.coupling import _block_status
 
 
 def observations(seed=0, duration=600, *, unequal=False, envelope_null=False):
@@ -35,6 +49,74 @@ def mask_gap(data, person, name, rows):
     mask[rows, -1] = False
     x[rows, -1] = np.nan
     data[person]["movie"][name] = TimeSeries(x, s.times, mask)
+
+
+def test_spectral_block_evidence_uses_original_data_once_with_jackknife():
+    data = observations()
+    mask_gap(data, 0, "B", slice(65, 80))
+    responses = {
+        "A": Response(Identity(), estimate=False),
+        "B": Response(Gaussian(1, 0), bounds={"lag": (-10, 10), "width": (0.1, 4)}),
+    }
+    model = MultimodalSRM(features=1, latent_dt=1.0, responses=responses, random_state=0)
+    options = dict(rounds=1, lag_starts=1)
+    plain = estimate_responses(model, data, **options)
+    with patch("multimodalsrm.coupling.evaluate_coupling", wraps=evaluate_coupling) as check:
+        result = estimate_responses(model, data, coupling="blocks", jackknife=True, **options)
+    check.assert_called_once()
+    assert result.coupling_results == {"B": evaluate_coupling(data, "A", "B")}
+    assert not plain.coupling_results and result.coupling is None
+    assert result.objective == plain.objective and result.kernels == plain.kernels
+    assert result.status == "tested" and result.peak_delay["B"].established
+    assert np.isfinite(result.peak_delay["B"].se)
+    for width in (result.squared_width_difference["B"], result.relative_width["B"]):
+        assert not width.established and width.status == "conditional on coupling"
+    summary = result.summary()
+    assert "blocks p =" in summary and "held-out r" in summary and "delay interval" in summary
+    assert "does not establish widths" in summary and "not run" not in summary
+
+
+def test_block_status_requires_each_piece_of_evidence():
+    kernels = {"A": Identity(), "B": Gaussian(1, 2)}
+    support = dict.fromkeys(kernels, (0.5, 0.2, 0.8))
+    test = CouplingResult(
+        "A",
+        "B",
+        1,
+        0,
+        status="tested",
+        p=0.05,
+        lag=2,
+        lag_ci=(1, 3),
+        r=0.5,
+        r_ci=(0.2, 0.8),
+        support=support,
+    )
+    for delay in (1, 2, 3):
+        assert _block_status(test, delay, kernels) == "established"
+    for change, reason in [
+        (dict(p=None, reason="missing B"), "unavailable (missing B)"),
+        (dict(p=0.051), "not established (block test p"),
+        (dict(lag_ci=None, timing_reason="ambiguous"), "unavailable (delay interval: ambiguous)"),
+        (
+            dict(r_ci=None, effect_reason="too short"),
+            "unavailable (held-out effect interval: too short)",
+        ),
+        (dict(r_ci=(0, 0.8)), "not established (held-out effect interval"),
+        (
+            dict(support={}, support_reason="few blocks"),
+            "unavailable (within-modality support: few blocks)",
+        ),
+        (
+            dict(support={**support, "A": (0.3, 0, 0.6)}),
+            "not established (insufficient within-modality support)",
+        ),
+    ]:
+        assert _block_status(replace(test, **change), 2, kernels).startswith(reason)
+    assert "outside the block delay interval" in _block_status(test, 4, kernels)
+    for delay in (-7, 7):
+        assert "outside the -6 to 6 s block search" in _block_status(test, delay, kernels)
+    assert "kernel peak" in _block_status(test, 2, {**kernels, "B": Gamma(3, 1, 0)})
 
 
 def test_every_split_is_disjoint_and_has_its_complement():

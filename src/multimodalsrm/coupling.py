@@ -8,6 +8,7 @@ from scipy.linalg import eigh
 from scipy.special import stdtrit
 
 from .data import normalize_data
+from .kernels import Gaussian, Identity
 
 _LAGS = np.arange(-6, 6.01, 0.25)
 
@@ -638,7 +639,8 @@ def evaluate_coupling(data, reference, target, *, rank=1, seed=0, reverse_contro
     them, and they do not detect repeated synchronised artefacts.
 
     Returns a ``CouplingResult`` with a p-value or the reason the test is
-    unavailable. This diagnostic runs independently of either response estimator.
+    unavailable. The diagnostic uses no fitted model parameters. Both response
+    estimators can request it with ``coupling="blocks"``.
     """
     result = CouplingResult(reference, target, rank, seed)
     try:
@@ -674,3 +676,68 @@ def evaluate_coupling(data, reference, target, *, rank=1, seed=0, reverse_contro
     else:
         _within_support(support, valid, result)
     return result
+
+
+def _check_coupling(coupling, surrogates):
+    if coupling not in (None, "blocks"):
+        raise ValueError('coupling must be None or "blocks"')
+    if coupling and surrogates:
+        raise ValueError('coupling="blocks" and surrogates cannot be requested together')
+
+
+def _block_results(data, reference, estimated, features):
+    """Use original observations, independently of the fitted responses and loadings."""
+    return {
+        m: evaluate_coupling(data, reference, m, rank=min(3, features))
+        for m in estimated
+        if m != reference
+    }
+
+
+def _block_status(test, delay, kernels):
+    """Evidence for an interior, converged estimate of relative peak delay."""
+    if test is None:
+        return "unavailable (reference relative to itself)"
+    if test.p is None:
+        return f"unavailable ({test.reason})"
+    if test.p > 0.05:
+        return f"not established (block test p = {test.p:.5g} exceeds 0.05)"
+    if not _LAGS[0] <= delay <= _LAGS[-1]:
+        return "not established (fitted delay outside the -6 to 6 s block search)"
+    if test.lag_ci is None:
+        return f"unavailable (delay interval: {test.timing_reason})"
+    if test.r_ci is None:
+        return f"unavailable (held-out effect interval: {test.effect_reason})"
+    if test.r_ci[0] <= 0:
+        return "not established (held-out effect interval reaches or falls below zero)"
+    if not test.timing_eligible:
+        if test.support_reason:
+            return f"unavailable (within-modality support: {test.support_reason})"
+        return "not established (insufficient within-modality support)"
+    if not all(isinstance(kernels[m], (Gaussian, Identity)) for m in (test.reference, test.target)):
+        return "not established (block lag need not equal the kernel peak delay)"
+    if not test.lag_ci[0] <= delay <= test.lag_ci[1]:
+        return "not established (fitted delay outside the block delay interval)"
+    return "established"
+
+
+def _width_status(delay_status, blocks):
+    if blocks and delay_status == "established":
+        return "conditional on coupling"
+    return delay_status
+
+
+def _block_summary(test):
+    if test is None:
+        return "blocks unavailable (reference relative to itself)"
+    if test.p is None:
+        return f"blocks unavailable ({test.reason})"
+    effect = (
+        "unavailable"
+        if test.r_ci is None
+        else f"{test.r:.3f} [{test.r_ci[0]:.3f}, {test.r_ci[1]:.3f}]"
+    )
+    delay = (
+        "unavailable" if test.lag_ci is None else f"[{test.lag_ci[0]:.3f}, {test.lag_ci[1]:.3f}] s"
+    )
+    return f"blocks p = {test.p:.5g}, held-out r {effect}, delay interval {delay}"

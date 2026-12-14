@@ -35,6 +35,14 @@ from scipy.signal.windows import tukey
 from sklearn.base import clone
 
 from ._parallel import ordered_tasks, worker_count
+from .coupling import (
+    CouplingResult,
+    _block_results,
+    _block_status,
+    _block_summary,
+    _check_coupling,
+    _width_status,
+)
 from .data import TimeSeries, normalize_data
 from .kernels import Gamma, Gaussian, Identity, Kernel, Response
 from .lags import peak_delay
@@ -142,12 +150,14 @@ class SpectralTiming:
         return f"{timing} (SE {self.se:.3f})" if np.isfinite(self.se) else timing
 
 
-def _timing_status(modality, settled, bounded, coupling):
+def _timing_status(modality, settled, bounded, coupling, checks, delay, kernels):
     """Whittle's precedence for timing relative to a fixed reference."""
     if not settled:
         return "not converged"
     if modality in bounded:
         return "at bound"
+    if modality in checks:
+        return _block_status(checks[modality], delay, kernels)
     if coupling is None:
         return "untested"
     p = coupling[modality]["p_value"]
@@ -172,9 +182,13 @@ class SpectralResponses:
     reference's peak delay and squared temporal spread, respectively.
     Spread is the standard deviation of the absolute kernel normalized as a
     density, zero for Identity. Relative width is the signed square root of
-    the squared-width difference. A timing is established only if the final
-    search settled, the modality has no response parameter in ``at_bounds``
-    and its coupling p-value is at most 0.05.
+    the squared-width difference. A timing requires a settled final search
+    and no response parameter of that modality in ``at_bounds``.
+
+    With ``coupling="blocks"``, ``coupling_results`` maps each estimated modality
+    to its ``CouplingResult`` against the reference. Only a peak delay can be
+    established. It must agree with a supported block delay as described in
+    ``estimate_responses``. Widths remain conditional on coupling.
 
     With ``jackknife=True``, ``jackknife`` counts usable and failed participant
     omissions. Among usable fits it also counts those with a response at a
@@ -182,7 +196,7 @@ class SpectralResponses:
     (``unsettled``). Each timing's ``se`` is NaN when the jackknife was skipped
     or fewer than three fits were usable.
 
-    ``coupling`` is present when surrogates were requested. For each estimated
+    ``coupling`` is reserved for the legacy surrogate test. For each estimated
     modality it gives ``p_value``, the share of phase-randomized surrogates
     that fit at least as well as the data, and ``z``, the data's objective in
     standard deviations of the surrogates' (negative is better than
@@ -191,7 +205,7 @@ class SpectralResponses:
     interpreted.
 
     ``status`` is "untested" when the coupling test was skipped and "tested"
-    when run. Check the p-values for evidence of coupling. An unsettled
+    when requested. Check individual timing statuses for evidence. An unsettled
     final search takes precedence with "not converged". ``search`` gives
     its stop reason, largest absolute gradient entry, whether the endpoint
     failed or settled, and the number of unsettled starts in that round.
@@ -216,6 +230,7 @@ class SpectralResponses:
     relative_width: dict[str, SpectralTiming] = field(default_factory=dict)
     at_bounds: tuple[str, ...] = ()
     jackknife: dict[str, int] | None = field(default=None, repr=False)
+    coupling_results: dict[str, CouplingResult] = field(default_factory=dict, repr=False)
 
     def summary(self):
         """Show the coupling tests, relative timing, response bounds and notes."""
@@ -235,10 +250,14 @@ class SpectralResponses:
                 if test
                 else "not run"
             )
+            if m in self.coupling_results:
+                tested = _block_summary(self.coupling_results[m])
             lines.append(f"{m}: coupling test {tested}")
             lines.append(f"  peak delay                {delay}")
             lines.append(f"  squared-width difference  {self.squared_width_difference[m]}")
             lines.append(f"  relative width            {self.relative_width[m]}")
+        if self.coupling_results:
+            lines.append("The block test does not establish widths.")
         if self.at_bounds:
             lines.append("at bounds: " + ", ".join(self.at_bounds))
         lines.extend(f"note: {note}" for note in self.notes)
@@ -672,6 +691,7 @@ def estimate_responses(
     reference=None,
     rounds=3,
     noise_bands=1,
+    coupling=None,
     surrogates=0,
     jackknife=False,
     lag_starts=5,
@@ -696,12 +716,17 @@ def estimate_responses(
     latent spectrum in the first round and uses the spectrum fitted in the round
     before after that. ``noise_bands`` lets
     each modality's noise level differ across that many frequency bands, which
-    matters when noise is autocorrelated. ``surrogates`` is the number of
-    phase-randomized surrogates per estimated modality for the coupling test
-    (0 skips it; 200 resolves ``p`` to 0.005). The test is calibrated in
-    simulations with two modalities, two factors, one run and complete
-    participants. ``lag_starts`` is the number of
+    matters when noise is autocorrelated. ``lag_starts`` is the number of
     starting lags tried across each lag's bounds.
+
+    Request ``coupling="blocks"`` to run ``evaluate_coupling`` against the
+    reference with times in seconds, rank ``min(3, model.features)`` and seed 0.
+    For Gaussian or identity responses an interior, settled peak delay needs
+    p <= 0.05, a positive held-out effect interval, within-modality support
+    and agreement with the diagnostic's delay interval inside ±6 s. Widths
+    cannot be established by this test. Alternatively, ``surrogates`` requests
+    the legacy phase-randomization test (at least 19 to reach p = 0.05).
+    By default neither test runs.
 
     ``jackknife=True`` requires at least three participants. It refits all
     rounds once per omitted participant, starting from the full estimate
@@ -732,6 +757,7 @@ def estimate_responses(
             raise ValueError(
                 "rounds, noise_bands and lag_starts must be positive and surrogates nonnegative"
             )
+    _check_coupling(coupling, surrogates)
     worker_count(n_jobs, max(1, surrogates))
     data = normalize_data(data)
     if not isinstance(jackknife, (bool, np.bool_)):
@@ -750,6 +776,7 @@ def estimate_responses(
         rounds,
         noise_bands,
         lag_starts=lag_starts,
+        blocks=coupling == "blocks",
         surrogates=surrogates,
         random_state=random_state,
         n_jobs=n_jobs,
@@ -772,6 +799,7 @@ def _fit_responses(
     noise_bands,
     *,
     lag_starts=1,
+    blocks=False,
     surrogates=0,
     random_state=None,
     n_jobs=1,
@@ -859,7 +887,11 @@ def _fit_responses(
     for m in sorted({m for part in problem.parts for m in part.irregular}):
         notes.append(f"{m} is not regularly sampled: its usable frequencies are approximate")
     coupling = None
-    if surrogates:
+    coupling_results = {}
+    if blocks:
+        coupling_results = _block_results(data, reference, estimated, model.features)
+        status = "tested"
+    elif surrogates:
         # Tested on the first round, whose loadings were fitted under the starting responses.
         # Later rounds fit loadings under responses estimated from these same data, which
         # favours the data over surrogates.
@@ -877,11 +909,15 @@ def _fit_responses(
     reference_peak = peak_delay(kernels[reference])
     reference_variance = _spread(kernels[reference]) ** 2
     for m in estimated:
-        timing = _timing_status(m, best.search["settled"], bounded, coupling)
+        delay = peak_delay(kernels[m]) - reference_peak
+        delay_status = _timing_status(
+            m, best.search["settled"], bounded, coupling, coupling_results, delay, kernels
+        )
+        peaks[m] = SpectralTiming(delay, status=delay_status)
+        width_status = _width_status(delay_status, blocks)
         d = _spread(kernels[m]) ** 2 - reference_variance
-        peaks[m] = SpectralTiming(peak_delay(kernels[m]) - reference_peak, status=timing)
-        differences[m] = SpectralTiming(d, status=timing)
-        widths[m] = SpectralTiming(float(np.sign(d) * np.sqrt(abs(d))), status=timing)
+        differences[m] = SpectralTiming(d, status=width_status)
+        widths[m] = SpectralTiming(float(np.sign(d) * np.sqrt(abs(d))), status=width_status)
     gains = np.zeros(len(modalities))
     gains[problem.gain_index] = best.x[problem.n_kernel : problem.n_kernel + problem.n_gain]
     noise = best.x[problem.n_kernel + problem.n_gain :].reshape(len(modalities), noise_bands)
@@ -889,6 +925,7 @@ def _fit_responses(
         kernels=kernels,
         reference=reference,
         coupling=coupling,
+        coupling_results=coupling_results,
         history=tuple(history),
         gains={m: float(np.exp(g)) for m, g in zip(modalities, gains)},
         noise={m: tuple(float(v) for v in row) for m, row in zip(modalities, noise)},
