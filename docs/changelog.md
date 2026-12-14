@@ -114,6 +114,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A one-factor Whittle fit could lose its sign anchor.** The loading
+  constrained to be positive could collapse toward zero, leaving a worse
+  fit and sometimes undefined standard errors. The search now retries
+  with the other loadings reversed and keeps the lowest usable objective.
+  If the anchor stays near zero, `at_bounds` names it and timing is
+  `"not converged"`. In 300 synthetic fits the restart improved 121
+  objectives, restored all 85 missing delay standard errors and left
+  the other 179 fits unchanged. Multi-factor searches are unchanged.
 - **A Whittle search could settle with a large gradient.** With three
   participants, two features per modality, 100 samples, one factor and
   white noise, 29 of 30 releases with log-width prior standard deviations
