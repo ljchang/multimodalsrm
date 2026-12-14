@@ -25,6 +25,18 @@ The response acts on the **time axis**. The feature map acts on the **feature ax
 
 A shared run ID asserts a shared stimulus timeline. A new run has a new trajectory but reuses trained maps and filters. There is no convolution across run boundaries. Independently decoding two participants at test time gives separate estimates of the same modeled latent quantity; it does not add private trajectories to the generative model.
 
+### A common time scale for the haemodynamic response
+
+Let $g_a(x;b)$ be a gamma density with shape $a$ and scale $b$, zero for negative $x$. For `DilatedDoubleGamma` the unnormalized response is
+
+$$
+q(u)=g_6(u-\ell;b)-\rho\,g_{16}(u-\ell;b).
+$$
+
+Both terms use the same $b>0$. Their means after onset are $6b$ and $16b$, so their order holds throughout the allowed range. The kernel truncates and normalizes $q$ to unit $L^2$ norm as in [DoubleGamma](temporal-kernels.md). `Response.hrf()` learns $\ell$ and $b$ with $\rho=1/6$. At fixed ratio, time to peak is $\ell+b\,t_\rho$, where $t_\rho$ is the peak at unit scale and zero onset.
+
+R-MSRM pools $\log b$ once. To match a lognormal density on the physical scale with median $m$ and log SD $\sigma$, the penalty is quadratic in $\log b$ with centre $\log m-\sigma^2$ and precision $1/\sigma^2$. This includes the $\log b$ term in the negative log density. The same rule applies to a free positive ratio.
+
 ## R-MSRM: a grid and a regularized objective
 
 R-MSRM standardizes observations using training-only statistics for each participant–modality pair, producing $Y_{imr}$. It represents the latent signal on a grid with spacing `latent_dt` and linearly interpolates between nodes. The model is

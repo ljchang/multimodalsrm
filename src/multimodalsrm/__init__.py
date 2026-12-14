@@ -8,6 +8,7 @@ from .estimator import MultimodalSRM
 from .inspection import KernelEstimate
 from .kernels import (
     BatemanSCR,
+    DilatedDoubleGamma,
     DoubleGamma,
     Gamma,
     Gaussian,
@@ -40,6 +41,7 @@ __all__ = [
     "Gaussian",
     "Gamma",
     "DoubleGamma",
+    "DilatedDoubleGamma",
     "BatemanSCR",
     "SampledKernel",
     "Response",

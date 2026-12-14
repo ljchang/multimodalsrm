@@ -248,7 +248,7 @@ one observed training feature per factor, starting with `anchor` when
 supplied. Raw optimizer parameters remain unchanged. For MAP coordinates,
 use loadings `W_raw @ configuration_['factor_orientation']['rotation']`.
 All factors share modality filters and GP timescale. Multifactor posterior
-supports dense/grouped Identity/Gaussian responses, plus Gamma/DoubleGamma/BatemanSCR
+supports dense/grouped Identity/Gaussian responses, plus Gamma/DoubleGamma/DilatedDoubleGamma/BatemanSCR
 with explicit response quadrature, with white noise and
 explicit training anchors. `reported_parameter_draws()` applies a separate
 positive-diagonal QR to each draw; raw draws and diagnostics are unchanged.
@@ -263,7 +263,7 @@ parameters. A numeric `length_scale` fixes the latent GP correlation
 timescale in timestamp units. Pass a `Prior` with positive finite bounds
 to learn one shared timescale, keeping latent variance fixed at one. This
 supports dense/grouped MAP and posterior with Identity/Gaussian responses
-or quadrature Gamma/DoubleGamma/BatemanSCR, independent noise and no run
+or quadrature Gamma/DoubleGamma/DilatedDoubleGamma/BatemanSCR, independent noise and no run
 baselines. It is not a response width.
 Optional `anchor=(subject, modality, feature)` sets a positive loading
 for one factor; otherwise the first sorted eligible training feature is
@@ -291,7 +291,7 @@ with stationary initialization and native observation times. It groups
 filtering and smoothing updates at exact modality/time nodes for fixed or
 learned responses when the noise prior has strictly positive support.
 Noise priors admitting zero retain scalar updates.
-MAP supports Identity, Gaussian, or integer-shape Gamma/DoubleGamma responses
+MAP supports Identity, Gaussian, or integer-shape Gamma/DoubleGamma/DilatedDoubleGamma responses
 and independent observation noise. Widths/scales, undershoot ratios, and
 lags may be learned; Gamma shapes remain fixed. Gaussian responses use
 a qualified rational approximation; Gamma tails are restored. A temporal
@@ -312,7 +312,7 @@ does not establish absolute physiological timing.
 Gaussian coefficients are marginalized exactly within that approximation.
 
 `response_quadrature_order` explicitly enables finite response-functional
-quadrature for Gamma, DoubleGamma, BatemanSCR (and Gaussian/Identity).
+quadrature for Gamma, DoubleGamma, DilatedDoubleGamma, BatemanSCR (and Gaussian/Identity).
 Orders 8..1024 are per integration panel. This path supports dense/grouped
 MAP and posterior sampling, including continuous shape estimation. The latent process
 remains continuous; response integrals and L2
@@ -411,7 +411,7 @@ Peak response delays relative to a reference modality.
 The same convention as `MultimodalSRM.timing_report`. Each retained
 parameter draw gives one peak delay per modality, so posterior fits
 report a mean, standard deviation and the draws; MAP gives one value.
-For Gamma, DoubleGamma and BatemanSCR the peak is far better
+For Gamma, DoubleGamma, DilatedDoubleGamma and BatemanSCR the peak is far better
 determined than the `lag` parameter that `relative_lag_draws`
 reports, which is their onset. `reference` names the modality shown
 at zero and only changes how delays are displayed. By default it is
@@ -519,7 +519,7 @@ draw / conditional draw / time / factor. All times and factors in a
 path are sampled jointly in that parameter draw's fitted reporting
 coordinates. No MAP search, MCMC or preprocessing is performed.
 
-Supports dense/grouped Identity/Gaussian and quadrature Gamma/DoubleGamma/BatemanSCR
+Supports dense/grouped Identity/Gaussian and quadrature Gamma/DoubleGamma/DilatedDoubleGamma/BatemanSCR
 posteriors with independent observation noise. `max_draws` balances retained draws
 across chains, as in `infer_latent`. `random_state` seeds NumPy's
 local generator; the model's sampling seed and state are unchanged.

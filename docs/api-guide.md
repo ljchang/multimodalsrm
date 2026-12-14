@@ -12,7 +12,7 @@ Start here when you know what you want to estimate but are unsure which argument
 | How is the common response represented? | `MultimodalSRM` or `BayesianMultimodalSRM` | A regularized latent grid, or a continuous latent GP |
 | How many common factors? | `features=K` | Dimension of the shared response, not an inferred count of biological processes |
 | What makes the latent response smooth? | R: `latent_timescale`; GP: `length_scale` | The correlation time of a derivative penalty, or the Matérn-3/2 prior timescale |
-| How does a modality respond to that signal? | `responses={name: Response(...)}` | Identity, Gaussian, Gamma, DoubleGamma, BatemanSCR, or a fixed sampled curve where supported |
+| How does a modality respond to that signal? | `responses={name: Response(...)}` | Identity, Gaussian, Gamma, DoubleGamma, DilatedDoubleGamma, BatemanSCR, or a fixed sampled curve where supported |
 | Which response parameters are learned? | `estimate`, `fixed`, `bounds` | Learn unfixed parameters within their bounds, or fix the entire response |
 | Who shares a response filter? | `Response.pooling` | Shared across people by default. R-MSRM can also estimate participant responses, partially pooled toward the group or separate; that needs enough data per participant to determine each response. GP requires `"shared"` |
 | Who shares the latent trajectory? | R: `latent_pooling` | Default `"shared"` is exact equality; extensions change the model |
@@ -114,7 +114,44 @@ priors = BayesianPriors(
 )
 ```
 
-Compare modalities on peak delay, not on the `lag` parameter. For Gaussian responses they coincide. For Gamma, DoubleGamma and BatemanSCR, `lag` is the onset and trades off against the shape parameters, while the peak is well determined; `peak_delay(kernel)` returns it. `BayesianMultimodalSRM.relative_lag_draws()` reports the raw lag parameter.
+Compare modalities on peak delay, not on the `lag` parameter. For Gaussian responses they coincide. For Gamma, DoubleGamma, DilatedDoubleGamma and BatemanSCR, `lag` is the onset and trades off against the shape parameters, while the peak can be better determined; `peak_delay(kernel)` returns it. `BayesianMultimodalSRM.relative_lag_draws()` reports the raw lag parameter.
+
+### Fitting a haemodynamic response
+
+Start with `Response.hrf()` for fMRI and a fixed reference on the same stimulus clock. This learns the onset (`lag`) and one time scale (`peak_scale`) for both the positive lobe and the undershoot. The gamma shapes are 6 and 16. The undershoot ratio is fixed at 1/6. To give the two lobes independent scales, use `DoubleGamma` instead.
+
+```python
+from multimodalsrm import Identity, Response
+from multimodalsrm.bayesian import BayesianPriors, Prior, hrf_priors, whittle_estimate
+
+responses = {"eeg": Response(Identity(), estimate=False), "fmri": Response.hrf()}
+filters = hrf_priors(responses)
+priors = BayesianPriors(noise=Prior.lognormal(0.0, 1.0), filters=filters)
+fit = whittle_estimate(
+    data,
+    features=1,
+    responses=responses,
+    priors=priors,
+    reference="eeg",
+    response_quadrature_order=32,
+    coupling="blocks",
+)
+print(fit.peak_delay["fmri"])
+```
+
+Use the same responses and priors for GP MAP. For quadrature, compare integration orders. The provisional defaults allow for variation in time to peak, with roughly 4–6.6 s as a guide for regional means and 2.7–6.2 s across individuals. These ranges motivate the choice of scale and onset. They are neither bounds on peak time nor a population calibration.
+
+| Parameter | Prior before truncation | Bounds |
+| --- | --- | --- |
+| `lag` | Normal, mean 0 s and SD 1 s | −3 to 3 s |
+| `peak_scale` | Lognormal, median 1 s and log SD 0.2 | 0.4 to 2.5 s |
+| `undershoot_ratio`, only with `free_ratio=True` | Lognormal, median 1/6 and log SD 0.5 | 0.001 to 0.6 |
+
+Override individual bounds with `Response.hrf(bounds={"lag": (-2, 2)})`. Change a prior before constructing `BayesianPriors`, for example `filters["fmri"]["lag"] = Prior.normal(0, 0.7)`. Add priors for any other learned families separately. On short runs a free ratio often stays close to its prior. Use `Response.hrf(free_ratio=True)` to check sensitivity when you have enough information about the tail. A bare `Response(DilatedDoubleGamma())` frees all three parameters under the ordinary kernel bounds.
+
+For R-MSRM, use `Response.hrf(r_prior=True)` to add the matching penalty or `Response.hrf(r_prior=True, pooling="partial", pooling_strength=4)` to allow participant differences. With partial pooling the prior applies to the group centre. To customize it, replace `prior` with a `KernelPrior` using `dataclasses.replace`. The default bounds allow a tail extending about 126 s. Check usable rows when dropping edges on short runs. The spectral estimator `estimate_responses` uses the shared response and bounds without a prior on its spectral objective.
+
+When the signals track one another, the relative time to peak can be well determined even when onset and scale trade off. Width intervals are uncalibrated. A narrow model interval alone cannot show that the modalities are coupled. Check the block test and held-out alignment separately. Its lag interval measures alignment in a frequency band and cannot establish the peak of an asymmetric response.
 
 ### Checking coupling across participants
 
@@ -376,7 +413,7 @@ Each estimated modality `m` has three `SpectralTiming` results relative to `resu
 | Quantity | Definition |
 | --- | --- |
 | `result.peak_delay[m]` | Time of the largest positive response minus the reference peak time, in timestamp units. For a causal kernel this can differ from the onset. |
-| `result.squared_width_difference[m]` | `d = spread(m)² − spread(reference)²`, in squared timestamp units. Spread is the standard deviation of time weighted by the absolute kernel on 8,193 equally spaced support points, zero for Identity. This also covers Gamma, DoubleGamma and BatemanSCR. For Gaussians it agrees with the width parameter up to support truncation and quadrature. |
+| `result.squared_width_difference[m]` | `d = spread(m)² − spread(reference)²`, in squared timestamp units. Spread is the standard deviation of time weighted by the absolute kernel on 8,193 equally spaced support points, zero for Identity. This also covers Gamma, DoubleGamma, DilatedDoubleGamma and BatemanSCR. For Gaussians it agrees with the width parameter up to support truncation and quadrature. |
 | `result.relative_width[m]` | `sign(d) * sqrt(abs(d))` in timestamp units. A negative value means the estimated response is narrower. |
 
 Each has a `value`, a `status` and a standard error `se` that defaults to NaN. Read the timing's status separately from `result.status`. In order of precedence, an unsettled final search gives `"not converged"`, a parameter of that modality in `result.at_bounds` gives `"at bound"`, and skipping the coupling test gives `"untested"`. With `coupling="blocks"` use the [delay checks](#evidence-for-a-fitted-delay). With legacy surrogates the p-value alone decides the remaining cases at 0.05. The summary brackets timing that has yet to be established.
@@ -497,7 +534,7 @@ Import `BayesianMultimodalSRM`, `BayesianPriors`, and `Prior` from `multimodalsr
 | `edge_observations="auto"` | `"include"` scores every observation in a run; `"exclude"` only those whose response support envelope lies inside it. `"auto"` includes for dense, grouped and state-space algebra and excludes for spectral algebra, where `"include"` is not supported. The resolved choice is `edge_observations_`. See [edge observations](#edge-observations-and-response-support). |
 | `max_observations=800` | Per-run size guard on what the backend factorizes: eligible scalars for dense and spectral algebra, exact modality/time nodes times factors for grouped algebra, and nodes for grouped state-space filtering. Run baselines, correlated noise and noise priors admitting zero keep the scalar count. Raising it permits a larger problem but does not guarantee feasible runtime. |
 | `covariance_tolerance=1e-7` | Error tolerance for supported analytic/response approximation checks. Does **not** certify response quadrature or spectral accuracy. |
-| `response_quadrature_order=None` | Explicit integer order 8–1024 per panel for dense/grouped structured response integrals. Needed for Gamma, DoubleGamma and BatemanSCR on those paths. Compare orders for numerical qualification. |
+| `response_quadrature_order=None` | Explicit integer order 8–1024 per panel for dense/grouped structured response integrals. Needed for Gamma, DoubleGamma, DilatedDoubleGamma and BatemanSCR on those paths. Compare orders for numerical qualification. |
 | `state_space_gaussian="auto"` | Also `"rational"` or `"laguerre"`; selects a Gaussian response approximation for state-space MAP. |
 | `spectral=None` | `SpectralConfig(rank=..., padding=...)` is required only for `linear_algebra="spectral"`. Padding is per side in timestamp units; rank/padding need joint accuracy checks. |
 | `run_baseline_sd=None` | Optional fixed per-modality Gaussian run-offset prior SDs. These are marginalized observation offsets, not private latent trajectories. Outside the full posterior workflow. |

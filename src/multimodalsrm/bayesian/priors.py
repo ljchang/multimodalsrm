@@ -5,6 +5,8 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 from scipy.stats import truncnorm
 
+from ..kernels import _HRF_SD, DilatedDoubleGamma
+
 
 @dataclass(frozen=True)
 class Prior:
@@ -150,4 +152,25 @@ def lag_priors(responses, *, sd=1.0):
         modality: {"lag": Prior.normal(response.initial_kernel().parameters["lag"], sd)}
         for modality, response in responses.items()
         if "lag" in response.free_parameters
+    }
+
+
+def hrf_priors(responses):
+    """Provisional filter priors for free DilatedDoubleGamma parameters.
+
+    Return the modality mapping for ``BayesianPriors(filters=...)``. Lag is
+    normal (0, 1 s). Scale and ratio are lognormal with medians 1 and 1/6
+    and log standard deviations 0.2 and 0.5. Response bounds truncate them.
+    """
+    kernel = DilatedDoubleGamma()
+    priors = {
+        name: Prior.lognormal(np.log(value), _HRF_SD[name])
+        if name in kernel.positive_parameters
+        else Prior.normal(value, _HRF_SD[name])
+        for name, value in kernel.parameters.items()
+    }
+    return {
+        modality: {p: priors[p] for p in response.free_parameters}
+        for modality, response in responses.items()
+        if type(response.kernel) is DilatedDoubleGamma and response.free_parameters
     }

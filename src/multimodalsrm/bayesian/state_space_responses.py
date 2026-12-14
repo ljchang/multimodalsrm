@@ -12,7 +12,7 @@ import numpy as np
 from scipy.linalg import expm, solve_sylvester
 from scipy.stats import gamma as gamma_distribution
 
-from ..kernels import BatemanSCR, DoubleGamma, Gamma, Gaussian, Identity
+from ..kernels import BatemanSCR, DilatedDoubleGamma, DoubleGamma, Gamma, Gaussian, Identity
 
 
 def _components(kernel):
@@ -20,7 +20,7 @@ def _components(kernel):
         return []
     if type(kernel) is Gamma:
         return [(kernel.shape, kernel.scale, 1.0)]
-    if type(kernel) is DoubleGamma:
+    if type(kernel) in (DoubleGamma, DilatedDoubleGamma):
         return [
             (kernel.peak_shape, kernel.peak_scale, 1.0),
             (
@@ -29,7 +29,9 @@ def _components(kernel):
                 -kernel.undershoot_ratio,
             ),
         ]
-    raise ValueError("state_space supports fixed Identity/Gamma/DoubleGamma responses")
+    raise ValueError(
+        "state_space supports fixed Identity/Gamma/DoubleGamma/DilatedDoubleGamma responses"
+    )
 
 
 @dataclass(frozen=True)

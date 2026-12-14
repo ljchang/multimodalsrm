@@ -5,11 +5,11 @@ reference estimator retains its original family restrictions.
 """
 
 from .._observation_preparation import NativeObservationPreparation
-from ..kernels import BatemanSCR, DoubleGamma, Gamma, Gaussian, Identity
+from ..kernels import BatemanSCR, DilatedDoubleGamma, DoubleGamma, Gamma, Gaussian, Identity
 
 
 class BayesianObservationAdapter(NativeObservationPreparation):
-    _response_types = (Identity, Gaussian, Gamma, DoubleGamma, BatemanSCR)
+    _response_types = (Identity, Gaussian, Gamma, DoubleGamma, DilatedDoubleGamma, BatemanSCR)
 
 
 def capacity_unit(linear_algebra, *, noise_prior=None, run_baseline_sd=None, noise_timescales=None):

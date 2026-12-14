@@ -30,6 +30,7 @@ Each panel shows the stated constructor. The Bateman panel shows the first 35 se
 | `Gaussian()` | `width=1.0`, `lag=0.0` | Symmetric bell, support `lag ± 6*width` | Smooth measurement response with a center lag; two-sided, generally noncausal |
 | `Gamma()` | `shape=3.0`, `scale=1.0`, `lag=0.0` | One-sided positive rise and decay; upper tail cut at survival probability $10^{-8}$ | A response whose peak occurs after onset |
 | `DoubleGamma()` | `peak_shape=6.0`, `peak_scale=1.0`, `undershoot_shape=16.0`, `undershoot_scale=1.0`, `undershoot_ratio=1/6`, `lag=0.0` | Positive gamma minus a later gamma; both tails cut at $10^{-8}$ | HRF-like shape with an undershoot, not an automatically validated HRF |
+| `DilatedDoubleGamma()` | `peak_scale=1.0`, `undershoot_ratio=1/6`, `lag=0.0` | Shapes 6 and 16 with a common scale and the same tail cutoff as DoubleGamma | [`Response.hrf()`](api-guide.md#fitting-a-haemodynamic-response) learns onset and scale, optionally the ratio |
 | `BatemanSCR()` | `rise=0.7`, `decay=3.0`, `lag=0.0` | Two exponential stages, 90 seconds after lag | Flexible SCR alternative; time constants can be learned where supported |
 | `SampledKernel(lags, values)` | Explicit increasing lags and matching finite nonzero values | Piecewise-linear interpolation, zero outside supplied support | A fixed externally specified response; not learned FIR estimation |
 
@@ -53,6 +54,7 @@ Write $s=u-\mathrm{lag}$ and let $g(s;\alpha,\beta)$ be the gamma density with s
 | Gaussian | $q(u)=\exp[-s^2/(2\,\mathrm{width}^2)]$ |
 | Gamma | $q(u)=g(s;\mathrm{shape},\mathrm{scale})$, zero for $s<0$ |
 | DoubleGamma | $q(u)=g(s;\alpha_p,\beta_p)-\rho g(s;\alpha_u,\beta_u)$ |
+| DilatedDoubleGamma | $q(u)=g(s;6,\beta)-\rho g(s;16,\beta)$ |
 | BatemanSCR | $q(u)\propto(e^{-s/\mathrm{decay}}-e^{-s/\mathrm{rise}})/(\mathrm{decay}-\mathrm{rise})$ for $s\geq0$ |
 
 For equal Bateman constants $\tau$, the last expression has the limit $s e^{-s/\tau}/\tau^2$; the implementation supports that limit. Exchanging `rise` and `decay` gives the same curve, so separated bounds are needed if those labels should be identifiable.
@@ -113,7 +115,7 @@ print(lag_only.free_parameters)  # ('lag',)
 | --- | --- | --- | --- |
 | Identity | Yes | Analytic | Yes |
 | Gaussian | Yes | Analytic approximation with tail check; explicit quadrature also available | Rational/Laguerre approximation with error check |
-| Gamma / DoubleGamma | Yes | Explicit `response_quadrature_order` | Fixed integer shapes; supported scales, lag and ratio may be learned |
+| Gamma / DoubleGamma / DilatedDoubleGamma | Yes | Explicit `response_quadrature_order` | Fixed integer shapes; supported scales, lag and ratio may be learned |
 | BatemanSCR | Yes | Explicit quadrature | Rise, decay and lag may be learned; restored-tail check |
 | SampledKernel | Fixed curve | Unsupported | Unsupported |
 

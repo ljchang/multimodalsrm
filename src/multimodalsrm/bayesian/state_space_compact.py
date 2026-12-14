@@ -87,7 +87,7 @@ class CompactResponseStateSpace(ParametricResponseStateSpace):
                 if type(kernel) is Gamma
                 else [
                     ("gamma", "peak_scale", int(kernel.peak_shape)),
-                    ("gamma", "undershoot_scale", int(kernel.undershoot_shape)),
+                    ("gamma", kernel.undershoot_scale_parameter, int(kernel.undershoot_shape)),
                 ]
             )
             positions = []

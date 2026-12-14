@@ -68,15 +68,8 @@ def kernel_penalty(kernels, responses, scale=None):
                 prior = response.lag_prior
                 total += factor * 0.5 * ((k.parameters["lag"] - prior.mean) / prior.sd) ** 2
             if response.prior is not None:
-                prior = response.prior
-                ref = (
-                    prior.reference.parameters
-                    if hasattr(prior.reference, "parameters")
-                    else prior.reference
-                )
-                for p, v in ref.items():
-                    c = np.log(v) if p in k.positive_parameters else v
-                    total += factor * 0.5 * prior.strength * (k.to_coordinates()[p] - c) ** 2
+                for p, c, strength in response.prior._terms(k):
+                    total += factor * 0.5 * strength * (k.to_coordinates()[p] - c) ** 2
     return float(total)
 
 
@@ -113,15 +106,8 @@ def _kernel_penalty_gradient(kernels, responses, scale=None):
                 prior = response.lag_prior
                 gradients[s, m, "lag"] += factor * (target["lag"] - prior.mean) / prior.sd**2
             if response.prior is not None:
-                prior = response.prior
-                ref = (
-                    prior.reference.parameters
-                    if hasattr(prior.reference, "parameters")
-                    else prior.reference
-                )
-                for p, value in ref.items():
-                    c = np.log(value) if p in kernels[s][m].positive_parameters else value
-                    gradients[s, m, p] += factor * prior.strength * (target[p] - c)
+                for p, c, strength in response.prior._terms(kernels[s][m]):
+                    gradients[s, m, p] += factor * strength * (target[p] - c)
     return gradients
 
 
