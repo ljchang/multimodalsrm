@@ -461,6 +461,215 @@ their prior, not from the kernel's own lag, so a scanned lag only takes
 effect once the prior and the bounds are centred on it. Returns
 `{modality: {"lag": Prior}}` for every response with a free lag, ready
 to merge into `BayesianPriors(filters=...)` beside any shape priors.
+## evaluate_coupling
+
+`from multimodalsrm import evaluate_coupling` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/coupling.py#L606)
+
+```python
+evaluate_coupling(data, reference, target, *, rank=1, seed=0, reverse_control=False)
+```
+
+Test for a consistent lagged relation between two modalities in different people.
+
+Supply the usual participant, run and modality mappings of `TimeSeries`,
+with times in seconds. Both named modalities must share a roster of at
+least four people across runs. Use stable participant IDs. They are
+ordered by type and representation, so roster order does not affect the
+result. Run order follows the first ID in that ordering. Clocks must be regular and
+shared within each modality and run. Rates and start times may differ
+between modalities. A gap in any feature excludes that participant for
+the block in that modality.
+
+Each balanced split assigns different people to reference and target.
+Swapping their roles gives a second split. Use all balanced splits for
+up to eight people and 32 fixed complementary pairs otherwise. Retain
+a pair if each orientation has at least six blocks with two complete
+people on each side. Learn separate principal directions in each arm
+and average squared cross-covariances across splits at each lag.
+
+Choose `rank` (1 to 3 principal directions per modality) in advance.
+The test searches delays from −6 to 6 seconds and flips whole blocks or
+reflected block pairs together across all directions, frequencies and
+splits. Under the null, each unit must allow an independent fair sign
+flip jointly across splits given the masks. A person's two modalities
+never enter the same split, but dependence across splits can remain.
+Through 12 units the test enumerates signs. Otherwise it uses 999 random
+draws plus the observed statistic. The nonnegative integer `seed` also
+controls the delay interval. It never changes the participant splits.
+
+Set `reverse_control=True` for an intentional within-run reversal. This
+requires at least six reflected groups and suppresses effect and timing.
+Automatic screens withhold the test for strong common tones but can miss
+them, and they do not detect repeated synchronised artefacts.
+
+Returns a `CouplingResult` with a p-value or the reason the test is
+unavailable. This diagnostic runs independently of either response estimator.
+## CouplingResult
+
+`from multimodalsrm import CouplingResult` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/coupling.py#L16)
+
+```python
+CouplingResult(
+    reference,
+    target,
+    rank,
+    seed,
+    status="unavailable",
+    reason=None,
+    participants=dict(),
+    clocks=dict(),
+    windows=list(),
+    dropped=dict(),
+    group=None,
+    units=0,
+    patterns=0,
+    line=None,
+    coincident=False,
+    p=None,
+    lag_profile=(),
+    r=None,
+    r_ci=None,
+    ntrain=0,
+    nscore=0,
+    train_lag=None,
+    effect_reason=None,
+    lag=None,
+    lag_ci=None,
+    timing_reason=None,
+    support=dict(),
+    support_reason=None,
+    block_counts=dict(),
+    support_blocks=dict(),
+    splits=(),
+    block_splits=dict(),
+)
+```
+
+
+| Field | Type | Default |
+| --- | --- | --- |
+| `reference` | `str` | `required` |
+| `target` | `str` | `required` |
+| `rank` | `int` | `required` |
+| `seed` | `int` | `required` |
+| `status` | `str` | `"unavailable"` |
+| `reason` | `str &#124; None` | `None` |
+| `participants` | `dict` | `dict() (new per instance)` |
+| `clocks` | `dict` | `dict() (new per instance)` |
+| `windows` | `list` | `list() (new per instance)` |
+| `dropped` | `dict` | `dict() (new per instance)` |
+| `group` | `str &#124; None` | `None` |
+| `units` | `int` | `0` |
+| `patterns` | `int` | `0` |
+| `line` | `float &#124; None` | `None` |
+| `coincident` | `bool` | `False` |
+| `p` | `float &#124; None` | `None` |
+| `lag_profile` | `tuple` | `()` |
+| `r` | `float &#124; None` | `None` |
+| `r_ci` | `tuple &#124; None` | `None` |
+| `ntrain` | `int` | `0` |
+| `nscore` | `int` | `0` |
+| `train_lag` | `float &#124; None` | `None` |
+| `effect_reason` | `str &#124; None` | `None` |
+| `lag` | `float &#124; None` | `None` |
+| `lag_ci` | `tuple &#124; None` | `None` |
+| `timing_reason` | `str &#124; None` | `None` |
+| `support` | `dict` | `dict() (new per instance)` |
+| `support_reason` | `str &#124; None` | `None` |
+| `block_counts` | `dict` | `dict() (new per instance)` |
+| `support_blocks` | `dict` | `dict() (new per instance)` |
+| `splits` | `tuple` | `()` |
+| `block_splits` | `dict` | `dict() (new per instance)` |
+
+Evidence for coupling of the target to the reference across different people.
+
+A tested result gives the sign-test probability `p`, the maximum `test_stat`
+and the mean squared cross-covariance across splits, `lag_profile`,
+on `lag_grid` (seconds).
+Otherwise `status` is "unavailable" and `reason` explains why. Missing
+estimates and their intervals are None.
+
+`r` is the mean signed cosine on later blocks using split-specific
+directions and a common `train_lag` learned on the first `ntrain` blocks.
+One block separates training from the `nscore` scored blocks. Scores
+are averaged over splits within each block before computing the
+approximate 95% interval `r_ci` for these people. `r2` and `r2_ci` square the score and
+its interval. `lag` and `lag_ci` give a separate full-data delay and
+approximate 95% interval. Positive means the target comes later.
+`support` maps each modality to (mean, lower, upper) for agreement
+between two subgroups on held-out blocks. `timing_eligible` records
+whether the data checks passed. It does not establish a fitted timing.
+
+`participants` gives the full roster for each modality. Each entry of
+`splits` gives the two disjoint tuples of IDs in reference and target
+order. `clocks[run][modality]` records rate in Hz, start in seconds,
+sample count and rows with any gap. For every proposed block, including
+dropped ones, `block_counts[run, index]` counts complete participants
+per modality across the roster and `block_splits[run, index]` counts
+usable assignments. `support_blocks` counts scored blocks with subgroup
+agreement available per modality when checking timing.
+`windows` lists (run, original block index, start, duration, frequencies
+in Hz) for retained blocks. `dropped` counts losses by cause. `units`
+counts independently signed groups and `patterns` includes the observation.
+`line` is the largest single-bin power fraction and `coincident` flags
+strong lines at the same frequency in both modalities.
+
+### CouplingResult.subjects
+
+`CouplingResult.subjects` (property)
+
+Participant counts in reference and target order.
+
+### CouplingResult.blocks
+
+`CouplingResult.blocks` (property)
+
+Number of retained blocks.
+
+### CouplingResult.proposed
+
+`CouplingResult.proposed` (property)
+
+Number of blocks before dropping gaps and short blocks.
+
+### CouplingResult.frequencies
+
+`CouplingResult.frequencies` (property)
+
+Distinct frequencies retained across runs, in Hz.
+
+### CouplingResult.lag_grid
+
+`CouplingResult.lag_grid` (property)
+
+Delays at which the lag profile was evaluated, in seconds.
+
+### CouplingResult.test_stat
+
+`CouplingResult.test_stat` (property)
+
+### CouplingResult.r2
+
+`CouplingResult.r2` (property)
+
+### CouplingResult.r2_ci
+
+`CouplingResult.r2_ci` (property)
+
+### CouplingResult.timing_eligible
+
+`CouplingResult.timing_eligible` (property)
+
+Both subgroup checks passed after detection, delay and held-out effect checks.
+
+### CouplingResult.summary
+
+```python
+CouplingResult.summary()
+```
+
+Show the test, held-out effect, delay and limits on interpretation.
+
 ## estimate_responses
 
 `from multimodalsrm import estimate_responses` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/spectral.py#L668)

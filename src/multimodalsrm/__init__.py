@@ -2,6 +2,7 @@
 
 from ._version import __version__
 from .alignment import temporal_isc, time_segment_matching
+from .coupling import CouplingResult, evaluate_coupling
 from .data import TimeSeries
 from .estimator import MultimodalSRM
 from .inspection import KernelEstimate
@@ -51,6 +52,8 @@ __all__ = [
     "scan_lags",
     "LagScan",
     "peak_delay",
+    "evaluate_coupling",
+    "CouplingResult",
     "estimate_responses",
     "SpectralResponses",
     "SpectralTiming",

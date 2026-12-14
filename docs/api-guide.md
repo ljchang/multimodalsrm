@@ -93,6 +93,7 @@ For **shared response timing in R-MSRM**, choose a fixed reference, [estimate re
 | --- | --- |
 | `scan_lags(data)` | Estimates relative delays from the observations before any fit, by lagged canonical correlation between every pair of modalities. Returns a `LagScan` with one delay per modality, pairwise delays, and `notes` explaining when it is unreliable (no lag stands out, pairwise delays do not add up, best lag at the scan limit). It costs a small fraction of one fit. |
 | `LagScan.seed_responses(responses, margin=2.0)` | Returns responses whose free lags start at the scanned delays, with bounds of that lag ± `margin`. `MultimodalSRM(lag_init="scan")` does both steps at fit time. |
+| `evaluate_coupling(data, reference, target)` | Tests whether two modalities show a consistent lagged relation across different people. See [checking coupling](#checking-coupling-across-participants). |
 | `estimate_responses(model, data)` | Estimates shared response kernels relative to a fixed reference modality in the frequency domain and can test whether any timing relation is detectable. See [below](#estimating-shared-responses-in-the-frequency-domain). |
 | `model.timing_report(reference=None)` | Reports fitted **peak delays**, pairwise differences, the clock origin that was subtracted, and lags resting at a bound. `reference` names the modality shown at zero. It only changes how delays are displayed: the fit and the pairwise differences are the same for every choice. By default it is the first modality whose lag is not estimated, or the first modality in `responses` when every lag is estimated. Available on both estimators with the same convention. |
 | `model.factor_report()` | R-MSRM only. For each factor, the share of each modality's variance that the factor's fitted signal explains (`explained_variance`), its split across modalities (`modality_share`), and the same values per participant. `specificity` gives the largest and smallest share a modality can take under any rotation of the factors: `most` near 1 with `least` near 0 means the fit holds both a factor specific to that modality and one absent from it. Loading sizes are not comparable across modalities with different responses; these values are. Descriptive of the training fit, not held-out prediction. |
@@ -114,6 +115,72 @@ priors = BayesianPriors(
 ```
 
 Compare modalities on peak delay, not on the `lag` parameter. For Gaussian responses they coincide. For Gamma, DoubleGamma and BatemanSCR, `lag` is the onset and trades off against the shape parameters, while the peak is well determined; `peak_delay(kernel)` returns it. `BayesianMultimodalSRM.relative_lag_draws()` reports the raw lag parameter.
+
+### Checking coupling across participants
+
+People can agree closely in their ratings and also move their faces alike without the two signals tracking one another. Before interpreting a delay, you can ask whether the face signal in one group of people tracks the ratings in another group.
+
+```python
+from multimodalsrm import evaluate_coupling
+
+check = evaluate_coupling(training, "face", "rating", rank=2, seed=0)
+print(check.summary())
+```
+
+This [standalone diagnostic](api/responses.md#evaluate_coupling) runs on the observations. It leaves the fits, coupling tests and timing statuses of both estimators unchanged. Use it on the training fold if the result will guide your analysis.
+
+**Choose the pair and rank in advance.** Use at least four people, with both modalities and the same roster in every run. Use `rank=1` (the default), 2 or 3 principal directions per modality. A strong signal confined to one modality can occupy the first direction and hide coupling in another.
+
+**How people contribute.** Each split uses faces from one group and ratings from a disjoint group. The groups then swap roles. With up to eight people the diagnostic uses every balanced split. With more people it uses 32 balanced partitions in both directions, giving 64 splits. Each person supplies both modalities over the set of splits. The diagnostic learns directions separately in each group, so people can have different feature loadings. No one supplies both sides of a comparison.
+
+Reordering the roster gives the same result. Use stable IDs and the same run order for everyone. The diagnostic sorts IDs by type and representation and uses the first such person's run order. The larger-roster partitions are fixed from this ordering, independently of the data and of `seed`. **Renaming people can change the partitions.** Keep the original IDs throughout the analysis.
+
+**What the test asks.** The null is that there is no consistent signed relation at a common lag in the tested band. Two signals can have loud stretches at the same times. Given the masks, each block or block pair must allow an independent fair sign flip **jointly across all splits**. Zero average correlation alone does not guarantee this symmetry. Splitting removes direct comparisons of a person's two recordings, but correlated private noise can still create dependence across splits.
+
+Use timestamps in seconds, with the true start offsets. Each modality needs one regular clock per run. The two clocks may differ. The diagnostic divides the common duration of each run into equal blocks, aiming for at least 30 s and 16 samples on the slower clock. Frequencies run from two cycles per block up to the smaller of 1/6 Hz and 80% of the slower Nyquist frequency.
+
+**Gaps.** Keep the timestamps and mark missing samples in the `TimeSeries` mask. A gap in any feature leaves that person out of that block in the affected modality. A split contributes to a block with **at least two complete people on each side**. Each orientation of a partition needs at least six such blocks. If either falls short, both are left out. Blocks without a contributing split are dropped. Avoid interpreting the test if gaps depend on the sign of a response or on how well the modalities agree.
+
+Within each block the diagnostic removes a linear trend and tapers the data. It scales the available Fourier coefficients together to unit norm within each side of each split. Each person's features keep their own columns in the principal component analysis. An absent person's columns are zero for that block. People observed more often have more opportunities to influence the directions.
+
+The diagnostic averages squared cross-covariances over splits **at each delay**, then searches for the peak from −6 to 6 s. It repeats that search using the same target signs across all splits, directions and frequencies. Flipping a block preserves the masks, norms and principal directions. Where possible, blocks at equal distances from opposite ends of a run flip together. With at least six such groups it uses those groups, otherwise individual blocks. Through 12 sign units it enumerates all distinct patterns up to an overall sign. With more units it uses 999 random patterns plus the observation. More splits do not increase the number of independent signs.
+
+| Read from `check` | Interpretation |
+| --- | --- |
+| `p`, `lag_grid`, `lag_profile` | One p-value for the whole search. The profile shows the average strength of alignment at each delay. It can have competing peaks. |
+| `r`, `r_ci` | Mean signed cosine and approximate 95% interval on later blocks. Early blocks determine one common delay and a pair of directions per split. One block is skipped. Scores are averaged across splits within each later block, then over blocks. |
+| `lag`, `lag_ci` | Delay from the full profile, in seconds, with an approximate 95% interval from perturbing each block's contributions together across splits. Positive means ratings later than faces in the example. Zero delay is possible even with strong coupling. |
+| `support`, `support_blocks`, `timing_eligible` | With a delay and a positive lower bound for the held-out effect, the diagnostic compares two fixed subgroups within each side of each split. Eligibility requires a positive lower bound for average subgroup agreement in **each** modality. |
+| `participants`, `splits`, `clocks` | The full roster, assignments of people to groups, sampling rates and offsets. |
+| `block_counts`, `block_splits`, `windows`, `dropped` | For example, `check.block_counts["movie", 0]` counts complete people across the roster in each modality, reference first. `check.block_splits["movie", 0]` gives the number of contributing splits. The windows list retained blocks and frequencies. |
+
+The score can be negative. Squaring it does not tell you how much of either modality's signal comes from a common drive. Even with perfectly measured group signals, a single common drive and independent within-modality signals, two modalities identify only the **product** of their common-drive variance shares at a frequency.
+
+**When to withhold a result.** If `status == "unavailable"`, read `reason`. There is no p-value with incompatible rosters or clocks, no usable partition, insufficient in-band variation or rank, or strong persistent spectral lines. A delay needs at least eight blocks, `p <= 0.05` and an interval no wider than 6 s that stays off the search limits.
+
+The held-out effect needs seven blocks in all. Splits share the same training and scoring periods. Each contributing split needs two training blocks. A later block needs two people seen during training on each side of a contributing split. At least four later blocks must be scorable. Within each group, alternating people form fixed subgroups. Each modality needs at least four scored blocks with subgroup agreement available. See `effect_reason`, `timing_reason` and `support_reason`.
+
+The intervals describe variation across blocks for these people and fitted directions. They do not capture uncertainty from recruiting different people. Treat them cautiously with few blocks, changing groups or dependence between blocks. A single pair can drive detection. The subgroup checks help, but even a passing result does not guarantee that the effect is widespread.
+
+Sustained common tones, repeated synchronised artefacts and time-reversed replays can produce small p-values. The automatic checks miss some of these and can also withhold short, high-dimensional recordings. Mask an unresolved artefact before testing. For an intentional within-run reversal, `reverse_control=True` requires six reflected groups and suppresses the effect and delay. Weak coupling can go undetected. Check the clocks and whether one delay makes sense across factors. **This test cannot establish a response width.**
+
+**Synthetic checks.** We compared the joint test against one alternating split on the same recordings. We used 8, 12, 22 or 27 people and runs of 300, 504 or 600 s, with 800 null and 500 coupled datasets per combination and design. Rates below use available tests at 5%, pooled over those 12 combinations. Intervals are 95% Wilson intervals. The coupled designs use a correlation of 0.55 between drives before filtering and a 2.5 s delay.
+
+| Design | Joint rejections / available | Joint rate | Single split rate |
+| --- | ---: | ---: | ---: |
+| Independent signals | 466 / 9,489 | 4.9% [4.5, 5.4] | 4.9% |
+| Common bursts in signal and noise | 465 / 9,566 | 4.9% [4.4, 5.3] | 4.9% |
+| Two factors confined to each modality | 424 / 9,042 | 4.7% [4.3, 5.1] | 4.7% |
+| Only private noise, correlation 0.95 within person | 502 / 8,997 | 5.6% [5.1, 6.1] | 4.9% |
+| Coupled, one factor | 5,244 / 5,800 | 90.4% [89.6, 91.1] | 86.0% |
+| Same coupling with a random 10–30% gap per person | 5,048 / 5,810 | 86.9% [86.0, 87.7] | 79.5% |
+| Two coupled factors, 10 Hz and TR 2.1 s | 5,612 / 5,716 | 98.2% [97.8, 98.5] | 96.6% |
+
+Reordering participants left all 1,440 checked results unchanged. With very strong correlated private noise, rejection was a little high and the screen for spectral lines withheld more tests. Across the null designs the held-out effect interval excluded zero in 4.6–5.9% of available cases. For one coupled factor, 2,749 of 6,000 recordings returned a delay interval and 2,674 included the true 2.5 s. With zero delay, 2,891 of 2,920 returned intervals included zero.
+
+**Weak signals need particular care.** In a separate check with 27 people, 504 s at 1 Hz, 19 and 16 features and two weak factors, the earlier single-split decision changed across five roster orders in 158 of 794 fully testable null datasets. The joint result was unchanged by reordering. Renaming IDs changed the decision in 24 of 795 null datasets. With random gaps and a true delay of 2.5 s, the joint test detected 232 of 1,485 available coupled datasets. Only 119 of 1,500 returned a delay interval, 85 included the true delay and none passed all timing checks. Treat a delay without supporting evidence as exploratory.
+
+Earlier single-split checks also found that erasing a 0.78 s clock offset reduced coverage to 118 of 326 returned intervals despite detection on all 450 datasets. In an independently written check (12 people, 600 s, 1 Hz against a 2.1 s sampling interval, a strong signal confined to each modality and autocorrelated private noise, about 400 datasets per design), the joint test rejected 23 of 398 uncoupled datasets and 25 of 400 with a common loudness envelope. It detected 312 of 400 coupled ones (233 of 399 with the envelope) and released a delay interval for 119 of those 312, of which 114 contained the true delay. One alternating split had rejected 17 and 14, and detected 200 and 140. These simulations do not establish calibration on real recordings.
 
 ### Model-based standard errors for GP lags
 
