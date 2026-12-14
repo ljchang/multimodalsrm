@@ -228,7 +228,7 @@ Independently transform this participant on new stimulus runs.
 
 ## WhittleResult
 
-`from multimodalsrm.bayesian import WhittleResult` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L282)
+`from multimodalsrm.bayesian import WhittleResult` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L290)
 
 ```python
 WhittleResult(
@@ -311,7 +311,7 @@ noise : dict
 loadings : ndarray
     One row per entry of `keys` (participant, modality, feature).
 nonfinite : int
-    Objective evaluations that were not finite and were rejected.
+    Evaluations rejected for non-finite values or sign-anchor underflow.
 search : dict
     How the search ended: `stop` (`"converged"`, `"budget"`, `"line search"`
     or `"non-finite"`), the largest `gradient` entry in the search coordinates,
@@ -319,9 +319,12 @@ search : dict
     entry at most `max(0.001, 1e-6 * abs(objective))`), and the number of
     `unsettled` runs among the scans and releases. A small objective decrease
     can give `stop="converged"` even when the gradient is still large.
-    For one factor, `anchor_restarts` counts extra releases in the main
-    search. An anchor at or below 0.01% of its starting magnitude after
-    the retries also gives `settled=False`.
+    For one factor, `anchor_restarts` and `relative_restarts` count
+    extra releases for the positive anchor and relative signs in the main
+    search. `relative_updates` lists the modalities whose reversal starts
+    improved the fit, in order. An anchor at or below 0.01% of its starting
+    magnitude after the retries or a failed final sign check also gives
+    `settled=False`.
 notes : list of str
     Conditions that limit how far the estimate can be trusted.
 
@@ -333,7 +336,7 @@ WhittleResult.summary()
 
 ## Timing
 
-`from multimodalsrm.bayesian import Timing` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L249)
+`from multimodalsrm.bayesian import Timing` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L257)
 
 ```python
 Timing(value, se, status="untested", se_bootstrap=None)
