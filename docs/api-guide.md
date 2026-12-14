@@ -509,6 +509,65 @@ intervals and the curvature check.
 produce stronger intersubject correlation than a partly shared neural
 signal. Agreement across models does not establish a neural delay.
 
+#### Timing with many weak parcels
+
+With only a few minutes per person, fitting a separate loading for each
+parcel can reward a response that fits accidental correlations. Adding
+people adds more loadings too. If the main question is **peak timing** and
+one strong direction in the fast recording is plausible, try the experimental
+conditional fit alongside the full model.
+
+```python
+from multimodalsrm import Identity, Response
+from multimodalsrm.bayesian import BayesianPriors, Prior, hrf_priors
+from multimodalsrm.gp_align import GPAlign
+
+responses = {"eeg": Response(Identity(), estimate=False), "fmri": Response.hrf()}
+model = GPAlign(
+    data,
+    features=1,
+    responses=responses,
+    reference="eeg",
+    priors=BayesianPriors(noise=Prior.lognormal(0, 1), filters=hrf_priors(responses)),
+    latent="individual",
+    noise="diag_ou",
+    length_scale=1.5,
+)
+result = model.fit_conditional(robust=True)
+print(result.peak_delay, result.peak_delay.interval(0.95))
+```
+
+Use a single complete run with matching participant clocks and at least two
+channels per view. Each view needs the same channel count across people.
+The slow sampling interval must be a whole multiple of the fast one. Use
+a fixed Identity reference and free only onset and common scale in the HRF.
+
+The regression takes each person's first fast principal component and
+filters it using the GP length scale and a noise spectrum estimated from
+the other components. It estimates first-order autocorrelation per person
+and view, filters the predictor through each candidate response and
+normalizes it after whitening. It integrates over independent Gaussian
+parcel loadings with one variance learned from the data. No common map
+is required. Only the response priors enter this fit. It returns timing
+and a kernel, without latent paths or a synchrony estimate.
+
+`loading_weight` is the fraction of an unregularized parcel coefficient
+retained after shrinkage. At zero the result has no kernel or delay.
+**A positive weight provides no test of coupling.** In simulations with
+independent modalities, 1,575 of 1,920 fits still returned a finite peak.
+Interior estimates remain `"untested"`. Check that the fast component is
+reproducible and examine motion and other shared artefacts before
+interpreting any delay.
+
+Both interval choices condition on the estimated predictor and noise.
+For 22 simulated participants with a single weak drive, 10 or 30 fast
+channels at 10 Hz and 400 parcels every 2.1 s, peak RMSE was 0.59 s
+over 258 s and 0.25 s over 600 s. Participant intervals covered the
+true peak in 224/240 and 228/240 fits respectively. The corresponding
+curvature intervals covered in 210/240 and 221/240. These results assume
+the right response family and independent sensor noise across channels.
+Neither interval accounts for bias when another source drives both views.
+
 
 ### Estimating shared responses in the frequency domain
 

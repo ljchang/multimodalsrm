@@ -5,6 +5,7 @@ from functools import cached_property
 
 import numpy as np
 
+from ._conditional_timing import ConditionalTiming, _conditional_timing
 from .bayesian._backend import runtime
 from .bayesian.fitting import initial_points
 from .bayesian.whittle import Timing, _interior, _WhittleFit
@@ -174,7 +175,7 @@ class GPAlign(_WhittleFit):
         if latent not in ("individual", "joint", "shared"):
             raise ValueError("latent must be 'individual', 'joint' or 'shared'")
         self.latent = latent
-        self._validate(data, responses)
+        self._data = self._validate(data, responses)
         self._setup(data, features, responses, priors, noise, length_scale, reference, 16, latent)
 
     @staticmethod
@@ -197,6 +198,28 @@ class GPAlign(_WhittleFit):
                     raise ValueError(
                         "GPAlign requires complete observations without missing samples"
                     )
+        return data
+
+    def fit_conditional(self, data=None, *, robust=False) -> ConditionalTiming:
+        """Estimate haemodynamic timing conditional on the fast reference.
+
+        Experimental alternative for many weak target channels. Requires one
+        run, one individual factor, a multichannel Identity reference and
+        Response.hrf() with fixed ratio. Uses the filter priors and GP length
+        scale, estimates sensor spectra and integrates out the target maps.
+        This regression does not estimate synchrony or test coupling.
+
+        Return a kernel, peak_delay (a Timing) and loading_weight. With
+        robust=True use participant scores and a t interval. Both intervals
+        condition on the estimated reference and noise model.
+        """
+        if data is None:
+            data = self._data
+        else:
+            data = self._validate(data, self.problem.responses)
+            if data.keys() != self._data.keys():
+                raise ValueError("expected the original participants")
+        return _conditional_timing(self, data, robust)
 
     def _loading_groups(self):
         """Rows whose factors share one rotation."""

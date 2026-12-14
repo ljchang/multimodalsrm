@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Experimental `GPAlign.fit_conditional()` estimates haemodynamic timing
+  from a fast reference and many weak target channels. It integrates over
+  participant-specific target loadings and leaves coupling untested.
+
 - Experimental `GPAlign` and `gp_align` in `multimodalsrm.gp_align` fit
   simultaneous recordings with shared, individual or joint drives.
   Results include conditional timing intervals, component time courses,
