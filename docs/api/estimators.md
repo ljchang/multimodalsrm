@@ -596,7 +596,7 @@ target. Existing MAP `transform` remains a fixed-parameter operation.
 
 ## whittle_estimate
 
-`from multimodalsrm.bayesian import whittle_estimate` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L1360)
+`from multimodalsrm.bayesian import whittle_estimate` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L1366)
 
 ```python
 whittle_estimate(
@@ -717,7 +717,11 @@ coupling : {None, "blocks"}
     and seed 0. For Gaussian or identity responses an interior, settled
     peak delay needs p <= 0.05, a positive held-out effect interval,
     within-modality support and agreement with the diagnostic's delay
-    interval inside ±6 s. Widths remain conditional. By default no
+    interval inside ±6 s. Asymmetric responses can be "timing compatible"
+    when predicted block alignment agrees, without establishing the peak.
+    Double gammas contribute 5 s to the planned window centre, target
+    minus reference. Slow clocks use shorter blocks and local line checks.
+    Widths remain conditional. By default no
     test runs. Choose either blocks or positive `surrogates`.
 surrogates : int
     Phase-randomised surrogates per estimated modality for the legacy

@@ -723,7 +723,11 @@ def estimate_responses(
     reference with times in seconds, rank ``min(3, model.features)`` and seed 0.
     For Gaussian or identity responses an interior, settled peak delay needs
     p <= 0.05, a positive held-out effect interval, within-modality support
-    and agreement with the diagnostic's delay interval inside ±6 s. Widths
+    and agreement with the diagnostic's delay interval inside ±6 s.
+    For asymmetric responses ``"timing compatible"`` compares predicted
+    block alignment with that interval, without establishing the peak.
+    Double gammas contribute 5 s to the planned window centre, target
+    minus reference. Slow clocks use shorter blocks and local line checks. Widths
     cannot be established by this test. Alternatively, ``surrogates`` requests
     the legacy phase-randomization test (at least 19 to reach p = 0.05).
     By default neither test runs.
@@ -889,7 +893,7 @@ def _fit_responses(
     coupling = None
     coupling_results = {}
     if blocks:
-        coupling_results = _block_results(data, reference, estimated, model.features)
+        coupling_results = _block_results(data, reference, estimated, model.features, kernels)
         status = "tested"
     elif surrogates:
         # Tested on the first round, whose loadings were fitted under the starting responses.

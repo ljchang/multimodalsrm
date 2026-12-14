@@ -90,6 +90,8 @@ def main():
     )
     print(result.summary())
     delay, width = result.peak_delay["slow"], result.relative_width["slow"]
+    # The Gaussian delay can be established. An asymmetric response would
+    # be checked for compatible alignment and its peak would stay conditional.
     low, high = delay.interval(0.90)
     print(f"Peak delay {delay.value:.2f} s, 90% interval {low:.2f} to {high:.2f} (true -1.50)")
     print(f"Relative width {width.value:.2f} s (true 2.20), {width.status}")

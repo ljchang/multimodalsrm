@@ -8,9 +8,7 @@ from scipy.linalg import eigh
 from scipy.special import stdtrit
 
 from .data import normalize_data
-from .kernels import Gaussian, Identity
-
-_LAGS = np.arange(-6, 6.01, 0.25)
+from .kernels import DilatedDoubleGamma, DoubleGamma, Gaussian, Identity
 
 
 @dataclass
@@ -46,7 +44,11 @@ class CouplingResult:
     in Hz) for retained blocks. ``dropped`` counts losses by cause. ``units``
     counts independently signed groups and ``patterns`` includes the observation.
     ``line`` is the largest single-bin power fraction and ``coincident`` flags
-    strong lines at the same frequency in both modalities.
+    strong lines at the same frequency in both modalities. ``line_screen``
+    identifies the rule used. The lag grid is centred on ``lag_center``.
+    For eligible asymmetric pairs the estimators also supply a normalized
+    ``predicted_profile`` and its interior maximum ``predicted_lag``, in seconds.
+    These describe expected block alignment, not a kernel peak time.
     """
 
     reference: str
@@ -81,6 +83,16 @@ class CouplingResult:
     support_blocks: dict = field(default_factory=dict)
     splits: tuple = ()
     block_splits: dict = field(default_factory=dict)
+    lag_center: float = 0.0
+    lag_half_width: float = 6.0
+    block_seconds: float | None = None
+    line_screen: str = "power"
+    predicted_profile: tuple = ()
+    predicted_lag: float | None = None
+
+    @property
+    def _offsets(self):
+        return np.arange(-self.lag_half_width, self.lag_half_width + 0.01, 0.25)
 
     @property
     def subjects(self):
@@ -105,7 +117,7 @@ class CouplingResult:
     @property
     def lag_grid(self):
         """Delays at which the lag profile was evaluated, in seconds."""
-        return tuple(_LAGS) if self.lag_profile else ()
+        return tuple(self.lag_center + self._offsets) if self.lag_profile else ()
 
     @property
     def test_stat(self):
@@ -129,9 +141,12 @@ class CouplingResult:
 
     def summary(self):
         """Show the test, held-out effect, delay and limits on interpretation."""
+        limits = f"{self.lag_center - self.lag_half_width:g} to {self.lag_center + self.lag_half_width:g}".replace(
+            "-", "−"
+        )
         lines = [
             f"Test for consistent lagged coupling of {self.target} to {self.reference} "
-            "across different participants (−6 to 6 s)"
+            f"across different participants ({limits} s)"
         ]
         if self.p is None:
             lines.append(f"p-value, effect and delay unavailable ({self.reason})")
@@ -171,6 +186,10 @@ class CouplingResult:
                 lines.append(f"Within-modality timing checks {eligible}")
                 if not self.timing_eligible:
                     lines.append("Treat the delay and its interval as exploratory.")
+        if self.predicted_lag is not None:
+            lines.append(
+                f"Predicted block alignment {self.predicted_lag:.3f} s. Compatibility does not establish the kernel peak."
+            )
         lines.extend(
             [
                 "One pair can drive detection. Common tones, repeated synchronised artefacts "
@@ -250,7 +269,11 @@ def _matched_runs(data, result):
             values = np.concatenate([s.values for s in series], axis=1)
             counts = [s.values.shape[1] for s in series]
             owner = np.repeat(np.arange(len(ids)), counts)
-            pair.append(_View(times, dt, values, valid, owner))
+            # Translate the target clock before choosing overlap, masks and taper.
+            aligned = (
+                times - result.lag_center if name == result.target and result.lag_center else times
+            )
+            pair.append(_View(aligned, dt, values, valid, owner))
             result.clocks[run][name] = dict(
                 rate=1 / dt,
                 start=float(times[0]),
@@ -261,21 +284,24 @@ def _matched_runs(data, result):
     return runs
 
 
-def _coefficients(view, rows, start, length, freq):
+def _basis(t, dt, length, freq):
     # Apply the tapered Fourier transform and weighted local detrend together.
-    t = view.times[rows] - start
-    window = np.sin(np.pi * (t + view.dt / 2) / length)
+    window = np.sin(np.pi * (t + dt / 2) / length)
     trend = np.column_stack((np.ones(len(t)), t - t.mean()))
     basis = np.exp(-2j * np.pi * np.outer(freq, t)) * window
     basis -= (basis @ trend) @ np.linalg.pinv(window[:, None] * trend) * window
-    basis *= view.dt / np.sqrt(length / 2)
+    return basis * (dt / np.sqrt(length / 2))
+
+
+def _coefficients(view, rows, start, length, freq):
+    basis = _basis(view.times[rows] - start, view.dt, length, freq)
     x = view.values[rows]
     return basis.real @ x + 1j * (basis.imag @ x)
 
 
 def _blocks(runs, result):
     slow = max(v.dt for pair in runs.values() for v in pair)
-    target = max(30.0, 16 * slow)
+    target = result.block_seconds or max(30.0, 16 * slow)
     result.dropped = {"samples": 0, "mask": 0}
     candidates, availability = [], []
     cuts = _partitions(result.subjects[0])
@@ -397,13 +423,34 @@ def _line_screen(runs, weights, result):
             signal -= signal[valid].mean(axis=0)
             signal[~valid] = 0.0
             band = slice(16, int(1.6 * n) + 1)  # Four cycles through 80% of Nyquist.
-            power = abs(np.fft.rfft(signal, n=4 * n, axis=0)[band]) ** 2
+            spectrum = abs(np.fft.rfft(signal, n=4 * n, axis=0)) ** 2
+            power = spectrum[band]
             fraction = 2 * power / (valid.sum() * (signal**2).sum(axis=0) + 1e-20)
             result.line = max(result.line, float(fraction.max(initial=0)))
-            peaks.append(np.fft.rfftfreq(4 * n, v.dt)[band][fraction.max(axis=1) >= 0.125])
+            if result.line_screen == "local":
+                # Compare with neighbours one to four independent bins away.
+                # The FFT grid itself has four points per bin.
+                index = np.arange(band.start, band.stop)
+                # On short runs a neighbour can cross Nyquist. Real signals
+                # have mirror-symmetric power there.
+                if band.stop + 16 > len(spectrum):
+                    spectrum = np.pad(spectrum, ((0, 16), (0, 0)), mode="reflect")
+                background = sum(spectrum[index + 4 * j] for j in (-4, -3, -2, -1, 1, 2, 3, 4)) / 8
+                # With locally flat Gaussian noise the idealized power ratio
+                # has F(2, 16) tails. Scale the screen for the grid searched.
+                contrast = 8 * ((len(index) / 0.05) ** (1 / 8) - 1)
+                narrow = ((power >= contrast * background) & (fraction >= 0.05)).any(axis=1)
+                candidate = fraction.max(axis=1) >= 0.05
+            else:
+                candidate = narrow = fraction.max(axis=1) >= 0.125
+            freq = np.fft.rfftfreq(4 * n, v.dt)[band]
+            peaks.append((freq[candidate], freq[narrow]))
         if len(peaks) == 2:
             resolution = max(1 / (len(v.times) * v.dt) for v in pair)
-            if np.any(abs(peaks[0][:, None] - peaks[1]) <= 0.5 * resolution + 1e-12):
+            if any(
+                np.any(abs(peaks[i][0][:, None] - peaks[1 - i][1]) <= 0.5 * resolution + 1e-12)
+                for i in (0, 1)
+            ):
                 result.coincident = True
     if result.line >= 0.35 or result.coincident:
         raise ValueError("persistent periodic component in one or both modalities")
@@ -453,10 +500,11 @@ class _Blocks:
             yield scores, subgroups
 
 
-def _curves(blocks, rank, ntrain=None):
+def _curves(blocks, result, ntrain=None):
     """Stack split coordinates so their squared norms average at each lag."""
     edges = blocks.edges[: ntrain + 1] if ntrain else blocks.edges
-    steps = np.exp(2j * np.pi * blocks.freq[: edges[-1], None] * _LAGS)
+    rank = result.rank
+    steps = np.exp(2j * np.pi * blocks.freq[: edges[-1], None] * result._offsets)
     curves, projections = [], []
     for scores, subgroups in blocks.project(rank, ntrain):
         x, y = (a[: edges[-1]] for a in scores)
@@ -526,20 +574,22 @@ def _delay(curves, result):
     signs = _signs(n, result.seed)
     centered = signs - signs.mean(axis=1, keepdims=True)
     centered *= np.sqrt(n / (n - 1)) * stdtrit(n - 1, 0.975) / 1.959964
-    peaks = _LAGS[_profiles(curves, np.vstack((1 + centered, 1 - centered))).argmax(axis=1)]
+    grid = np.asarray(result.lag_grid)
+    peaks = grid[_profiles(curves, np.vstack((1 + centered, 1 - centered))).argmax(axis=1)]
     lo, hi = np.quantile(peaks, [0.025, 0.975], method="inverted_cdf")
     lo, hi = lo - 0.125, hi + 0.125
     profile = result.lag_profile
     i = np.argmax(profile)
-    if lo <= -6 or hi >= 6 or hi - lo > 6:
+    if lo <= grid[0] or hi >= grid[-1] or hi - lo > 6 or i in (0, len(grid) - 1):
         result.timing_reason = "ambiguous peak or delay at the search boundary"
         return
-    # Local quadratic interpolation around the best quarter-second grid point.
-    result.lag = float(_LAGS[i])
-    if 0 < i < len(_LAGS) - 1:
-        left, center, right = profile[i - 1 : i + 2]
-        result.lag += 0.125 * (right - left) / (2 * center - left - right)
+    result.lag = _interpolate_peak(grid, profile, i)
     result.lag_ci = (float(lo), float(hi))
+
+
+def _interpolate_peak(grid, profile, i):
+    left, center, right = profile[i - 1 : i + 2]
+    return float(grid[i]) + 0.125 * (right - left) / (2 * center - left - right)
 
 
 def _cosines(x, y, starts):
@@ -564,11 +614,12 @@ def _heldout_effect(blocks, result):
         raise ValueError("fewer than seven blocks")
     n = max(2, min(result.blocks - 5, round(0.35 * result.blocks)))
     result.ntrain = n
-    curves, projections = _curves(blocks, result.rank, n)
+    curves, projections = _curves(blocks, result, n)
     fit = curves.sum(axis=0)
     i = np.argmax((fit**2).sum(axis=1))
-    result.train_lag = float(_LAGS[i])
-    phase = np.exp(2j * np.pi * blocks.freq * result.train_lag)
+    offset = result._offsets[i]
+    result.train_lag = float(result.lag_center + offset)
+    phase = np.exp(2j * np.pi * blocks.freq * offset)
     starts = blocks.edges[:-1]
     scores, support = [], []
     fits = fit[i].reshape(-1, result.rank, result.rank)
@@ -604,7 +655,19 @@ def _within_support(support, valid, result):
         result.support = intervals
 
 
-def evaluate_coupling(data, reference, target, *, rank=1, seed=0, reverse_control=False):
+def evaluate_coupling(
+    data,
+    reference,
+    target,
+    *,
+    rank=1,
+    seed=0,
+    reverse_control=False,
+    lag_center=0.0,
+    lag_half_width=6.0,
+    block_seconds=None,
+    line_screen="power",
+):
     """Test for a consistent lagged relation between two modalities in different people.
 
     Supply the usual participant, run and modality mappings of ``TimeSeries``,
@@ -624,7 +687,17 @@ def evaluate_coupling(data, reference, target, *, rank=1, seed=0, reverse_contro
     and average squared cross-covariances across splits at each lag.
 
     Choose ``rank`` (1 to 3 principal directions per modality) in advance.
-    The test searches delays from −6 to 6 seconds and flips whole blocks or
+    Prespecify one lag window in seconds. The target clock is shifted back
+    by ``lag_center`` and the test searches ±``lag_half_width`` around it
+    in 0.25 s steps. A boundary maximum cannot locate a delay. The minimum
+    block duration ``block_seconds`` defaults to the larger of 30 seconds
+    and 16 slow samples. The default ``line_screen="power"`` checks whole-run
+    power fractions. Use ``"local"`` for smooth signals to require a sharp
+    peak for the coincident-line veto. Choose these settings before looking
+    at the observations. Trying several windows and reporting the smallest
+    p-value invalidates the test.
+
+    The test flips whole blocks or
     reflected block pairs together across all directions, frequencies and
     splits. Under the null, each unit must allow an independent fair sign
     flip jointly across splits given the masks. A person's two modalities
@@ -648,13 +721,23 @@ def evaluate_coupling(data, reference, target, *, rank=1, seed=0, reverse_contro
             raise ValueError("rank must be an integer from 1 to 3")
         if not isinstance(seed, (int, np.integer)) or seed < 0:
             raise ValueError("seed must be a nonnegative integer")
+        if not np.isfinite(lag_center):
+            raise ValueError("lag_center must be finite")
+        if not np.isfinite(lag_half_width) or lag_half_width <= 0 or lag_half_width % 0.25:
+            raise ValueError("lag_half_width must be a positive multiple of 0.25 s")
+        if block_seconds is not None and (not np.isfinite(block_seconds) or block_seconds <= 0):
+            raise ValueError("block_seconds must be positive and finite")
+        if line_screen not in ("power", "local"):
+            raise ValueError("line_screen must be 'power' or 'local'")
+        result.lag_center, result.lag_half_width = lag_center, lag_half_width
+        result.block_seconds, result.line_screen = block_seconds, line_screen
         runs = _matched_runs(normalize_data(data), result)
         blocks, mirrors = _blocks(runs, result)
         # Pooled directions are only for the line screen, never the test statistic.
         use = np.ones(result.blocks, bool)
         weights = [_project(blocks.normalize(z, use), rank) for z in blocks.spectra]
         _line_screen(runs, weights, result)
-        curves, _ = _curves(blocks, rank)
+        curves, _ = _curves(blocks, result)
         _sign_test(curves, mirrors, reverse_control, result)
     except (ValueError, np.linalg.LinAlgError) as exc:
         result.reason = str(exc)
@@ -685,13 +768,82 @@ def _check_coupling(coupling, surrogates):
         raise ValueError('coupling="blocks" and surrogates cannot be requested together')
 
 
-def _block_results(data, reference, estimated, features):
-    """Use original observations, independently of the fitted responses and loadings."""
-    return {
-        m: evaluate_coupling(data, reference, m, rank=min(3, features))
-        for m in estimated
-        if m != reference
-    }
+def _predict_alignment(test, kernels, runs):
+    """Square the expected block cross-covariance for a smooth common drive."""
+    from .spectral import transfer_function
+
+    # A fixed Matérn-shaped spectrum. Integrate both signs of frequency
+    # because windowing mixes them, especially near the slow Nyquist limit.
+    omega = 2 * np.pi * np.linspace(-0.7, 0.7, 1401)
+    drive = (1 + omega**2) ** -2
+    filters = [transfer_function(kernels[m], omega) for m in test.participants]
+    shifted = drive * np.exp(1j * omega * test.lag_center)
+    offsets = test._offsets
+    alignment = np.zeros_like(offsets)
+    for run, j, start, length, bins in test.windows:
+        freq = np.asarray(bins)
+        responses = []
+        for m, h in zip(test.participants, filters):
+            clock = test.clocks[run][m]
+            times = runs[run][m].times
+            if m == test.target:
+                times = times - test.lag_center
+            left, right = np.searchsorted(times, [start - 1e-8, start + length - 1e-8])
+            t = times[left:right] - start
+            basis = _basis(t, 1 / clock["rate"], length, freq)
+            response = (basis @ np.exp(1j * np.outer(t, omega))) * h
+            # Approximate each random norm by its root expected power.
+            power = (abs(response) ** 2 * drive).sum()
+            if not power > 0:
+                return
+            responses.append(response / np.sqrt(power))
+        x, y = responses
+        cross = (x.conj() * y) @ shifted
+        steps = np.exp(2j * np.pi * np.outer(offsets, freq))
+        alignment += test.block_splits[run, j] * (steps @ cross).real
+    profile = alignment**2
+    i = np.argmax(profile)
+    if profile[i] > 0:
+        test.predicted_profile = tuple(profile / profile[i])
+        if 0 < i < len(profile) - 1:
+            test.predicted_lag = _interpolate_peak(test.lag_grid, profile, i)
+
+
+def _block_results(data, reference, estimated, features, kernels):
+    """Plan from family and clocks alone. Only predict after testing."""
+    runs = next(iter(normalize_data(data).values()))
+    results = {}
+    for m in estimated:
+        if m == reference:
+            continue
+        pair = (reference, m)
+        slow = max(
+            (
+                np.median(np.diff(run[name].times))
+                for run in runs.values()
+                for name in pair
+                if name in run and len(run[name].times) > 1
+            ),
+            default=0.0,
+        )
+        # Canonical peak of the double gamma, independent of fitted or
+        # data-initialised lag, scale and ratio. Two such offsets cancel.
+        offsets = [
+            5.0 if isinstance(kernels[name], (DoubleGamma, DilatedDoubleGamma)) else 0.0
+            for name in pair
+        ]
+        options = {}
+        if 16 * slow > 30:
+            options = dict(block_seconds=max(30.0, 14 * slow), line_screen="local")
+        test = evaluate_coupling(
+            data, reference, m, rank=min(3, features), lag_center=offsets[1] - offsets[0], **options
+        )
+        if test.timing_eligible and not all(
+            isinstance(kernels[q], (Gaussian, Identity)) for q in pair
+        ):
+            _predict_alignment(test, kernels, runs)
+        results[m] = test
+    return results
 
 
 def _block_status(test, delay, kernels):
@@ -702,8 +854,12 @@ def _block_status(test, delay, kernels):
         return f"unavailable ({test.reason})"
     if test.p > 0.05:
         return f"not established (block test p = {test.p:.5g} exceeds 0.05)"
-    if not _LAGS[0] <= delay <= _LAGS[-1]:
-        return "not established (fitted delay outside the -6 to 6 s block search)"
+    symmetric = all(
+        isinstance(kernels[m], (Gaussian, Identity)) for m in (test.reference, test.target)
+    )
+    lo, hi = test.lag_center - test.lag_half_width, test.lag_center + test.lag_half_width
+    if symmetric and not lo <= delay <= hi:
+        return f"not established (fitted delay outside the {lo:g} to {hi:g} s block search)"
     if test.lag_ci is None:
         return f"unavailable (delay interval: {test.timing_reason})"
     if test.r_ci is None:
@@ -714,15 +870,19 @@ def _block_status(test, delay, kernels):
         if test.support_reason:
             return f"unavailable (within-modality support: {test.support_reason})"
         return "not established (insufficient within-modality support)"
-    if not all(isinstance(kernels[m], (Gaussian, Identity)) for m in (test.reference, test.target)):
-        return "not established (block lag need not equal the kernel peak delay)"
+    if not symmetric:
+        if test.predicted_lag is None:
+            return "unavailable (no interior predicted alignment)"
+        if not test.lag_ci[0] <= test.predicted_lag <= test.lag_ci[1]:
+            return "not established (predicted alignment outside the block delay interval)"
+        return "timing compatible"
     if not test.lag_ci[0] <= delay <= test.lag_ci[1]:
         return "not established (fitted delay outside the block delay interval)"
     return "established"
 
 
 def _width_status(delay_status, blocks):
-    if blocks and delay_status == "established":
+    if blocks and delay_status in ("established", "timing compatible"):
         return "conditional on coupling"
     return delay_status
 
@@ -740,4 +900,9 @@ def _block_summary(test):
     delay = (
         "unavailable" if test.lag_ci is None else f"[{test.lag_ci[0]:.3f}, {test.lag_ci[1]:.3f}] s"
     )
-    return f"blocks p = {test.p:.5g}, held-out r {effect}, delay interval {delay}"
+    prediction = (
+        ""
+        if test.predicted_lag is None
+        else f", predicted alignment {test.predicted_lag:.3f} s (compatibility does not establish the kernel peak)"
+    )
+    return f"blocks p = {test.p:.5g}, held-out r {effect}, delay interval {delay}{prediction}"

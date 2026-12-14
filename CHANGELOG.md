@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Timing evidence for asymmetric responses.** Both frequency-domain
+  estimators can report `"timing compatible"` when the fitted filters
+  predict the observed block alignment. The physical peak remains
+  unestablished. `evaluate_coupling` accepts a prespecified lag centre,
+  half-width, block duration and local check for periodic artefacts.
+  The estimators use shorter blocks and the local check for slow clocks.
+
 - **Haemodynamic response with a common time scale.** `Response.hrf()` learns
   onset and a single scale for both lobes of `DilatedDoubleGamma`, with an
   optional free undershoot ratio. Use `hrf_priors` for GP and Whittle fits
