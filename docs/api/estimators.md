@@ -596,7 +596,7 @@ target. Existing MAP `transform` remains a fixed-parameter operation.
 
 ## whittle_estimate
 
-`from multimodalsrm.bayesian import whittle_estimate` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L1366)
+`from multimodalsrm.bayesian import whittle_estimate` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L1406)
 
 ```python
 whittle_estimate(
@@ -615,6 +615,7 @@ whittle_estimate(
     random_state=0,
     n_jobs=1,
     hessian=True,
+    robust=False,
     **options,
 )
 ```
@@ -624,14 +625,14 @@ Estimate shared response timing of the GP model in the frequency domain.
 A fast alternative to the exact MAP fit of `BayesianMultimodalSRM` for
 shared responses on regularly sampled data. See `WhittleEstimator` for the
 arguments, `WhittleEstimator.fit` for `coupling`, `surrogates`, `bootstrap`,
-`alpha` and `hessian`, and `WhittleResult` for what is returned.
+`alpha`, `robust` and `hessian`, and `WhittleResult` for what is returned.
 
 What it does not provide: absolute lags or widths, intervals with guaranteed
 coverage, reliable widths or standard errors when a block of samples is
 missing, or evidence of no coupling from a test that does not reject.
 ## WhittleEstimator
 
-`from multimodalsrm.bayesian import WhittleEstimator` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L383)
+`from multimodalsrm.bayesian import WhittleEstimator` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L397)
 
 ```python
 WhittleEstimator(
@@ -704,6 +705,7 @@ WhittleEstimator.fit(
     random_state=0,
     n_jobs=1,
     hessian=True,
+    robust=False,
 )
 ```
 
@@ -730,6 +732,11 @@ surrogates : int
     Each surrogate repeats the whole search.
 bootstrap : int
     Parametric-bootstrap replicates for standard errors; 0 skips them.
+robust : bool
+    Use a participant sandwich covariance and t intervals with one fewer
+    degree of freedom than participants. This measures roster variation
+    conditional on the shared recording. It cannot capture variation
+    across recordings. Requires the Hessian and no bootstrap.
 alpha : float
     Level for the legacy test. The block test always uses 0.05.
 random_state : int
@@ -779,8 +786,9 @@ data : nested mapping, optional
 times : array-like or mapping of run to array-like, optional
     Where to evaluate the latent, in timestamp units. By default each
     run's own grid at the finest sampling interval among its
-    modalities. The values are point evaluations of a band-limited
-    reconstruction: a finer grid interpolates and adds no information.
+    modalities. The latent grid may be finer internally when all
+    observation clocks are slow. Requested times evaluate that
+    band-limited reconstruction without adding information.
 participants : "all", "each" or a sequence of participant names
     `"all"` gives the group latent, conditioned on every
     participant. `"each"` gives one latent per participant,

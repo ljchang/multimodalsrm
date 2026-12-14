@@ -228,7 +228,7 @@ Independently transform this participant on new stimulus runs.
 
 ## WhittleResult
 
-`from multimodalsrm.bayesian import WhittleResult` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L290)
+`from multimodalsrm.bayesian import WhittleResult` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L296)
 
 ```python
 WhittleResult(
@@ -254,6 +254,7 @@ WhittleResult(
     bootstrap=dict(),
     notes=list(),
     coupling_results=dict(),
+    participant_df=None,
 )
 ```
 
@@ -282,6 +283,7 @@ WhittleResult(
 | `bootstrap` | `dict` | `dict() (new per instance)` |
 | `notes` | `list` | `list() (new per instance)` |
 | `coupling_results` | `dict[str, CouplingResult]` | `dict() (new per instance)` |
+| `participant_df` | `int &#124; None` | `None` |
 
 Estimate returned by `whittle_estimate`.
 
@@ -292,6 +294,9 @@ kernels : dict
 parameters : dict
     `(modality, parameter)` to `(value, standard error)` for free response
     parameters. `covariance` holds their joint covariance in the same order.
+participant_df : int or None
+    Degrees of freedom for participant-robust intervals. When set,
+    `covariance` and all response standard errors use participant influence.
 peak_delay, relative_width : dict
     Estimated modality to `Timing`, relative to `reference`. The relative
     width is the signed root of the difference of squared widths.
@@ -336,10 +341,10 @@ WhittleResult.summary()
 
 ## Timing
 
-`from multimodalsrm.bayesian import Timing` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L257)
+`from multimodalsrm.bayesian import Timing` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L259)
 
 ```python
-Timing(value, se, status="untested", se_bootstrap=None)
+Timing(value, se, status="untested", se_bootstrap=None, df=None)
 ```
 
 
@@ -349,12 +354,15 @@ Timing(value, se, status="untested", se_bootstrap=None)
 | `se` | `float` | `required` |
 | `status` | `str` | `"untested"` |
 | `se_bootstrap` | `float &#124; None` | `None` |
+| `df` | `int &#124; None` | `None` |
 
 One relative timing quantity with its standard error and status.
 
 `status` reports convergence, bounds and evidence for the estimate.
 With `coupling="blocks"`, only a peak delay can be established. The
 standard error describes the fitted model conditional on coupling.
+`df` gives the degrees of freedom for a participant-robust t interval.
+It is None for normal intervals.
 
 ### Timing.established
 
@@ -366,7 +374,7 @@ standard error describes the fitted model conditional on coupling.
 Timing.interval(level=0.9)
 ```
 
-Normal interval from the bootstrap standard error when present, else the Hessian's.
+Two-sided interval, using Student t for participant-robust errors and normal otherwise.
 
 ## CrossValidationResult
 

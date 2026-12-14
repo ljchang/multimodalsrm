@@ -30,10 +30,11 @@ Coherent
     per latent factor: a response that changes within one resolution bandwidth
     leaves a remainder that a per-frequency Gaussian reads as a new shared
     component at every frequency, with variance proportional to the squared
-    loadings. That remainder creates a second optimum with inflated loadings and
-    a wide response. The signal moments are replaced here by their part coherent
-    with the latent's own finite-record coefficient, which removes that optimum
-    for complete data. A large block of missing samples brings it back.
+    loadings. That remainder can favour a wide response with inflated loadings.
+    Project onto the latent's finite-record coefficients instead. When every
+    observation clock is slow, resolve the latent at half a GP length scale or
+    finer. Distinct latent frequencies can then contribute to one observed
+    bin even when both modalities have the same clock.
 
 Private noise is white, or white plus one Ornstein-Uhlenbeck process per
 feature with a variance per participant and modality and a length scale per
@@ -110,6 +111,19 @@ class Run:
             raise ValueError(
                 "the slowest sampling interval must be a whole multiple of every other interval"
             )
+        # Resolve the GP even when all observations are slow. At half a
+        # Matérn-3/2 length scale less than 1% of its power lies above Nyquist.
+        # The grid must stay fixed during optimization, even for a learned length.
+        prior = problem.length_scale_prior
+        length = problem.length_scale if prior is None else prior.lower
+        self.refinement = max(1, int(np.ceil(2 * dt0 / length - GRID_TOLERANCE)))
+        if self.refinement > 1:
+            # Keep boundary protection local. A fixed fractional taper correlates
+            # adjacent bins even as the record grows.
+            edge = np.ceil(2 * length / dt0)
+            taper = min(taper, 2 * edge / np.max(slots * R))
+            dt0 /= self.refinement
+            R = R * self.refinement
         multiple = lcm(*[int(v) for v in R])
         N = int(np.ceil(np.max(slots * R) / multiple)) * multiple
         n = N // R
@@ -151,21 +165,24 @@ class Run:
             J[i, : self.nf[m]] = np.fft.rfft((g[i] * y[i])[: n[m]]) / np.sqrt(n[m])
             window[i, : self.nf[m]] = np.fft.rfft(g[i, : n[m]]) / np.sqrt(n[m])
         self.J, self.window = J, window
-        # Window correlations on the fine grid, between blocks and with an all-ones window.
+        # Window correlations on the fine grid, between blocks and with the latent window.
         L = 2 * N
         fine = np.zeros((B, N))
         for b in range(B):
             m = self.block_modality[b]
             fine[b, :: R[m]] = g[self.members[b][0], : n[m]]
         transformed = np.fft.fft(fine, n=L, axis=1)
-        ones = np.fft.fft(np.ones(N), n=L)
+        # On the refined grid project onto latent coefficients with the same
+        # taper in seconds. Keep the original rectangular projection otherwise.
+        latent = tukey(taper, N) if self.refinement > 1 else np.ones(N)
+        latent_fft = np.fft.fft(latent, n=L)
         nb = n[self.block_modality].astype(float)
         self._transformed, self._r = transformed, None
         own = np.real(np.fft.ifft(np.abs(transformed) ** 2, axis=1)) / nb[:, None]
         self.r_latent = np.real(
-            np.fft.ifft(transformed * np.conj(ones)[None, :], axis=1)
+            np.fft.ifft(transformed * np.conj(latent_fft)[None, :], axis=1)
         ) / np.sqrt(nb[:, None] * N)
-        self.r_latent_own = np.real(np.fft.ifft(ones * np.conj(ones))) / N
+        self.r_latent_own = np.real(np.fft.ifft(latent_fft * np.conj(latent_fft))) / N
         tau = np.arange(L)
         self.tau = np.where(tau < N, tau, tau - L).astype(float)
         self.r_own, self.tau_own = [], []
@@ -301,6 +318,7 @@ class CoherentWhittle:
         self.n_extra = at
         self.value_gradient = jax.jit(jax.value_and_grad(self.objective))
         self._hessian = None
+        self._influence = None
         self._pinned = {}
 
     @property
@@ -491,7 +509,7 @@ class CoherentWhittle:
         return noise, gram, projected, power, update
 
     # ---- likelihood ----------------------------------------------------------------------
-    def _run_nll(self, x, e, run, data):
+    def _run_nll(self, x, e, run, data, weights=None):
         _, jnp, _, _ = runtime()
         p, st, K = self.problem, self.struct[run], self.K
         loadings, offsets, white = p.arrays(x)[:3]
@@ -506,13 +524,19 @@ class CoherentWhittle:
             noise, gram, projected, power, update = self._block_terms(
                 st, block, groups, index, extras, white, loadings, residual, jnp
             )
+            if weights is not None:
+                # Weight conditional densities before integrating out the common latent.
+                gram = gram * weights[groups, None, None, None]
+                projected = projected * weights[groups, None, None]
             precision = precision.at[block, :nf].add((gram / noise[:, :, None, None]).sum(0))
             score = score.at[block, :nf].add((projected / noise[:, :, None]).sum(0))
             logdet = index.shape[1] * jnp.log(noise)
             if update is not None:
                 logdet = logdet + jnp.log1p(update)
-            per_frequency = (logdet + power / noise).sum(0)
-            total = total + jnp.sum(jnp.asarray(st.element_weight[block]) * per_frequency)
+            per_frequency = logdet + power / noise
+            if weights is not None:
+                per_frequency = per_frequency * weights[groups, None]
+            total = total + jnp.sum(jnp.asarray(st.element_weight[block]) * per_frequency.sum(0))
         E = st.E
         present = jnp.asarray(st.set_present)
         D = precision[st.set_blk, st.set_idx] * present[:, :, None, None]
@@ -687,6 +711,34 @@ class CoherentWhittle:
 
             self._pinned[key] = jax.jit(jax.value_and_grad(objective))
         return self._pinned[key]
+
+    def participant_influence(self, v, data, columns):
+        """Change in each free response per unit of participant weight, with priors fixed."""
+        jax, jnp, _, _ = runtime()
+        if self._influence is None:
+            ids = {}
+            owner = np.array([ids.setdefault(s, len(ids)) for s, _ in self.problem.groups])
+
+            def weighted(x, data, weights):
+                w = weights[owner]
+                return sum(
+                    self._run_nll(x[: self.n], x[self.n :], run, data[run], w)
+                    for run in self.struct
+                )
+
+            scores = jax.grad(weighted, argnums=2)
+
+            def influence(x, data, directions):
+                def score_at(y):
+                    return scores(y, data, jnp.ones(len(ids)))
+
+                def along(direction):
+                    return -jax.jvp(score_at, (x,), (direction,))[1]
+
+                return jax.vmap(along, in_axes=1, out_axes=1)(directions)
+
+            self._influence = jax.jit(influence)
+        return np.asarray(self._influence(v, data, columns))
 
     def hessian(self, v, data):
         """Hessian in physical coordinates, built a block of columns at a time.

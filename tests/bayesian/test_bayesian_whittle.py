@@ -1015,3 +1015,95 @@ def test_the_hessian_can_be_left_out(gaussian):
     assert (
         np.array_equal(again.x, result.x) and again.seconds["hessian"] < result.seconds["hessian"]
     )
+
+
+def test_slow_clocks_keep_alias_variance_and_observation_grid():
+    design = dict(
+        a=modality(Identity(), 1, 0.4, dt=2.1),
+        b=modality(Gaussian(1.5, 0.9), 1, 0.4, free={"lag": GAUSSIAN["lag"]}, dt=2.1),
+    )
+    data = simulate(design, 6, participants=3, duration=258.3, factors=1)
+    config = spec(design, 1)
+    config["length_scale"] = 1.5
+    estimator = WhittleEstimator(data, noise="white", **config)
+    lik = estimator.likelihood
+    st = lik.struct["run"]
+    times = data["s0"]["run"]["a"].times
+    assert st.dt0 <= 0.75
+    config["length_scale"] = Prior.uniform(1.5, 8.0)
+    learned = WhittleEstimator(data, noise="white", **config)
+    assert learned.likelihood.struct["run"].dt0 == st.dt0
+    assert st.n.tolist() == [len(times), len(times)]
+    x = jnp.asarray(estimator.problem.initial).at[estimator.free["b", "lag"]].set(0.9)
+    projected = np.asarray(lik._set_moments(st, x))
+    full = np.asarray(lik.expected_periodogram(st, x))[: len(projected)]
+
+    def conditional_power(moment):
+        return np.sum(moment[:, 1, 1].real - np.abs(moment[:, 0, 1]) ** 2 / moment[:, 0, 0].real)
+
+    assert conditional_power(full) > 0.1
+    assert conditional_power(projected) == pytest.approx(conditional_power(full), rel=0.15)
+    result = estimator.fit(hessian=False)
+    latent = estimator.infer_latent(result)["run"]
+    np.testing.assert_allclose(latent.times, times)
+    at = estimator.infer_latent(result, times=times)["run"]
+    np.testing.assert_allclose(latent.values, at.values, atol=1.0e-9)
+
+
+def test_participant_covariance_matches_weight_derivatives_and_t_interval():
+    from scipy.stats import t
+
+    design = dict(
+        a=modality(Identity(), 2, 0.5),
+        b=modality(Gaussian(1.5, 1.0), 1, 0.5, free=GAUSSIAN),
+    )
+    data = simulate(design, 16, participants=4, duration=100.0, factors=1)
+    config = spec(design, 1)
+    m = WhittleEstimator(data, noise="white", **config)
+    fit = m.fit()
+    robust = whittle_estimate(data, noise="white", robust=True, **config)
+    assert fit.participant_df is None and robust.participant_df == 3
+    np.testing.assert_allclose(robust.x, fit.x, atol=1.0e-8)
+    assert robust.objective == pytest.approx(fit.objective)
+    assert robust.peak_delay["b"].status == fit.peak_delay["b"].status
+    assert "t(3)" in robust.summary()
+    lik = m.likelihood
+    v = jnp.asarray(robust.x)
+    groups = m.problem.groups
+
+    def weighted(x, w):
+        return lik._run_nll(x, jnp.array([]), "run", lik.data["run"], w)
+
+    ones = jnp.ones(len(groups))
+    assert float(weighted(v, ones)) == pytest.approx(
+        float(lik.nll_physical(v, jnp.array([]), lik.data))
+    )
+    grad = jax.jit(jax.grad(weighted))
+    H = lik.hessian(v, lik.data)
+    changes = []
+    for participant in data:
+        step = 1.0e-4 * np.array([s == participant for s, _ in groups])
+        mixed = (grad(v, ones + step) - grad(v, ones - step)) / 2.0e-4
+        changes.append(np.linalg.solve(H, mixed)[list(m.free.values())])
+    expected = len(data) * np.cov(changes, rowvar=False)
+    np.testing.assert_allclose(robust.covariance, expected, rtol=1.0e-6, atol=1.0e-10)
+    for result in [robust.peak_delay["b"], robust.relative_width["b"]]:
+        assert result.se > 0
+        np.testing.assert_allclose(
+            result.interval(0.95), result.value + result.se * t.ppf([0.025, 0.975], 3)
+        )
+    with pytest.raises(ValueError, match="hessian"):
+        m.fit(hessian=False, robust=True)
+    with pytest.raises(ValueError, match="bootstrap"):
+        m.fit(bootstrap=2, robust=True)
+
+
+def test_participant_covariance_handles_rotations_and_repeated_fits(gaussian):
+    _, data, estimator, original = gaussian
+    assert estimator.likelihood.struct["run"].refinement == 1
+    robust = estimator.fit(data, robust=True)
+    assert robust.objective == original.objective
+    assert np.all(np.linalg.eigvalsh(robust.covariance) > 0)
+    assert robust.peak_delay["slow"].df == len(data) - 1
+    ordinary = estimator.fit()
+    np.testing.assert_array_equal(ordinary.covariance, original.covariance)

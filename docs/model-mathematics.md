@@ -205,18 +205,22 @@ where $C_{ab}$ is the model's time-domain covariance from the section above. Win
 
 **Alias sets.** A modality sampled every $R$ steps of the finest clock has coefficients that repeat in the frequency index, so coefficients that alias onto one another are modelled jointly as one set and different sets are treated as independent. This requires the slowest sampling interval to be a whole multiple of every other.
 
-**Coherent signal moments.** On a finite record the signal's cross-moments are not of rank one per latent factor: a response that changes within one resolution bandwidth leaves a remainder that a per-frequency Gaussian reads as an extra shared component, which creates a second optimum with inflated loadings and a wide response. Each signal moment is replaced by its part coherent with the latent's own finite-record coefficient $J_z$,
+**Coherent signal moments.** A finite window mixes neighbouring frequencies. Using every residual cross-moment as independent signal at each frequency can favour a second solution with inflated loadings and a wide response. Instead, project onto the latent coefficients in the alias set $A_k$. With $z_j$ the latent coefficient at fine frequency $j$, the signal moment for one factor is approximated by
 
 $$
-\Gamma^{\text{sig}}_{bc}\;\longrightarrow\;
-\frac{\Gamma_{bz}\,\overline{\Gamma_{cz}}}{\Gamma_{zz}},
+\Gamma^{\text{sig}}_{bc}(k)\simeq
+\sum_{j\in A_k}\frac{\Gamma_{b z_j}\,\overline{\Gamma_{c z_j}}}{\Gamma_{z_j z_j}}.
 $$
 
-which removes that optimum for complete data. A large block of missing samples brings it back.
+Even with equal sampling intervals, several frequencies can fold into the same observed bin. If the two responses attenuate them differently, one observed signal cannot predict the other perfectly. Projecting onto a single coefficient loses this conditional variance. For finest step $d$ and GP length scale $\ell$, the internal latent step is $d/q$ with $q=\max(1,\lceil 2d/\ell\rceil)$. Less than 1% of the Matérn-3/2 power lies above this grid's Nyquist frequency. For an estimated length scale the grid uses the lower prior bound throughout the fit. Observation counts and durations stay fixed.
+
+For $q=1$ the latent window is rectangular and the data taper over 10% of the record at each end. For $q>1$ both projections use a Tukey window with the taper limited to about two length scales at either end. This limits correlation of neighbouring bins as the recording grows. Independence between sets and between latent coefficients remains an approximation. Long gaps still distort the moments.
 
 Private noise is white, or with `noise="diag_ou"` white plus one Ornstein–Uhlenbeck process per feature, with a variance per participant and modality and a length scale per modality.
 
 Standard errors come from the inverse Hessian at the estimate with the factor rotations, along which the objective is flat, removed. Peak delay and relative width follow by the delta method. The relative width of modality $m$ is $\operatorname{sign}(\Delta)\sqrt{|\Delta|}$ with $\Delta=s_m^2-s_{\text{ref}}^2$ the difference of squared response spreads; its error is taken from $\Delta$'s and is undefined where the spreads are equal.
+
+With `robust=True`, weight each participant's conditional likelihood by raising it to a power $w_i$ before integrating out the latent. The priors stay fixed. For the resulting negative log posterior $L$, Hessian $H$ and selector $P$ for response parameters, participant influence is $a_i=-P H^{-1}\partial_{w_i}\nabla L$ at all weights one. The covariance is $n/(n-1)\sum_i(a_i-\bar a)(a_i-\bar a)^\mathsf T$. Intervals use Student t with $n-1$ degrees of freedom. This first-order approximation measures participant variation conditional on one recording. It cannot measure variation common to all participants.
 
 ### The coupling test
 

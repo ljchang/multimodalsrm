@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Participant uncertainty for Whittle fits.** Pass `robust=True` for
+  participant-clustered standard errors and Student t intervals conditional
+  on the recording. The inverse Hessian remains the default.
+
 - **Timing evidence for asymmetric responses.** Both frequency-domain
   estimators can report `"timing compatible"` when the fitted filters
   predict the observed block alignment. The physical peak remains
@@ -132,6 +136,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   0.2 s per call on a CPU; means and variances agree to rounding (4.4e-16).
 
 ### Fixed
+
+- **Whittle fits with slow sampling in every modality.** The likelihood now
+  resolves distinct latent frequencies that fold into one observed bin,
+  and limits the taper at each end of the run. This corrects overly precise
+  timing on slow clocks. The default latent output grid is unchanged.
 
 - **A one-factor Whittle fit could settle at the wrong relative sign.**
   A change in response shape or delay could mask a reversal of one
