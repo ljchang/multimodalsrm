@@ -1,11 +1,20 @@
 """Frequency-domain estimation of shared response timing for the GP model."""
 
 import warnings
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 
-from multimodalsrm import BatemanSCR, Gamma, Gaussian, Identity, Response, TimeSeries
+from multimodalsrm import (
+    BatemanSCR,
+    Gamma,
+    Gaussian,
+    Identity,
+    Response,
+    TimeSeries,
+    evaluate_coupling,
+)
 from multimodalsrm.bayesian import (
     BayesianPriors,
     Prior,
@@ -271,6 +280,35 @@ def test_estimate_is_deterministic_and_untested_timing_is_not_established(gaussi
     assert "conditional on coupling" in str(timing)
     low, high = timing.interval(0.90)
     assert high - low == pytest.approx(2 * 1.6448536 * timing.se)
+
+
+def test_whittle_blocks_use_stored_data_once_even_with_bootstrap():
+    design = gaussian_design()
+    data = simulate(design, 1, duration=600)
+    with patch("multimodalsrm.coupling.evaluate_coupling", wraps=evaluate_coupling) as check:
+        result = whittle_estimate(
+            data, noise="white", coupling="blocks", bootstrap=2, **spec(design)
+        )
+    check.assert_called_once()
+    assert result.coupling_results == {"slow": evaluate_coupling(data, "fast", "slow", rank=2)}
+    assert not result.coupling and result.bootstrap["used"] == 2
+    assert result.peak_delay["slow"].established
+    assert result.relative_width["slow"].status == "conditional on coupling"
+    assert not result.relative_width["slow"].established
+    summary = result.summary()
+    assert "blocks p =" in summary and "established" in summary
+    assert "does not establish widths" in summary
+
+
+def test_whittle_blocks_use_replacement_observations(gaussian):
+    design, _, estimator, _ = gaussian
+    data = simulate(design, 5)
+    plain = estimator.fit(data, hessian=False)
+    result = estimator.fit(data, coupling="blocks", hessian=False)
+    assert np.array_equal(plain.x, result.x)
+    assert not plain.coupling_results
+    assert result.coupling_results == {"slow": evaluate_coupling(data, "fast", "slow", rank=2)}
+    assert not result.peak_delay["slow"].established  # too short for a delay interval
 
 
 def test_too_few_surrogates_cannot_establish_a_lag(gaussian):
@@ -616,6 +654,14 @@ def test_timing_needs_an_estimated_reference_to_pass_its_own_test():
     )
     data = simulate(design, 22, participants=3, duration=120.0)
     estimator = WhittleEstimator(data, noise="white", reference="fast", **spec(design))
+    checked = estimator.fit(coupling="blocks", hessian=False)
+    assert set(checked.coupling_results) == {"slow"}
+    assert checked.coupling_results["slow"].reference == "fast"
+    assert checked.peak_delay["fast"].status == "unavailable (reference relative to itself)"
+    assert checked.peak_delay["slow"].status.startswith("unavailable (")
+    with patch.object(estimator, "_bounds", return_value=(["fast.width=0.5"], {"fast"})):
+        bounded = estimator.fit(coupling="blocks", hessian=False)
+    assert bounded.peak_delay["slow"].status == bounded.relative_width["slow"].status == "at bound"
     passed = estimator.fit(surrogates=2, alpha=0.5)
     assert [t["p"] for t in passed.coupling.values()] == pytest.approx([1 / 3, 1 / 3])
     assert passed.peak_delay["slow"].established and passed.peak_delay["fast"].value == 0.0
@@ -649,6 +695,10 @@ def test_arguments_are_validated(gaussian):
             estimator.fit(**arguments)
     with pytest.raises(ValueError, match="alpha"):
         estimator.fit(alpha=1.0)
+    with pytest.raises(ValueError, match="cannot be requested together"):
+        estimator.fit(coupling="blocks", surrogates=19)
+    with pytest.raises(ValueError, match="coupling must be"):
+        estimator.fit(coupling="other")
 
 
 def test_search_endpoints_say_how_they_ended(gaussian, monkeypatch):
@@ -786,6 +836,10 @@ def test_an_unsettled_search_is_reported_and_establishes_nothing(monkeypatch):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         result = whittle_estimate(data, noise="white", surrogates=2, alpha=0.5, **spec(design))
+        checked = whittle_estimate(
+            data, noise="white", coupling="blocks", hessian=False, **spec(design)
+        )
+    assert checked.peak_delay["slow"].status == "not converged"
     assert result.search["stop"] == "budget" and not result.search["settled"]
     assert result.search["unsettled"] > 0 and result.coupling["slow"]["unsettled"] > 0
     assert any("ran out of iterations before converging" in note for note in result.notes)

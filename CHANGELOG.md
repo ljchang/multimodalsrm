@@ -19,7 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   different sampling rates and start times. Each block uses the people
   with complete data in their assigned modality, with at least two per
   group. `block_counts` and `block_splits` report availability by block.
-  Both estimators and their timing statuses are unchanged.
+- **Block evidence for peak delays.** Pass `coupling="blocks"` to
+  `estimate_responses`, `WhittleEstimator.fit` or `whittle_estimate`.
+  Each estimated modality is checked against the reference. The result
+  stores the diagnostics in `coupling_results`. A settled, interior
+  Gaussian delay must agree with a supported block delay to be established.
+  Widths remain conditional. The default still skips testing, and
+  `surrogates=N` retains the legacy phase test and its original statuses.
 - **Participant jackknife for `estimate_responses`.** With at least three
   participants, `jackknife=True` refits the model once per omitted participant
   and reports standard errors for all three relative timing quantities.

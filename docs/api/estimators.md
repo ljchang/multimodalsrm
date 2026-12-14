@@ -596,7 +596,7 @@ target. Existing MAP `transform` remains a fixed-parameter operation.
 
 ## whittle_estimate
 
-`from multimodalsrm.bayesian import whittle_estimate` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L1256)
+`from multimodalsrm.bayesian import whittle_estimate` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L1293)
 
 ```python
 whittle_estimate(
@@ -608,6 +608,7 @@ whittle_estimate(
     noise="diag_ou",
     length_scale=3.0,
     reference=None,
+    coupling=None,
     surrogates=0,
     bootstrap=0,
     alpha=0.05,
@@ -622,7 +623,7 @@ Estimate shared response timing of the GP model in the frequency domain.
 
 A fast alternative to the exact MAP fit of `BayesianMultimodalSRM` for
 shared responses on regularly sampled data. See `WhittleEstimator` for the
-arguments, `WhittleEstimator.fit` for `surrogates`, `bootstrap`,
+arguments, `WhittleEstimator.fit` for `coupling`, `surrogates`, `bootstrap`,
 `alpha` and `hessian`, and `WhittleResult` for what is returned.
 
 What it does not provide: absolute lags or widths, intervals with guaranteed
@@ -630,7 +631,7 @@ coverage, reliable widths or standard errors when a block of samples is
 missing, or evidence of no coupling from a test that does not reject.
 ## WhittleEstimator
 
-`from multimodalsrm.bayesian import WhittleEstimator` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L352)
+`from multimodalsrm.bayesian import WhittleEstimator` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L372)
 
 ```python
 WhittleEstimator(
@@ -696,6 +697,7 @@ Samples masked in `data` are masked in the result.
 WhittleEstimator.fit(
     data=None,
     *,
+    coupling=None,
     surrogates=0,
     bootstrap=0,
     alpha=0.05,
@@ -709,15 +711,23 @@ Estimate one dataset; `data` defaults to the data the estimator was built with.
 
 Parameters
 ----------
+coupling : {None, "blocks"}
+    Request `"blocks"` to run `evaluate_coupling` on the observations
+    against the reference, with times in seconds, rank `min(3, features)`
+    and seed 0. For Gaussian or identity responses an interior, settled
+    peak delay needs p <= 0.05, a positive held-out effect interval,
+    within-modality support and agreement with the diagnostic's delay
+    interval inside ±6 s. Widths remain conditional. By default no
+    test runs. Choose either blocks or positive `surrogates`.
 surrogates : int
-    Phase-randomised surrogates per estimated modality for the coupling
-    test; 0 skips it. The smallest attainable p-value is
+    Phase-randomised surrogates per estimated modality for the legacy
+    test. Zero skips it. The smallest attainable p-value is
     `1 / (surrogates + 1)`, so at least 19 are needed for `alpha=0.05`.
     Each surrogate repeats the whole search.
 bootstrap : int
     Parametric-bootstrap replicates for standard errors; 0 skips them.
 alpha : float
-    Level at which a coupling test establishes a modality's timing.
+    Level for the legacy test. The block test always uses 0.05.
 random_state : int
     Seed of the start, the surrogates and the bootstrap.
 n_jobs : int

@@ -18,7 +18,9 @@ Procedure
     4. Standard errors come from the inverse Hessian, with the rotation of
        factors held fixed, and by the delta method for peak delays and widths.
        ``bootstrap`` adds parametric-bootstrap standard errors.
-    5. ``surrogates`` tests each estimated modality's coupling to the others:
+    5. ``coupling="blocks"`` checks each estimated modality against the reference
+       on the original observations. The legacy alternative, ``surrogates``, tests
+       each estimated modality's coupling to the others:
        its Fourier coefficients, minus the fitted mean, get one random phase per
        frequency, steps 2 and 3 are repeated, and the p-value is the rank of the
        real objective. The test uses the untapered likelihood.
@@ -40,6 +42,14 @@ from scipy.optimize import minimize
 from scipy.stats import norm
 
 from .._parallel import ordered_tasks, worker_count
+from ..coupling import (
+    CouplingResult,
+    _block_results,
+    _block_status,
+    _block_summary,
+    _check_coupling,
+    _width_status,
+)
 from ..data import TimeSeries
 from ..kernels import Gaussian, Identity
 from ..lags import peak_delay
@@ -239,11 +249,9 @@ def _replicates(value, name):
 class Timing:
     """One relative timing quantity with its standard error and status.
 
-    ``status`` is ``"established"`` only when both searches on the data settled,
-    the modality's coupling test passed and none of its response parameters rests on
-    a bound. Otherwise it is ``"not converged"``, ``"untested"``, ``"at bound"`` or
-    ``"not established (...)"``
-    and the standard error is conditional on a coupling that was not shown.
+    ``status`` reports convergence, bounds and evidence for the estimate.
+    With ``coupling="blocks"``, only a peak delay can be established. The
+    standard error describes the fitted model conditional on coupling.
     """
 
     value: float
@@ -265,6 +273,8 @@ class Timing:
         se = self.se if self.se_bootstrap is None else self.se_bootstrap
         if self.established:
             return f"{self.value:.3f} (SE {se:.3f})"
+        if self.status == "conditional on coupling":
+            return f"[{self.value:.3f}] {self.status} (SE {se:.3f})"
         return f"[{self.value:.3f}] {self.status}; SE {se:.3f} is conditional on coupling"
 
 
@@ -282,8 +292,11 @@ class WhittleResult:
     peak_delay, relative_width : dict
         Estimated modality to ``Timing``, relative to ``reference``. The relative
         width is the signed root of the difference of squared widths.
+    coupling_results : dict
+        Each estimated modality other than the reference to its ``CouplingResult``
+        when the block diagnostic was requested.
     coupling : dict
-        Estimated modality to the surrogate test: ``p``, ``z``, the surrogates'
+        Estimated modality to the legacy surrogate test: ``p``, ``z``, the surrogates'
         objectives and lags.
     at_bounds : list of str
         Response and noise parameters resting on a bound, and a one-factor
@@ -331,6 +344,7 @@ class WhittleResult:
     coupling: dict = field(default_factory=dict)
     bootstrap: dict = field(default_factory=dict)
     notes: list = field(default_factory=list)
+    coupling_results: dict[str, CouplingResult] = field(default_factory=dict, repr=False)
 
     def summary(self):
         lines = [
@@ -340,9 +354,15 @@ class WhittleResult:
         for m in self.peak_delay:
             test = self.coupling.get(m)
             tested = f"p = {test['p']:.3f} ({test['surrogates']} surrogates)" if test else "not run"
+            if self.coupling_results:
+                tested = _block_summary(self.coupling_results.get(m))
             lines.append(f"{m}: coupling test {tested}")
-            lines.append(f"  peak delay     {self.peak_delay[m]}")
+            delay = self.peak_delay[m]
+            label = " established" if self.coupling_results and delay.established else ""
+            lines.append(f"  peak delay     {delay}{label}")
             lines.append(f"  relative width {self.relative_width[m]}")
+        if self.coupling_results:
+            lines.append("The block test does not establish widths.")
         if self.at_bounds:
             lines.append("at bounds: " + ", ".join(self.at_bounds))
         lines += [f"note: {note}" for note in self.notes]
@@ -833,6 +853,7 @@ class WhittleEstimator:
         self,
         data=None,
         *,
+        coupling=None,
         surrogates=0,
         bootstrap=0,
         alpha=0.05,
@@ -844,15 +865,23 @@ class WhittleEstimator:
 
         Parameters
         ----------
+        coupling : {None, "blocks"}
+            Request ``"blocks"`` to run ``evaluate_coupling`` on the observations
+            against the reference, with times in seconds, rank ``min(3, features)``
+            and seed 0. For Gaussian or identity responses an interior, settled
+            peak delay needs p <= 0.05, a positive held-out effect interval,
+            within-modality support and agreement with the diagnostic's delay
+            interval inside ±6 s. Widths remain conditional. By default no
+            test runs. Choose either blocks or positive ``surrogates``.
         surrogates : int
-            Phase-randomised surrogates per estimated modality for the coupling
-            test; 0 skips it. The smallest attainable p-value is
+            Phase-randomised surrogates per estimated modality for the legacy
+            test. Zero skips it. The smallest attainable p-value is
             ``1 / (surrogates + 1)``, so at least 19 are needed for ``alpha=0.05``.
             Each surrogate repeats the whole search.
         bootstrap : int
             Parametric-bootstrap replicates for standard errors; 0 skips them.
         alpha : float
-            Level at which a coupling test establishes a modality's timing.
+            Level for the legacy test. The block test always uses 0.05.
         random_state : int
             Seed of the start, the surrogates and the bootstrap.
         n_jobs : int
@@ -872,6 +901,7 @@ class WhittleEstimator:
         from .fitting import initial_points
 
         surrogates = _replicates(surrogates, "surrogates")
+        _check_coupling(coupling, surrogates)
         bootstrap = _replicates(bootstrap, "bootstrap")
         seed = _count(random_state, "random_state")
         if not 0 < alpha < 1:
@@ -990,7 +1020,9 @@ class WhittleEstimator:
             )
         resampled = time.perf_counter()
         coupling_unsettled = False
-        if surrogates:
+        if coupling == "blocks":
+            result.coupling_results = _block_results(data, self.reference, self.estimated, lik.K)
+        elif surrogates:
             test = self._untapered()
             dt = test.data_for(problem)
             real, _, extra = self._search(test, dt, x0)
@@ -1068,6 +1100,10 @@ class WhittleEstimator:
                 status = "not converged"
             elif bounded.intersection(tested):
                 status = "at bound"
+            elif coupling == "blocks":
+                status = _block_status(
+                    result.coupling_results.get(m), values[2 * j], result.kernels
+                )
             elif m not in result.coupling:
                 status = "untested"
             elif failed:
@@ -1075,12 +1111,13 @@ class WhittleEstimator:
                 status = f"not established ({failed[0]} coupling test p = {p_value:.2f})"
             else:
                 status = "established"
+            width_status = _width_status(status, coupling == "blocks")
             extra_se = spread[len(names) + 2 * j :][:2] if bootstrap else (None, None)
             for k, target in enumerate((result.peak_delay, result.relative_width)):
                 target[m] = Timing(
                     float(values[2 * j + k]),
                     float(derived_se[2 * j + k]),
-                    status,
+                    status if k == 0 else width_status,
                     None if extra_se[k] is None else float(extra_se[k]),
                 )
         self._fitted = (result, problem)
@@ -1262,6 +1299,7 @@ def whittle_estimate(
     noise="diag_ou",
     length_scale=3.0,
     reference=None,
+    coupling=None,
     surrogates=0,
     bootstrap=0,
     alpha=0.05,
@@ -1274,7 +1312,7 @@ def whittle_estimate(
 
     A fast alternative to the exact MAP fit of ``BayesianMultimodalSRM`` for
     shared responses on regularly sampled data. See ``WhittleEstimator`` for the
-    arguments, ``WhittleEstimator.fit`` for ``surrogates``, ``bootstrap``,
+    arguments, ``WhittleEstimator.fit`` for ``coupling``, ``surrogates``, ``bootstrap``,
     ``alpha`` and ``hessian``, and ``WhittleResult`` for what is returned.
 
     What it does not provide: absolute lags or widths, intervals with guaranteed
@@ -1292,6 +1330,7 @@ def whittle_estimate(
         **options,
     )
     return estimator.fit(
+        coupling=coupling,
         surrogates=surrogates,
         bootstrap=bootstrap,
         alpha=alpha,

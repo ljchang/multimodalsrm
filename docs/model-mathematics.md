@@ -208,7 +208,11 @@ Standard errors come from the inverse Hessian at the estimate with the factor ro
 
 ### The coupling test
 
-Both estimators test each estimated modality against phase-randomized surrogates. A surrogate multiplies that modality's coefficients by $e^{i\varphi(\omega)}$ with an independent uniform phase per frequency, which keeps its spectrum and its agreement across participants and features and removes any phase relation to the other modalities. The data and every surrogate are refitted in full, and
+With `coupling="blocks"`, the estimators call [the same cross-participant test](api-guide.md#checking-coupling-across-participants) on the original observations. For each split $s$ and block $b$, let $C_{sb}(\tau)$ denote the lagged cross-covariance matrix of the two groups' projected signals, including the block weights. The test takes the maximum over delays of the mean over splits of $\|\sum_b C_{sb}(\tau)\|_F^2 / k$, where $k$ is the diagnostic rank. Each sign pattern multiplies the contributions from a block by the same sign in all splits. Reflected blocks share signs when they are grouped. This tests alignment at a common delay. The [decision about a fitted peak delay](api-guide.md#evidence-for-a-fitted-delay) also checks held-out alignment, subgroup agreement and consistency with the fitted value.
+
+### Legacy phase surrogates
+
+With `surrogates=N` both estimators compare each estimated modality with phase-randomized surrogates. A surrogate multiplies that modality's coefficients by $e^{i\varphi(\omega)}$ with an independent uniform phase per frequency, which keeps its spectrum and its agreement across participants and features and removes any phase relation to the other modalities. The data and every surrogate are refitted in full, and
 
 $$
 p=\frac{1+\#\{\text{surrogate objectives}\le\text{observed objective}\}}{S+1}
