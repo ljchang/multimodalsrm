@@ -10,6 +10,7 @@ from multimodalsrm import TimeSeries
 from multimodalsrm.bayesian import WhittleEstimator
 from multimodalsrm.bayesian.whittle import _matern32
 from multimodalsrm.bayesian.whittle_likelihood import CoherentWhittle
+from multimodalsrm.gp_align import GPAlign
 
 from .test_bayesian_whittle import (
     agreement,
@@ -95,12 +96,15 @@ def test_woodbury_matches_dense(taper, dt, missing, coherent):
 
 
 @pytest.mark.parametrize("latent", ["joint", "individual"])
-@pytest.mark.parametrize("factors, missing", [(1, False), (2, True)])
+@pytest.mark.parametrize("factors, missing", [(1, False), (2, False), (2, True)])
 def test_participant_systems_match_dense(latent, factors, missing):
     design = gaussian_design(dt=2.0)
-    data = masked_data(design) if missing else simulate(design, 3, participants=2, duration=40)
-    est = WhittleEstimator(data, latent=latent, noise="lowrank_ou", **spec(design, factors))
+    data = simulate(design, 3, participants=2, duration=40)
+    est = GPAlign(data, latent=latent, noise="lowrank_ou", **spec(design, factors))
     lik = est.likelihood
+    if missing:
+        # The general likelihood also handles masks. GPAlign requires complete runs.
+        lik = CoherentWhittle(est._problem(masked_data(design)), "lowrank_ou", latent=latent)
     rng = np.random.default_rng(51)
     x = jnp.asarray(est.problem.initial + 0.1 * rng.normal(size=lik.n))
     e = jnp.asarray(lik.start_extras() + 0.5 * rng.normal(size=lik.n_extra))

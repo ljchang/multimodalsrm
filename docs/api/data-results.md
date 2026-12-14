@@ -255,8 +255,6 @@ WhittleResult(
     notes=list(),
     coupling_results=dict(),
     participant_df=None,
-    latent="shared",
-    individual_fraction=0.0,
 )
 ```
 
@@ -286,8 +284,6 @@ WhittleResult(
 | `notes` | `list` | `list() (new per instance)` |
 | `coupling_results` | `dict[str, CouplingResult]` | `dict() (new per instance)` |
 | `participant_df` | `int &#124; None` | `None` |
-| `latent` | `str` | `"shared"` |
-| `individual_fraction` | `float` | `0.0` |
 
 Estimate returned by `whittle_estimate`.
 
@@ -334,11 +330,6 @@ search : dict
     improved the fit, in order. An anchor at or below 0.01% of its starting
     magnitude after the retries or a failed final sign check also gives
     `settled=False`.
-latent : str
-    Drive model chosen at construction.
-individual_fraction : float
-    Fraction of latent variance specific to each participant. Fixed at
-    zero for shared and one for individual. Estimated for joint.
 notes : list of str
     Conditions that limit how far the estimate can be trusted.
 

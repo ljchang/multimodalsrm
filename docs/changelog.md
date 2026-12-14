@@ -11,11 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Simultaneous recordings in Whittle fits.** Use `latent="individual"`
-  for independent participant drives or `latent="joint"` to estimate a
-  mixture of shared and individual drives. Both use one response per
-  modality and report timing conditional on coupling. The default remains
-  `latent="shared"`.
+- Experimental `GPAlign` and `gp_align` in `multimodalsrm.gp_align` fit
+  simultaneous recordings with shared, individual or joint drives.
+  Results include conditional timing intervals, component time courses,
+  modality shares and synchrony by factor and frequency band.
 
 - **Participant uncertainty for Whittle fits.** Pass `robust=True` for
   participant-clustered standard errors and Student t intervals conditional
