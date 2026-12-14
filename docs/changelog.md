@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Guidance on shared nuisance signals.** The guide now describes what to
+  check before attributing a cross-modal delay to a physiological response.
+  A slow signal common to all participants can pass the block test and bias
+  the fitted peak.
+
 - **Participant uncertainty for Whittle fits.** Pass `robust=True` for
   participant-clustered standard errors and Student t intervals conditional
   on the recording. The inverse Hessian remains the default.
