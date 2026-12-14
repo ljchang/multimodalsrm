@@ -19,7 +19,9 @@ from multimodalsrm import (
     estimate_responses,
     evaluate_coupling,
 )
-from multimodalsrm.coupling import _block_status
+from multimodalsrm.coupling import _block_results, _block_status
+
+from ..reference.hrf import hrf_recording
 
 
 def observations(seed=0, duration=600, *, unequal=False, envelope_null=False):
@@ -116,7 +118,17 @@ def test_block_status_requires_each_piece_of_evidence():
     assert "outside the block delay interval" in _block_status(test, 4, kernels)
     for delay in (-7, 7):
         assert "outside the -6 to 6 s block search" in _block_status(test, delay, kernels)
-    assert "kernel peak" in _block_status(test, 2, {**kernels, "B": Gamma(3, 1, 0)})
+    asymmetric = {**kernels, "B": Gamma(3, 1, 0)}
+    assert "no interior predicted alignment" in _block_status(test, 2, asymmetric)
+    assert _block_status(replace(test, predicted_lag=2.5), 7, asymmetric) == "timing compatible"
+    assert "outside" in _block_status(replace(test, predicted_lag=4), 2, asymmetric)
+    for change, reason in [
+        (dict(p=0.9), "block test"),
+        (dict(lag_ci=None), "delay interval"),
+        (dict(r_ci=(-0.1, 0.5)), "held-out"),
+        (dict(support={}), "support"),
+    ]:
+        assert reason in _block_status(replace(test, predicted_lag=2, **change), 2, asymmetric)
 
 
 def test_every_split_is_disjoint_and_has_its_complement():
@@ -548,3 +560,90 @@ def test_joint_study_cases(index, p, r, interval):
     else:
         assert result.lag is None
         assert result.r2_ci[0] == 0
+
+
+def test_prespecified_geometry_shifts_clocks_before_blocking():
+    data = observations(2, duration=300)
+    base = evaluate_coupling(data, "A", "B")
+    assert base == evaluate_coupling(data, "A", "B", lag_center=0, lag_half_width=6)
+    custom = evaluate_coupling(data, "A", "B", lag_half_width=4, block_seconds=36)
+    for runs in data.values():
+        y = runs["movie"]["B"]
+        runs["movie"]["B"] = TimeSeries(y.values, y.times + 5)
+    shifted = evaluate_coupling(data, "A", "B", lag_center=5, lag_half_width=4, block_seconds=36)
+    assert shifted.windows == custom.windows
+    assert shifted.blocks == 8 and shifted.patterns == 128
+    assert shifted.lag_grid == tuple(np.arange(1, 9.01, 0.25))
+    assert shifted.lag_profile == custom.lag_profile
+    assert shifted.p == custom.p
+    assert shifted.train_lag == custom.train_lag + 5
+    assert_allclose(shifted.lag_ci, np.array(custom.lag_ci) + 5)
+    assert "1 to 9 s" in shifted.summary()
+    edge = evaluate_coupling(data, "A", "B", lag_center=5, lag_half_width=1)
+    assert edge.p <= 0.05 and edge.lag_ci is None
+    assert "boundary" in edge.timing_reason
+    for bad in [
+        dict(lag_center=np.nan),
+        dict(lag_half_width=0.6),
+        dict(block_seconds=0),
+        dict(line_screen="bad"),
+    ]:
+        assert next(iter(bad)) in evaluate_coupling(data, "A", "B", **bad).reason
+
+
+def test_spectral_asymmetric_alignment_and_reversed_reference():
+    d = hrf_recording()
+    responses = dict(A=Response(Identity(), estimate=False), B=Response.hrf())
+    model = MultimodalSRM(
+        features=1,
+        latent_dt=1.0,
+        responses=responses,
+        random_state=0,
+        max_iter=30,
+        init="hybrid",
+        latent_timescale=1.5,
+        latent_ridge=0.1,
+    )
+    fit = estimate_responses(model, d, coupling="blocks", lag_starts=1, rounds=1)
+    check = fit.coupling_results["B"]
+    assert check.lag_center == 5 and check.blocks == 8
+    assert check.line_screen == "local"
+    assert check.lag_ci[0] <= check.predicted_lag <= check.lag_ci[1]
+    assert max(check.predicted_profile) == 1
+    assert not check.lag_ci[0] <= fit.peak_delay["B"].value <= check.lag_ci[1]
+    assert fit.peak_delay["B"].status == "timing compatible"
+    assert not fit.peak_delay["B"].established
+    assert fit.relative_width["B"].status == "conditional on coupling"
+    assert "does not establish the kernel peak" in fit.summary()
+    reverse = _block_results(d, "B", ["A"], 1, fit.kernels)["A"]
+    assert reverse.lag_center == -5
+    assert_allclose(reverse.predicted_profile, check.predicted_profile[::-1], atol=1e-11)
+    assert_allclose(reverse.predicted_lag, -check.predicted_lag)
+
+
+def test_local_line_screen_separates_broadband_alignment_from_tones():
+    data = hrf_recording()
+    for runs in data.values():
+        y = runs["run"]["B"]
+        runs["run"]["A"] = y
+    legacy = evaluate_coupling(data, "A", "B", block_seconds=30)
+    assert legacy.coincident and legacy.p is None
+    result = evaluate_coupling(data, "A", "B", block_seconds=30, line_screen="local")
+    assert result.p <= 0.05
+    for runs in data.values():
+        for m in "AB":
+            s = runs["run"][m]
+            v = s.values + 1.0 * np.cos(2 * np.pi * 0.094 * s.times[:, None])
+            runs["run"][m] = TimeSeries(v, s.times)
+    result = evaluate_coupling(data, "A", "B", block_seconds=30, line_screen="local")
+    assert result.coincident and result.p is None
+
+
+def test_local_screen_with_a_short_second_run():
+    data = observations(2, duration=300)
+    for runs in data.values():
+        runs["short"] = {
+            name: TimeSeries(s.values[:32], s.times[:32]) for name, s in runs["movie"].items()
+        }
+    result = evaluate_coupling(data, "A", "B", line_screen="local")
+    assert result.blocks == 11 and result.p is not None

@@ -78,7 +78,8 @@ def main():
         result = estimate_responses(model, data, coupling="blocks")
         print(label)
         print(result.summary())
-        # Only carry the estimated responses into the fit after checking the evidence.
+        # This Gaussian example requires an established peak. A compatible
+        # asymmetric response would leave established false.
         if result.peak_delay["slow"].established:
             fitted = model.set_params(responses=result.fixed_responses(responses)).fit(data)
             print("Fit at the estimated responses converged:", bool(fitted.converged_))

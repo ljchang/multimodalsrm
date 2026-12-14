@@ -151,7 +151,9 @@ Override individual bounds with `Response.hrf(bounds={"lag": (-2, 2)})`. Change 
 
 For R-MSRM, use `Response.hrf(r_prior=True)` to add the matching penalty or `Response.hrf(r_prior=True, pooling="partial", pooling_strength=4)` to allow participant differences. With partial pooling the prior applies to the group centre. To customize it, replace `prior` with a `KernelPrior` using `dataclasses.replace`. The default bounds allow a tail extending about 126 s. Check usable rows when dropping edges on short runs. The spectral estimator `estimate_responses` uses the shared response and bounds without a prior on its spectral objective.
 
-When the signals track one another, the relative time to peak can be well determined even when onset and scale trade off. Width intervals are uncalibrated. A narrow model interval alone cannot show that the modalities are coupled. Check the block test and held-out alignment separately. Its lag interval measures alignment in a frequency band and cannot establish the peak of an asymmetric response.
+When the signals track one another, the relative time to peak can be well determined even when onset and scale trade off. Width intervals are uncalibrated. A narrow model interval alone cannot show that the modalities are coupled. Check the block test and held-out alignment separately. Its lag interval measures alignment in a frequency band. For an asymmetric response, `"timing compatible"` means the fitted filters predict the observed alignment. The physical peak can still be wrong.
+
+For example, in a synthetic check with 22 people, 600 s at 10 Hz against a 2.1 s TR, the true positive gamma shape was 8 and the model assumed 6. Only 2 of 6 nominal 95% Whittle peak intervals covered the true peak, both with the ratio fixed and with it free. This small check used all six fits without selecting for compatibility. In a separate simulation with a misspecified undershoot, only 7 of 56 peak intervals covered the truth among fits passing a forward alignment check. That comparison used a single free scale and white-noise fitting. Treat the model interval as conditional on the response family and noise model.
 
 ### Checking coupling across participants
 
@@ -176,17 +178,36 @@ Reordering the roster gives the same result. Use stable IDs and the same run ord
 
 Use timestamps in seconds, with the true start offsets. Each modality needs one regular clock per run. The two clocks may differ. The diagnostic divides the common duration of each run into equal blocks, aiming for at least 30 s and 16 samples on the slower clock. Frequencies run from two cycles per block up to the smaller of 1/6 Hz and 80% of the slower Nyquist frequency.
 
+**Plan one window per pair before looking at the signals.** The standalone defaults are `lag_center=0` and `lag_half_width=6` in seconds. The test shifts the target clock back by the centre before choosing the overlap and applying the windows. The reported lags include the centre. The half-width must be a positive multiple of 0.25 s. A peak at an endpoint means the search may have cut off the maximum. It cannot locate the delay.
+
+For an EEG reference and an fMRI response at TR 2.1 s, a suitable plan based on a canonical haemodynamic peak is
+
+```python
+check = evaluate_coupling(
+    data,
+    "eeg",
+    "fmri",
+    lag_center=5,
+    lag_half_width=6,
+    block_seconds=30,
+    line_screen="local",
+)
+```
+
+`block_seconds` sets a minimum block duration in place of the default rule. Equal blocks use the available overlap. A short block can leave fewer than ten samples or three frequency bins. Choose the window using prior knowledge, never the fitted delay. The sign test accounts for searching one window. Trying several windows and keeping the smallest p-value invalidates that interpretation.
+
 **Gaps.** Keep the timestamps and mark missing samples in the `TimeSeries` mask. A gap in any feature leaves that person out of that block in the affected modality. A split contributes to a block with **at least two complete people on each side**. Each orientation of a partition needs at least six such blocks. If either falls short, both are left out. Blocks without a contributing split are dropped. Avoid interpreting the test if gaps depend on the sign of a response or on how well the modalities agree.
 
 Within each block the diagnostic removes a linear trend and tapers the data. It scales the available Fourier coefficients together to unit norm within each side of each split. Each person's features keep their own columns in the principal component analysis. An absent person's columns are zero for that block. People observed more often have more opportunities to influence the directions.
 
-The diagnostic averages squared cross-covariances over splits **at each delay**, then searches for the peak from −6 to 6 s. It repeats that search using the same target signs across all splits, directions and frequencies. Flipping a block preserves the masks, norms and principal directions. Where possible, blocks at equal distances from opposite ends of a run flip together. With at least six such groups it uses those groups, otherwise individual blocks. Through 12 sign units it enumerates all distinct patterns up to an overall sign. With more units it uses 999 random patterns plus the observation. More splits do not increase the number of independent signs.
+The diagnostic averages squared cross-covariances over splits **at each delay**, then searches the planned window for the peak (−6 to 6 s by default). It repeats that search using the same target signs across all splits, directions and frequencies. Flipping a block preserves the masks, norms and principal directions. Where possible, blocks at equal distances from opposite ends of a run flip together. With at least six such groups it uses those groups, otherwise individual blocks. Through 12 sign units it enumerates all distinct patterns up to an overall sign. With more units it uses 999 random patterns plus the observation. More splits do not increase the number of independent signs.
 
 | Read from `check` | Interpretation |
 | --- | --- |
 | `p`, `lag_grid`, `lag_profile` | One p-value for the whole search. The profile shows the average strength of alignment at each delay. It can have competing peaks. |
 | `r`, `r_ci` | Mean signed cosine and approximate 95% interval on later blocks. Early blocks determine one common delay and a pair of directions per split. One block is skipped. Scores are averaged across splits within each later block, then over blocks. |
 | `lag`, `lag_ci` | Delay from the full profile, in seconds, with an approximate 95% interval from perturbing each block's contributions together across splits. Positive means ratings later than faces in the example. Zero delay is possible even with strong coupling. |
+| `predicted_profile`, `predicted_lag` | For an eligible asymmetric pair in an estimator result, the predicted alignment curve scaled to a maximum of one and its interior peak in seconds. |
 | `support`, `support_blocks`, `timing_eligible` | With a delay and a positive lower bound for the held-out effect, the diagnostic compares two fixed subgroups within each side of each split. Eligibility requires a positive lower bound for average subgroup agreement in **each** modality. |
 | `participants`, `splits`, `clocks` | The full roster, assignments of people to groups, sampling rates and offsets. |
 | `block_counts`, `block_splits`, `windows`, `dropped` | For example, `check.block_counts["movie", 0]` counts complete people across the roster in each modality, reference first. `check.block_splits["movie", 0]` gives the number of contributing splits. The windows list retained blocks and frequencies. |
@@ -198,6 +219,8 @@ The score can be negative. Squaring it does not tell you how much of either moda
 The held-out effect needs seven blocks in all. Splits share the same training and scoring periods. Each contributing split needs two training blocks. A later block needs two people seen during training on each side of a contributing split. At least four later blocks must be scorable. Within each group, alternating people form fixed subgroups. Each modality needs at least four scored blocks with subgroup agreement available. See `effect_reason`, `timing_reason` and `support_reason`.
 
 The intervals describe variation across blocks for these people and fitted directions. They do not capture uncertainty from recruiting different people. Treat them cautiously with few blocks, changing groups or dependence between blocks. A single pair can drive detection. The subgroup checks help, but even a passing result does not guarantee that the effect is widespread.
+
+**Smooth signals and tones.** A broad peak can contain a large fraction of total power in a short, smooth recording. The default `line_screen="power"` withholds a test if a peak accounts for 35% of the power in one view or coincident peaks account for 12.5% each. The `"local"` screen keeps the single-view check. For coincident peaks it looks for at least 5% each and checks that at least one peak stands out from the surrounding four Fourier bins on each side. This is a screen for possible artefacts. It does not give an additional p-value. Sign symmetry applies to the planned test. Availability can itself depend on the signal, so the p-values among recordings that passed screening need not be uniform.
 
 Sustained common tones, repeated synchronised artefacts and time-reversed replays can produce small p-values. The automatic checks miss some of these and can also withhold short, high-dimensional recordings. Mask an unresolved artefact before testing. For an intentional within-run reversal, `reverse_control=True` requires six reflected groups and suppresses the effect and delay. Weak coupling can go undetected. Check the clocks and whether one delay makes sense across factors. **This test cannot establish a response width.**
 
@@ -223,17 +246,21 @@ Earlier single-split checks also found that erasing a 0.78 s clock offset reduce
 
 We recommend `coupling="blocks"` in `estimate_responses`, `WhittleEstimator.fit` and `whittle_estimate`. The estimator runs `evaluate_coupling` once for each estimated modality against the reference. It uses the original data, with times in seconds, rank `min(3, features)` and the diagnostic's default seed 0. The diagnostic has no effect on the fit and is skipped in jackknife and bootstrap refits. Each pair gets its own test. There is no adjustment for testing several modalities.
 
+**Estimator defaults.** Each DoubleGamma or DilatedDoubleGamma contributes a canonical 5 s and every other family contributes zero. Subtract the reference contribution from the target contribution to set the centre. The half-width stays at 6 s. Two double gammas cancel, and Gaussian pairs keep the symmetric window. When 16 slow samples span more than 30 s, the estimators use a minimum of 30 s or 14 slow samples, whichever is longer, and the local line screen. Otherwise they keep the standalone block length and power screen. These rules use only clock spacing and family names. A custom standalone calculation does not replace the estimator's recorded evidence.
+
 Read `result.peak_delay[m].status` and `result.coupling_results[m].summary()`. The status follows these checks in order.
 
 1. An unsettled final search gives `"not converged"`. A response parameter on a bound gives `"at bound"`. With Whittle this includes the reference if its response is estimated. The reference's delay relative to itself cannot be established.
 2. With no test requested, a settled interior delay is `"untested"`. If the block test cannot run, the status is `"unavailable (...)"` with the reason.
-3. The block p-value must be at most 0.05. The fitted relative peak delay must lie within −6 to 6 s. Wider model bounds do not widen this search.
+3. The block p-value must be at most 0.05. For Gaussian and identity pairs the fitted relative peak delay must lie within −6 to 6 s. Wider model bounds do not widen the search.
 4. The diagnostic must release a delay interval and a held-out effect interval. The lower limit of the effect interval must exceed zero. Both modalities must pass the subgroup agreement checks (`timing_eligible`).
-5. Both responses must be Gaussian or identity for this comparison. For example, a Gamma response can have a phase delay different from its peak. The fitted relative peak delay must lie inside the diagnostic's delay interval, including the endpoints.
+5. With Gaussian or identity filters on both sides, the fitted relative peak delay must lie inside the block interval, including its endpoints. A pass gives `"established"`. With any other filter, the predicted **block alignment** must have an interior maximum inside the interval. A pass gives `"timing compatible"` and `established` stays false.
 
-Missing intervals or support checks give `"unavailable (...)"`. Failed checks give `"not established (...)"` with a reason. Passing all checks gives `"established"`. This means the recordings support a delay estimate, which can be zero. The model's standard error and the block interval describe different uncertainties. Neither accounts for selecting estimates that passed these checks.
+For the asymmetric comparison we pass a common smooth drive through both fitted filters and sample it on the two clocks. The calculation integrates the expected cross-spectrum using the same local trend removal, taper, frequencies and lag grid. It uses a fixed drive spectrum proportional to $[1+(2\pi f)^2]^{-2}$ for frequency $f$ in Hz, with expected block powers in the normalization. It weights each block by the number of contributing splits. This approximates the alignment of a shared signal. It cannot reproduce every source of private noise or the learned directions. We compare the predicted maximum to the interval from perturbing the observed profile. This checks the location of the maximum only. A compatible fit can have an incorrect shape or peak time.
 
-**Widths stay conditional.** When the delay is established, `relative_width[m]` and the spectral `squared_width_difference[m]` say `"conditional on coupling"`. Otherwise they carry the delay's limitation. Their `established` properties are always false on the block route. Changes in how much signal is common at different frequencies can mimic smoothing.
+Missing intervals or support checks give `"unavailable (...)"`. Failed checks give `"not established (...)"` with a reason. An established delay can be zero. The model's standard error and the block interval describe different uncertainties. Neither accounts for selecting estimates that passed these checks.
+
+**Widths stay conditional.** When the delay is established or timing is compatible, `relative_width[m]` and the spectral `squared_width_difference[m]` say `"conditional on coupling"`. Otherwise they carry the delay's limitation. Their `established` properties are always false on the block route. Changes in how much signal is common at different frequencies can mimic smoothing.
 
 **Legacy comparisons.** To reproduce older analyses use `surrogates=N` alone. Combining it with `coupling="blocks"` raises an error. The legacy [phase test](model-mathematics.md#legacy-phase-surrogates) compares an estimated modality with all the others together. It keeps the original `result.coupling[m]` fields (`p_value` for spectral or `p` for Whittle, and `z` for both) and applies the old coupling decision to delays and widths alike. That label on a width is not independent evidence about smoothing. The block route stores only `coupling_results`, leaving `coupling` at its untested default.
 
@@ -406,7 +433,7 @@ print(result.summary())  # inspect the timing and tests before proceeding
 fitted = model.set_params(responses=result.fixed_responses(model.responses)).fit(training)
 ```
 
-The Gaussian rating delay can be checked directly. The Gamma peak for `bold` remains exploratory even if the pair shows coupling. `fixed_responses` preserves the configuration and fixes every kernel at its value in `result.kernels`. The final call updates `model` in place. Setting `init="spectral"` alone still lets the alternating fit change free responses.
+The Gaussian rating delay can be checked directly. The Gamma response for `bold` can be timing compatible while its physical peak remains exploratory. `fixed_responses` preserves the configuration and fixes every kernel at its value in `result.kernels`. The final call updates `model` in place. Setting `init="spectral"` alone still lets the alternating fit change free responses.
 
 Each estimated modality `m` has three `SpectralTiming` results relative to `result.reference`.
 

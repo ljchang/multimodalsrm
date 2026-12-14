@@ -520,10 +520,22 @@ effect once the prior and the bounds are centred on it. Returns
 to merge into `BayesianPriors(filters=...)` beside any shape priors.
 ## evaluate_coupling
 
-`from multimodalsrm import evaluate_coupling` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/coupling.py#L607)
+`from multimodalsrm import evaluate_coupling` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/coupling.py#L658)
 
 ```python
-evaluate_coupling(data, reference, target, *, rank=1, seed=0, reverse_control=False)
+evaluate_coupling(
+    data,
+    reference,
+    target,
+    *,
+    rank=1,
+    seed=0,
+    reverse_control=False,
+    lag_center=0.0,
+    lag_half_width=6.0,
+    block_seconds=None,
+    line_screen="power",
+)
 ```
 
 Test for a consistent lagged relation between two modalities in different people.
@@ -545,7 +557,17 @@ people on each side. Learn separate principal directions in each arm
 and average squared cross-covariances across splits at each lag.
 
 Choose `rank` (1 to 3 principal directions per modality) in advance.
-The test searches delays from −6 to 6 seconds and flips whole blocks or
+Prespecify one lag window in seconds. The target clock is shifted back
+by `lag_center` and the test searches ±`lag_half_width` around it
+in 0.25 s steps. A boundary maximum cannot locate a delay. The minimum
+block duration `block_seconds` defaults to the larger of 30 seconds
+and 16 slow samples. The default `line_screen="power"` checks whole-run
+power fractions. Use `"local"` for smooth signals to require a sharp
+peak for the coincident-line veto. Choose these settings before looking
+at the observations. Trying several windows and reporting the smallest
+p-value invalidates the test.
+
+The test flips whole blocks or
 reflected block pairs together across all directions, frequencies and
 splits. Under the null, each unit must allow an independent fair sign
 flip jointly across splits given the masks. A person's two modalities
@@ -564,7 +586,7 @@ unavailable. The diagnostic uses no fitted model parameters. Both response
 estimators can request it with `coupling="blocks"`.
 ## CouplingResult
 
-`from multimodalsrm import CouplingResult` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/coupling.py#L17)
+`from multimodalsrm import CouplingResult` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/coupling.py#L15)
 
 ```python
 CouplingResult(
@@ -600,6 +622,12 @@ CouplingResult(
     support_blocks=dict(),
     splits=(),
     block_splits=dict(),
+    lag_center=0.0,
+    lag_half_width=6.0,
+    block_seconds=None,
+    line_screen="power",
+    predicted_profile=(),
+    predicted_lag=None,
 )
 ```
 
@@ -638,6 +666,12 @@ CouplingResult(
 | `support_blocks` | `dict` | `dict() (new per instance)` |
 | `splits` | `tuple` | `()` |
 | `block_splits` | `dict` | `dict() (new per instance)` |
+| `lag_center` | `float` | `0.0` |
+| `lag_half_width` | `float` | `6.0` |
+| `block_seconds` | `float &#124; None` | `None` |
+| `line_screen` | `str` | `"power"` |
+| `predicted_profile` | `tuple` | `()` |
+| `predicted_lag` | `float &#124; None` | `None` |
 
 Evidence for coupling of the target to the reference across different people.
 
@@ -670,7 +704,11 @@ agreement available per modality when checking timing.
 in Hz) for retained blocks. `dropped` counts losses by cause. `units`
 counts independently signed groups and `patterns` includes the observation.
 `line` is the largest single-bin power fraction and `coincident` flags
-strong lines at the same frequency in both modalities.
+strong lines at the same frequency in both modalities. `line_screen`
+identifies the rule used. The lag grid is centred on `lag_center`.
+For eligible asymmetric pairs the estimators also supply a normalized
+`predicted_profile` and its interior maximum `predicted_lag`, in seconds.
+These describe expected block alignment, not a kernel peak time.
 
 ### CouplingResult.subjects
 
@@ -774,7 +812,11 @@ Request `coupling="blocks"` to run `evaluate_coupling` against the
 reference with times in seconds, rank `min(3, model.features)` and seed 0.
 For Gaussian or identity responses an interior, settled peak delay needs
 p <= 0.05, a positive held-out effect interval, within-modality support
-and agreement with the diagnostic's delay interval inside ±6 s. Widths
+and agreement with the diagnostic's delay interval inside ±6 s.
+For asymmetric responses `"timing compatible"` compares predicted
+block alignment with that interval, without establishing the peak.
+Double gammas contribute 5 s to the planned window centre, target
+minus reference. Slow clocks use shorter blocks and local line checks. Widths
 cannot be established by this test. Alternatively, `surrogates` requests
 the legacy phase-randomization test (at least 19 to reach p = 0.05).
 By default neither test runs.

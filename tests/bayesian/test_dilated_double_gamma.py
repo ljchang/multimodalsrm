@@ -19,6 +19,8 @@ from multimodalsrm.bayesian.response_quadrature import ResponseQuadrature
 from multimodalsrm.bayesian.response_scope import validate_posterior_responses
 from multimodalsrm.bayesian.state_space_responses import ResponseStateSpace
 
+from ..reference.hrf import hrf_recording
+
 
 def test_hrf_priors_only_include_free_coordinates():
     responses = {
@@ -125,3 +127,24 @@ def test_whittle_hrf_reconstructs_tied_scales(hrf_data):
     assert k.peak_scale == k.undershoot_scale
     assert set(fit.parameters) == {("brain", "peak_scale"), ("brain", "lag")}
     assert k.undershoot_ratio == 1 / 6
+
+
+def test_whittle_hrf_alignment_is_not_a_peak_claim():
+    responses = dict(A=Response(Identity(), estimate=False), B=Response.hrf())
+    estimator = WhittleEstimator(
+        hrf_recording(),
+        features=1,
+        responses=responses,
+        priors=BayesianPriors(noise=Prior.lognormal(-1.0, 1.0), filters=hrf_priors(responses)),
+        length_scale=1.5,
+        response_quadrature_order=16,
+        noise="white",
+    )
+    fit = estimator.fit(coupling="blocks", hessian=False)
+    check = fit.coupling_results["B"]
+    assert check.lag_grid[0] == -1 and check.lag_grid[-1] == 11
+    assert check.lag_ci[0] <= check.predicted_lag <= check.lag_ci[1]
+    assert "predicted alignment" in fit.summary()
+    assert fit.peak_delay["B"].status == "timing compatible"
+    assert not fit.peak_delay["B"].established
+    assert fit.relative_width["B"].status == "conditional on coupling"
