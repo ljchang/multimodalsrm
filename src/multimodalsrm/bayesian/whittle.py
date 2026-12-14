@@ -12,8 +12,9 @@ Procedure
     2. From the package's data-based start, each estimated response's timing
        parameter (its lag if free, otherwise its first free scale) is held at
        grid values across its bounds while everything else is fitted.
-    3. Every parameter is released from the best grid fit; the lowest objective
-       over the scans is the estimate.
+    3. Every parameter is released from the best grid fit. If the winning
+       one-factor fit leaves the positive sign anchor near zero, restart
+       with the other loadings reversed. Keep the lowest usable objective.
     4. Standard errors come from the inverse Hessian, with the rotation of
        factors held fixed, and by the delta method for peak delays and widths.
        ``bootstrap`` adds parametric-bootstrap standard errors.
@@ -59,6 +60,7 @@ TAPER = 0.2
 SCALE_LIKE = ("scale", "peak_scale", "decay", "width")
 OPTIMIZER = dict(maxiter=3000, ftol=1e-12, gtol=1e-6, maxcor=50, maxls=40)
 BOUND_TOLERANCE = 1e-3
+ANCHOR_TOLERANCE = 1e-4  # fraction of the anchor's starting magnitude
 # Apply the MAP fitter's gradient threshold even after a small objective decrease.
 STATIONARY = dict(absolute=1e-3, relative=1e-6)
 MISSING_NOTE = (
@@ -149,8 +151,7 @@ def _surrogate_task(token, spec, coefficients, x0):
 def _bootstrap_task(token, spec, simulated, u):
     """One bootstrap replicate's refit, in a worker process."""
     estimator = _worker_estimator(token, spec)
-    lik = estimator.likelihood
-    return _plain(estimator._solve(lik, lik.data_for(estimator._problem(simulated)), np.asarray(u)))
+    return _plain(estimator._refit(simulated, np.asarray(u)))
 
 
 def _plain(fit):
@@ -298,7 +299,8 @@ class WhittleResult:
         Estimated modality to the legacy surrogate test: ``p``, ``z``, the surrogates'
         objectives and lags.
     at_bounds : list of str
-        Response and noise parameters resting on a bound.
+        Response and noise parameters resting on a bound, and a one-factor
+        sign anchor that remained near zero after restarting.
     noise : dict
         Modality to fitted noise components, medians over participants.
         For ``"lowrank_ou"``, ``private_variance`` sums the private latent's
@@ -314,6 +316,9 @@ class WhittleResult:
         entry at most ``max(0.001, 1e-6 * abs(objective))``), and the number of
         ``unsettled`` runs among the scans and releases. A small objective decrease
         can give ``stop="converged"`` even when the gradient is still large.
+        For one factor, ``anchor_restarts`` counts extra releases in the main
+        search. An anchor at or below 0.01% of its starting magnitude after
+        the retries also gives ``settled=False``.
     notes : list of str
         Conditions that limit how far the estimate can be trusted.
     """
@@ -514,6 +519,39 @@ class WhittleEstimator:
         values = jnp.asarray(np.asarray(pin[1], float))
         return _minimize(lambda u: function(jnp.asarray(u), values, d), u0)
 
+    def _orient(self, lik, d, x0, best, runs):
+        """Retry a one-factor fit whose positive sign anchor collapsed."""
+        if lik.K != 1 or best["failed"]:
+            return best
+        p = self.problem
+        anchor = p.indices["loading", *p.anchor]
+        limit = ANCHOR_TOLERANCE * x0[anchor]
+        x = lik.physical(best["u"])
+        # Near zero the anchor's exponential transform hides its physical
+        # gradient. Reset it and reverse the other loadings together.
+        sign, restarts = -1, 0
+        while x[anchor] <= limit:
+            best["settled"] = False
+            best["anchor_at_bound"] = True
+            if restarts == 2:
+                break
+            start = x[: lik.n].copy()
+            start[: lik.nk] *= sign
+            start[anchor] = x0[anchor]
+            start = p.to_unconstrained(_interior(p, start))
+            trial = self._solve(lik, d, np.concatenate([start, x[lik.n :]]))
+            runs.append(trial)
+            restarts += 1
+            # A better fit can still sacrifice the anchor. Retry from that
+            # fit, or try the original signs if the first restart lost.
+            if _better(trial, best):
+                best = trial
+                x = lik.physical(best["u"])
+            else:
+                sign = 1
+        best["anchor_restarts"] = restarts
+        return best
+
     def _search(self, lik, d, x0):
         """Pinned scans and releases. Returns the best released run, the scans and all runs."""
         p = self.problem
@@ -537,6 +575,7 @@ class WhittleEstimator:
             if best is None or _better(released, best):
                 best = released
             start = best["u"]
+        best = self._orient(lik, d, x0, best, runs)
         return best, profiles, runs
 
     def _hessian(self, v, d):
@@ -776,6 +815,17 @@ class WhittleEstimator:
                     )
         return out
 
+    def _refit(self, simulated, u):
+        """Bootstrap from the fitted optimum, without repeating the scan."""
+        lik = self.likelihood
+        d = lik.data_for(self._problem(simulated))
+        fit = self._solve(lik, d, u)
+        if lik.K == 1:
+            runs = [fit]
+            fit = self._orient(lik, d, lik.physical(u), fit, runs)
+            fit["nonfinite"] = sum(r["nonfinite"] for r in runs)
+        return fit
+
     def _bootstrap(self, data, u, replicates, seed, n_jobs=1):
         """Parametric bootstrap: simulated datasets, each refitted from the estimate."""
         lik = self.likelihood
@@ -789,10 +839,7 @@ class WhittleEstimator:
             tasks = [(self._token, self._init, simulated, np.asarray(u)) for simulated in datasets]
             fits = ordered_tasks(_bootstrap_task, tasks, n_jobs)
         else:
-            fits = (
-                self._solve(lik, lik.data_for(self._problem(self.simulate(v, rng, data=data))), u)
-                for _ in range(replicates)
-            )
+            fits = (self._refit(self.simulate(v, rng, data=data), u) for _ in range(replicates))
         for fit in fits:
             nonfinite += fit["nonfinite"]
             xb = lik.physical(fit["u"])[: lik.n]
@@ -904,6 +951,9 @@ class WhittleEstimator:
             notes.append(
                 "the search ended on a non-finite objective or gradient; the estimate is unusable"
             )
+        elif best.get("anchor_at_bound"):
+            at_bounds.append(f"sign anchor {p.anchor} near zero")
+            notes.append("the sign anchor remained near zero after restarting the search")
         elif not best["settled"]:
             reason = {
                 "converged": "stopped on a small objective decrease",
@@ -945,6 +995,8 @@ class WhittleEstimator:
             x=v,
             notes=notes,
         )
+        if lik.K == 1:
+            result.search["anchor_restarts"] = best.get("anchor_restarts", 0)
         measured = time.perf_counter()
         spread = np.full(len(names) + 2 * len(self.estimated), np.nan)
         if bootstrap:

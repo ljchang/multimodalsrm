@@ -729,6 +729,58 @@ def test_search_endpoints_say_how_they_ended(gaussian, monkeypatch):
     assert whittle._ended(None, 5.0, np.nan, "converged", 1, 0)["failed"]
 
 
+@pytest.mark.parametrize("seed, upper", [(0, 3399.6), (3, 3389.0)])
+def test_anchor_restart_recovers_the_one_factor_orientation(seed, upper):
+    # Both releases used to sacrifice the positive loading. Only seed 3 lost its SE.
+    design = gaussian_design()
+    data = simulate(design, seed, participants=3, duration=100.0, factors=1)
+    estimator = WhittleEstimator(data, noise="white", scan_step=7.0, **spec(design, factors=1))
+    result = estimator.fit(random_state=seed)
+    anchor = result.keys.index(estimator.problem.anchor)
+    assert result.objective < upper
+    assert result.loadings[anchor, 0] > 0.01
+    assert result.search["settled"] and not result.at_bounds
+    assert not result.hessian["negative"] and np.isfinite(result.peak_delay["slow"].se)
+
+
+def test_anchor_restart_cannot_hide_a_remaining_boundary(monkeypatch):
+    from multimodalsrm.bayesian.whittle import _ended
+
+    design = gaussian_design()
+    data = simulate(design, 3, participants=3, duration=100.0, factors=1)
+    data = dict(reversed(data.items()))  # The sign anchor need not be the first loading.
+    estimator = WhittleEstimator(data, scan_step=7.0, **spec(design, factors=1))
+    p = estimator.problem
+    anchor = p.indices["loading", *p.anchor]
+    calls = []
+
+    def solve(lik, d, u0, pin=None):
+        if pin is not None:
+            return _ended(u0, 10.0, 0.0, "converged", 1, 0)
+        calls.append(lik.physical(u0))
+        if len(calls) == 1:
+            # A collapsed loading with a tiny transformed gradient.
+            u = u0.copy()
+            u[anchor] = np.log(1e-10)
+            return _ended(u, 5.0, 0.0, "converged", 1, 0)
+        # Neither a failed retry nor a worse interior fit should win.
+        gradient = np.nan if len(calls) == 2 else 0.0
+        return _ended(u0, 6.0, gradient, "converged", 1, 0)
+
+    monkeypatch.setattr(estimator, "_solve", solve)
+    result = estimator.fit(hessian=False)
+    assert result.objective == 5.0 and result.search["anchor_restarts"] == 2
+    nk = estimator.likelihood.nk
+    other = np.arange(nk) != anchor
+    first, flipped, reset = (x[:nk] for x in calls)
+    np.testing.assert_allclose(flipped[other], -first[other])
+    np.testing.assert_allclose(reset, first)
+    assert not result.search["settled"] and result.search["stop"] == "converged"
+    assert result.peak_delay["slow"].status == "not converged"
+    assert any("sign anchor" in hit for hit in result.at_bounds)
+    assert "near zero" in result.summary()
+
+
 def test_small_objective_decrease_is_not_stationarity_with_a_tight_prior():
     design = gaussian_design()
     data = simulate(design, 0, participants=3, duration=100.0, factors=1)

@@ -228,7 +228,7 @@ Independently transform this participant on new stimulus runs.
 
 ## WhittleResult
 
-`from multimodalsrm.bayesian import WhittleResult` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L281)
+`from multimodalsrm.bayesian import WhittleResult` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L282)
 
 ```python
 WhittleResult(
@@ -302,7 +302,8 @@ coupling : dict
     Estimated modality to the legacy surrogate test: `p`, `z`, the surrogates'
     objectives and lags.
 at_bounds : list of str
-    Response and noise parameters resting on a bound.
+    Response and noise parameters resting on a bound, and a one-factor
+    sign anchor that remained near zero after restarting.
 noise : dict
     Modality to fitted noise components, medians over participants.
     For `"lowrank_ou"`, `private_variance` sums the private latent's
@@ -318,6 +319,9 @@ search : dict
     entry at most `max(0.001, 1e-6 * abs(objective))`), and the number of
     `unsettled` runs among the scans and releases. A small objective decrease
     can give `stop="converged"` even when the gradient is still large.
+    For one factor, `anchor_restarts` counts extra releases in the main
+    search. An anchor at or below 0.01% of its starting magnitude after
+    the retries also gives `settled=False`.
 notes : list of str
     Conditions that limit how far the estimate can be trusted.
 
@@ -329,7 +333,7 @@ WhittleResult.summary()
 
 ## Timing
 
-`from multimodalsrm.bayesian import Timing` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L248)
+`from multimodalsrm.bayesian import Timing` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L249)
 
 ```python
 Timing(value, se, status="untested", se_bootstrap=None)
