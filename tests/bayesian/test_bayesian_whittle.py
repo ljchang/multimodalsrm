@@ -722,6 +722,10 @@ def test_search_endpoints_say_how_they_ended(gaussian, monkeypatch):
     assert steep["stop"] == "budget" and not steep["settled"] and not steep["failed"]
     rejected = whittle._minimize(lambda u: (np.nan, u), np.ones(3))
     assert rejected["failed"] and rejected["stop"] == "non-finite" and not rejected["settled"]
+    # A sign reversal reached log(anchor) = -11932 and a spuriously low,
+    # finite objective. Reject the step before evaluating outside support.
+    underflow = whittle._minimize(bowl, np.array([0.0, -11932.0]), anchor=1)
+    assert underflow["failed"] and underflow["nonfinite"] == 1
     assert whittle._better(done, rejected) and not whittle._better(rejected, done)
     # A line search that gives up at a stationary point is still settled; elsewhere it is not.
     assert whittle._ended(None, 5.0, 1e-9, "line search", 1, 0)["settled"]
@@ -772,13 +776,98 @@ def test_anchor_restart_cannot_hide_a_remaining_boundary(monkeypatch):
     assert result.objective == 5.0 and result.search["anchor_restarts"] == 2
     nk = estimator.likelihood.nk
     other = np.arange(nk) != anchor
-    first, flipped, reset = (x[:nk] for x in calls)
+    assert len(calls) == 3 + result.search["relative_restarts"]
+    first, flipped, reset = (x[:nk] for x in calls[:3])
     np.testing.assert_allclose(flipped[other], -first[other])
     np.testing.assert_allclose(reset, first)
     assert not result.search["settled"] and result.search["stop"] == "converged"
     assert result.peak_delay["slow"].status == "not converged"
     assert any("sign anchor" in hit for hit in result.at_bounds)
     assert "near zero" in result.summary()
+
+
+def test_relative_sign_release_recovers_opposite_polarities_between_lag_pins():
+    # Every pin is an odd half-cycle away. The scan settles with both
+    # modalities positive and a healthy anchor, compensating with a 6 s lag.
+    rng = np.random.default_rng(0)
+    t = np.arange(160.0)
+    signal = np.cos(2 * np.pi * t / 12) + 0.35 * np.cos(2 * np.pi * t / 17)
+    data = {}
+    for s in range(4):
+        data[s] = {"run": {}}
+        for name, y in (("fast", signal), ("slow", -signal)):
+            values = y + 0.45 * rng.normal(size=len(t))
+            data[s]["run"][name] = TimeSeries(values[:, None], t)
+    kernel = Gaussian(1.0, 0.0)
+    free = {"lag": ((-24.0, 24.0), Prior.normal(0.0, 5.0), 0.0)}
+    design = dict(fast=modality(kernel, 1, 0.7), slow=modality(kernel, 1, 0.7, free=free))
+    result = whittle_estimate(
+        data, **spec(design, 1), noise="white", scan_step=12.0, random_state=0, hessian=False
+    )
+    assert abs(result.peak_delay["slow"].value) < 0.1
+    for w, (_, m, _) in zip(result.loadings[:, 0], result.keys):
+        assert (w > 0) == (m == "fast")
+    assert result.search["settled"] and result.search["anchor_restarts"] == 0
+    assert result.search["relative_updates"] == ["slow"]
+
+
+def test_relative_sign_search_rechecks_other_modalities_and_preserves_the_anchor(monkeypatch):
+    from multimodalsrm.bayesian.whittle import _ended
+
+    design = gaussian_design()
+    design.update(left=design["fast"], right=design["fast"])
+    data = simulate(design, 1, participants=2, duration=60.0, factors=1)
+    estimator = WhittleEstimator(data, reference="left", noise="white", **spec(design, 1))
+    p = estimator.problem
+    anchor = p.anchor[1]
+    others = set(p.modalities) - {anchor}
+    seen = []
+
+    def solve(lik, d, u0, pin=None):
+        # Two relative signs must change. The anchor's own reversal is
+        # represented by reversing its complement.
+        x = lik.physical(u0)
+        negative = {m for w, (_, m, _) in zip(x, p.keys) if w < 0}
+        assert anchor not in negative
+        seen.append(negative)
+        objective = len(negative ^ {"left", "right"})
+        return _ended(u0, objective, 0.0, "converged", 1, 0)
+
+    monkeypatch.setattr(estimator, "_solve", solve)
+    result = estimator.fit(hessian=False)
+    assert others in seen
+    assert result.objective == 0 and result.search["settled"]
+    assert len(result.search["relative_updates"]) == 2
+    assert result.evaluations == len(seen)
+
+
+@pytest.mark.parametrize("case", ["tie", "failed", "settles"])
+def test_relative_sign_check_on_a_tie_or_failure(monkeypatch, case):
+    from multimodalsrm.bayesian.whittle import _ended
+
+    design = gaussian_design()
+    data = simulate(design, 1, participants=2, duration=60.0, factors=1)
+    estimator = WhittleEstimator(data, noise="white", **spec(design, 1))
+
+    def solve(lik, d, u0, pin=None):
+        reversed_sign = np.any(lik.physical(u0)[: lik.nk] < 0)
+        objective = 1.0 - 1e-10 if reversed_sign else 1.0
+        gradient = 1.0 if case == "settles" and not reversed_sign else 0.0
+        if case == "failed" and reversed_sign:
+            gradient = np.nan
+        return _ended(u0, objective, gradient, "converged", 1, 0)
+
+    monkeypatch.setattr(estimator, "_solve", solve)
+    result = estimator.fit(hessian=False)
+    if case == "settles":
+        assert result.objective < 1.0 and result.search["settled"]
+        assert result.search["relative_restarts"] == 4
+        return
+    assert result.objective == 1.0 and result.search["settled"] == (case == "tie")
+    assert result.search["relative_restarts"] == 2 and not result.search["relative_updates"]
+    if case == "failed":
+        assert result.peak_delay["slow"].status == "not converged"
+        assert "relative sign" in result.summary()
 
 
 def test_small_objective_decrease_is_not_stationarity_with_a_tight_prior():

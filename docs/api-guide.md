@@ -294,7 +294,27 @@ has a near-zero anchor, it tries once more. The lowest usable objective wins.
 The same check applies to surrogate searches and bootstrap refits.
 `search["anchor_restarts"]` counts the extra attempts in the main fit.
 If the anchor stays near zero, `at_bounds` names it, `settled` is false and
-timing is `"not converged"` even if an SE is available.
+timing is `"not converged"` even if an SE is available. The optimizer rejects
+steps where the positive anchor would underflow to zero and counts them
+in `nonfinite`.
+
+A one-factor fit can also get the sign of one modality wrong and compensate
+with a different delay or response shape. The search reverses that modality's
+shared loadings and refits all parameters twice, starting once with the fitted
+responses and once with the free response parameters at their prior medians.
+It keeps the better fit and repeats the check after an improvement. Objective
+differences within `sqrt(machine epsilon) * max(1, abs(objective))` count as
+ties. The original fit wins a tie unless the lower objective also resolves
+a convergence failure. With two modalities there is one relative
+sign. With more, the search checks each modality in turn, reversing all the
+others instead if needed to keep the anchor positive. This checks individual
+reversals without trying every combination.
+
+`search["relative_restarts"]` counts these extra releases in the main fit.
+`search["relative_updates"]` lists the modalities whose reversal led to a
+better fit, in order. An unusable endpoint in the final check leaves
+`settled` false. The same search applies to surrogates and bootstrap refits.
+Fits with several factors skip both sign checks.
 
 **Speed.** A fit is a few thousand evaluations of the likelihood, so its cost is the cost of one evaluation. On recordings of 27 participants with 36 features and 504 samples each (3,876 parameters), one evaluation with its gradient took 0.24 s on eight CPU cores and 0.004 s on an NVIDIA RTX PRO 6000, with the same value; a complete fit with standard errors took 466 s and 100 s, with the same estimates. JAX uses a GPU when its CUDA build is installed and one is visible; nothing in the call changes. Only the legacy surrogate test and bootstrap repeat the search. For these refits on CPUs pass `n_jobs`.
 

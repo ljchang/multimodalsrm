@@ -14,7 +14,8 @@ Procedure
        grid values across its bounds while everything else is fitted.
     3. Every parameter is released from the best grid fit. If the winning
        one-factor fit leaves the positive sign anchor near zero, restart
-       with the other loadings reversed. Keep the lowest usable objective.
+       with the other loadings reversed. Check each distinct reversal of one
+       modality's shared loadings, releasing all parameters again.
     4. Standard errors come from the inverse Hessian, with the rotation of
        factors held fixed, and by the delta method for peak delays and widths.
        ``bootstrap`` adds parametric-bootstrap standard errors.
@@ -61,6 +62,8 @@ SCALE_LIKE = ("scale", "peak_scale", "decay", "width")
 OPTIMIZER = dict(maxiter=3000, ftol=1e-12, gtol=1e-6, maxcor=50, maxls=40)
 BOUND_TOLERANCE = 1e-3
 ANCHOR_TOLERANCE = 1e-4  # fraction of the anchor's starting magnitude
+LOG_TINY = np.log(np.finfo(float).tiny)
+SIGN_TOLERANCE = np.sqrt(np.finfo(float).eps)  # relative tie between independent releases
 # Apply the MAP fitter's gradient threshold even after a small objective decrease.
 STATIONARY = dict(absolute=1e-3, relative=1e-6)
 MISSING_NOTE = (
@@ -158,12 +161,17 @@ def _plain(fit):
     return {k: np.asarray(v) if k == "u" else v for k, v in fit.items()}
 
 
-def _minimize(value_gradient, u0):
-    """One L-BFGS-B run. Non-finite evaluations are rejected and counted."""
+def _minimize(value_gradient, u0, anchor=None):
+    """One L-BFGS-B run. Reject non-finite evaluations and sign-anchor underflow."""
     count, bad = [0], [0]
 
     def evaluate(u):
         count[0] += 1
+        # JAX flushes subnormals to zero. Such a step leaves the positive
+        # anchor's support and can still return a spuriously low finite loss.
+        if anchor is not None and u[anchor] < LOG_TINY:
+            bad[0] += 1
+            return REJECTED, np.zeros(len(u))
         value, gradient = value_gradient(u)
         value, gradient = float(value), np.asarray(gradient, float)
         if not (np.isfinite(value) and np.isfinite(gradient).all()):
@@ -308,7 +316,7 @@ class WhittleResult:
     loadings : ndarray
         One row per entry of ``keys`` (participant, modality, feature).
     nonfinite : int
-        Objective evaluations that were not finite and were rejected.
+        Evaluations rejected for non-finite values or sign-anchor underflow.
     search : dict
         How the search ended: ``stop`` (``"converged"``, ``"budget"``, ``"line search"``
         or ``"non-finite"``), the largest ``gradient`` entry in the search coordinates,
@@ -316,9 +324,12 @@ class WhittleResult:
         entry at most ``max(0.001, 1e-6 * abs(objective))``), and the number of
         ``unsettled`` runs among the scans and releases. A small objective decrease
         can give ``stop="converged"`` even when the gradient is still large.
-        For one factor, ``anchor_restarts`` counts extra releases in the main
-        search. An anchor at or below 0.01% of its starting magnitude after
-        the retries also gives ``settled=False``.
+        For one factor, ``anchor_restarts`` and ``relative_restarts`` count
+        extra releases for the positive anchor and relative signs in the main
+        search. ``relative_updates`` lists the modalities whose reversal starts
+        improved the fit, in order. An anchor at or below 0.01% of its starting
+        magnitude after the retries or a failed final sign check also gives
+        ``settled=False``.
     notes : list of str
         Conditions that limit how far the estimate can be trusted.
     """
@@ -513,16 +524,16 @@ class WhittleEstimator:
 
     def _solve(self, lik, d, u0, pin=None):
         _, jnp, _, _ = runtime()
+        p = self.problem
+        anchor = p.indices["loading", *p.anchor] if lik.K == 1 else None
         if pin is None:
-            return _minimize(lambda u: lik.value_gradient(jnp.asarray(u), d), u0)
+            return _minimize(lambda u: lik.value_gradient(jnp.asarray(u), d), u0, anchor)
         function = lik.pinned_value_gradient(pin[0])
         values = jnp.asarray(np.asarray(pin[1], float))
-        return _minimize(lambda u: function(jnp.asarray(u), values, d), u0)
+        return _minimize(lambda u: function(jnp.asarray(u), values, d), u0, anchor)
 
-    def _orient(self, lik, d, x0, best, runs):
+    def _orient_anchor(self, lik, d, x0, best, runs):
         """Retry a one-factor fit whose positive sign anchor collapsed."""
-        if lik.K != 1 or best["failed"]:
-            return best
         p = self.problem
         anchor = p.indices["loading", *p.anchor]
         limit = ANCHOR_TOLERANCE * x0[anchor]
@@ -550,6 +561,58 @@ class WhittleEstimator:
             else:
                 sign = 1
         best["anchor_restarts"] = restarts
+        return best
+
+    def _orient(self, lik, d, x0, best, runs):
+        """Check the global sign anchor and each distinct single-modality reversal."""
+        if lik.K != 1 or best["failed"]:
+            return best
+        p = self.problem
+        best = self._orient_anchor(lik, d, x0, best, runs)
+        anchors = best["anchor_restarts"]
+        # With two modalities the two reversals differ only by a global sign.
+        # Reverse the complement when necessary to keep the anchor positive.
+        flips = {}
+        for m in p.modalities:
+            if lik.M == 1 or (lik.M == 2 and m == self.reference):
+                continue
+            flips[m] = [i for i, key in enumerate(p.keys) if (key[1] == m) != (p.anchor[1] == m)]
+        filters = list(self.free.values())
+        restarts, updates = 0, []
+        while flips:
+            incumbent = best
+            x = lik.physical(incumbent["u"])
+            failed = False
+            for m, rows in flips.items():
+                start = x[: lik.n].copy()
+                start[rows] *= -1
+                # A shifted response can compensate for the wrong sign. Check
+                # both the fitted filters and the original prior medians.
+                for reset in (False, True):
+                    if reset:
+                        start[filters] = p.initial[filters]
+                    u = p.to_unconstrained(_interior(p, start))
+                    trial = self._solve(lik, d, np.concatenate([u, x[lik.n :]]))
+                    runs.append(trial)
+                    restarts += 1
+                    failed |= trial["failed"]
+                    if _better(trial, best):
+                        best, winner = trial, m
+            # Keep the original Hessian evaluation point on numerical ties,
+            # unless the lower endpoint also resolves a convergence failure.
+            tolerance = SIGN_TOLERANCE * max(1.0, abs(incumbent["objective"]))
+            settles = best["settled"] and not incumbent["settled"]
+            if incumbent["objective"] - best["objective"] <= tolerance and not settles:
+                best = incumbent
+                if failed:
+                    best["settled"] = False
+                    best["relative_failed"] = True
+                break
+            updates.append(winner)
+            # A new optimum changes the sign comparisons, including for other modalities.
+            best = self._orient_anchor(lik, d, x0, best, runs)
+            anchors += best["anchor_restarts"]
+        best.update(anchor_restarts=anchors, relative_restarts=restarts, relative_updates=updates)
         return best
 
     def _search(self, lik, d, x0):
@@ -954,6 +1017,8 @@ class WhittleEstimator:
         elif best.get("anchor_at_bound"):
             at_bounds.append(f"sign anchor {p.anchor} near zero")
             notes.append("the sign anchor remained near zero after restarting the search")
+        elif best.get("relative_failed"):
+            notes.append("a relative sign check ended without a usable objective or gradient")
         elif not best["settled"]:
             reason = {
                 "converged": "stopped on a small objective decrease",
@@ -997,6 +1062,8 @@ class WhittleEstimator:
         )
         if lik.K == 1:
             result.search["anchor_restarts"] = best.get("anchor_restarts", 0)
+            result.search["relative_restarts"] = best.get("relative_restarts", 0)
+            result.search["relative_updates"] = best.get("relative_updates", [])
         measured = time.perf_counter()
         spread = np.full(len(names) + 2 * len(self.estimated), np.nan)
         if bootstrap:

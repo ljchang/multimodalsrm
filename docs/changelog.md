@@ -120,6 +120,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A one-factor Whittle fit could settle at the wrong relative sign.**
+  A change in response shape or delay could mask a reversal of one
+  modality's shared loadings, even with a healthy sign anchor. The search
+  now checks each distinct single-modality reversal with both fitted and
+  reset responses, including in surrogate and bootstrap refits. The
+  `search` record counts these releases and lists which improved the fit.
 - **A one-factor Whittle fit could lose its sign anchor.** The loading
   constrained to be positive could collapse toward zero, leaving a worse
   fit and sometimes undefined standard errors. The search now retries
