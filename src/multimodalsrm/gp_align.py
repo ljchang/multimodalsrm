@@ -5,9 +5,12 @@ from functools import cached_property
 
 import numpy as np
 
+from ._alignment_report import alignment_report
+from ._common_rank import CommonRank, common_rank
 from ._conditional_timing import ConditionalTiming, _conditional_timing
 from ._pairing import PairingResult, evaluate_pairing
 from ._projected_pairing import ProjectedPairingResult
+from ._response_pooling import ResponsePool
 from .bayesian._backend import runtime
 from .bayesian.fitting import initial_points
 from .bayesian.whittle import Timing, _better, _interior, _WhittleFit
@@ -21,14 +24,22 @@ class GPAlignResult:
 
     The fitted loadings follow keys in participant, modality, feature order.
     Use peak_delay[modality].interval(0.95) for conditional intervals. The
-    individual_fraction is a single model parameter across all frequencies.
+    individual_fraction is a model parameter, fixed at one for individual
+    drives. Use report() for measured synchrony. The spectrum records
+    fitted lengths and their shares of unit latent variance.
     latent identifies the selected model. search["requested"] records the
     requested mode, and search["objectives"] includes the alternatives.
     pairing holds optional participant pairing tests by estimated modality.
+    With hierarchical pooling, peak_delay and kernels describe the group.
+    individual_peak_delay and individual_kernels are indexed by person,
+    then target. spread and zero_probability give posterior mean SDs and
+    probabilities of exact pooling by target and coordinate. The search,
+    objective and x describe the initial common fit in this case.
     """
 
     latent: str
     individual_fraction: float
+    spectrum: dict
     peak_delay: dict
     kernels: dict
     loadings: np.ndarray
@@ -42,13 +53,35 @@ class GPAlignResult:
     _noise: str = field(repr=False)
     pairing: dict[str, PairingResult | ProjectedPairingResult] = field(default_factory=dict)
 
+    individual_kernels: dict = field(default_factory=dict)
+    individual_peak_delay: dict = field(default_factory=dict)
+    spread: dict = field(default_factory=dict)
+    zero_probability: dict = field(default_factory=dict)
+
     @cached_property
     def _posterior(self):
         # Use an untapered window for reconstruction, as in infer_latent.
-        lik = CoherentWhittle(self._problem, self._noise, taper=0.0, latent=self.latent)
-        runs = {
-            run: lik.drive_posterior(self.x, run, self.individual_fraction) for run in lik.struct
-        }
+        lik = CoherentWhittle(
+            self._problem,
+            self._noise,
+            taper=0.0,
+            latent=self.latent,
+            spectrum=self.spectrum["family"],
+        )
+        responses = None
+        if self.individual_kernels:
+            responses = np.tile(self.x[: lik.n], (lik.people, 1))
+            for i, kernels in enumerate(self.individual_kernels.values()):
+                for m, k in kernels.items():
+                    for q in self._problem.responses[m].free_parameters:
+                        responses[i, self._problem.indices["filter", m, q]] = getattr(k, q)
+        runs = {}
+        for run in lik.struct:
+            resolution = {} if self.latent == "individual" else None
+            posterior = lik.drive_posterior(
+                self.x, run, self.individual_fraction, resolution=resolution, responses=responses
+            )
+            runs[run] = (*posterior, resolution)
         return lik, runs
 
     def infer_latent(self):
@@ -61,7 +94,7 @@ class GPAlignResult:
         lik, runs = self._posterior
         names = list(dict.fromkeys(s for s, _ in self._problem.groups))
         out = {}
-        for run, (z, _, _) in runs.items():
+        for run, (z, *_) in runs.items():
             st = lik.struct[run]
             means = np.fft.ifft(z, axis=0, norm="ortho").real
             out[run] = dict(
@@ -76,9 +109,11 @@ class GPAlignResult:
 
         bands maps names to half-open frequency intervals in Hz. The default
         splits at .05 and .15 Hz. Synchrony uses positive frequencies within
-        all observed clocks, and includes posterior variance. Empty bands
-        return NaN. Shares are normalized across modalities for each factor,
-        with no test of coupling. See the API guide for rotation conventions.
+        all observed clocks. The individual model estimates it after fitting
+        with a correction for reconstruction loss and aliasing. Estimates
+        can fall outside [0, 1]. Empty bands have undefined ratios. Each band gives
+        power per factor and modality shares. See the API guide for the
+        rotation conventions and interpretation.
         """
         lik, runs = self._posterior
         if bands is None:
@@ -86,86 +121,28 @@ class GPAlignResult:
         for lo, hi in bands.values():
             if not 0 <= lo < hi:
                 raise ValueError("expected increasing nonnegative band edges")
-        K = lik.K
-
-        def power(lo, hi):
-            total = np.zeros((2, K, K))
-            for run, (_, moments, _) in runs.items():
-                st = lik.struct[run]
-                f = np.fft.fftfreq(st.N, st.dt0)
-                keep = (f > 0) & (f >= lo) & (f < min(hi, 0.5 / max(st.steps)))
-                total += st.dt0 * moments[keep].sum(0)
-            return total
-
-        shared, private = power(0, np.inf)
-        # Choose orthogonal axes. The mixture has one q, so distinguish
-        # factors by excess shared power relative to that common fraction.
-        axes = shared - (1 - self.individual_fraction) * (shared + private)
-        if self.latent != "joint":
-            axes = self.loadings.T @ self.loadings
-        R = np.linalg.eigh(axes)[1][:, ::-1]
-
-        def synchrony(pair):
-            a, b = pair
-            with np.errstate(invalid="ignore", divide="ignore"):
-                fraction = np.diag(R.T @ a @ R) / np.diag(R.T @ (a + b) @ R)
-                total = np.trace(a) / np.trace(a + b)
-                return dict(
-                    shared=fraction,
-                    individual=1 - fraction,
-                    total_shared=total,
-                    total_individual=1 - total,
-                )
-
-        if self.latent == "joint":
-            R = R[:, np.argsort(-synchrony((shared, private))["shared"], kind="stable")]
-        ev = np.zeros((lik.G, K + 1))
-        counts = np.zeros(lik.G)
-        for run, (_, _, filtered) in runs.items():
-            st = lik.struct[run]
-            for block, groups, index in st.classes:
-                m = st.block_modality[block]
-                nf = st.nf[m]
-                w = self.loadings[st.keys[index]] @ R
-                u = filtered[block, 1:nf, lik.owner[groups], :] @ R
-                # Parseval, excluding DC. Use identical frequency weights
-                # for the data and the filtered posterior means.
-                weight = st.element_weight[block][1:]
-                observed = (np.abs(st.J[index, 1:nf]) ** 2) @ weight
-                parts = u[:, None, :, :] * w[:, :, None, :]
-                full = parts.sum(-1, keepdims=True)
-                fitted = np.einsum(
-                    "gfjk,j->gfk", np.abs(np.concatenate((parts, full), axis=-1)) ** 2, weight
-                )
-                ev[groups] += (fitted / observed[:, :, None]).sum(1) * st.n[m]
-                counts[groups] += index.shape[1] * st.n[m]
-        ev /= counts[:, None]
-        by_modality = np.stack([ev[lik.group_modality == i].mean(0) for i in range(lik.M)])
-        explained = by_modality[:, :K]
-        with np.errstate(invalid="ignore"):
-            share = explained / explained.sum(0)
-        names = self._problem.modalities
-        return dict(
-            rotation=R,
-            explained_variance=dict(zip(names, explained)),
-            total_explained_variance=dict(zip(names, by_modality[:, K])),
-            modality_share=dict(zip(names, share)),
-            synchrony=synchrony((shared, private)),
-            bands={name: synchrony(power(*interval)) for name, interval in bands.items()},
-        )
+        return alignment_report(self, lik, runs, bands)
 
 
 class GPAlign(_WhittleFit):
-    """Experimental Whittle alignment with one common filter per modality.
+    """Experimental Whittle alignment of simultaneous multimodal data.
 
     Each run needs all participants and modalities, simultaneous on a common
-    time axis. Use latent="individual" for independent drives, "shared" for
-    synchronization alone, or "joint" for an estimated mixture. The mixture
+    time axis. The default independent drives link participants only through
+    parameters. Explicit time-locked references are "shared" for complete
+    synchronization and "joint" for an estimated mixture. The mixture
     shares filters, maps and spectra, with a Normal(0, 3) logit prior.
     A joint search also considers both pure models with no logit penalty,
     returning the best penalized objective and its actual latent mode.
     Data, features, responses, priors, noise, length_scale and reference use
     the WhittleEstimator conventions. Supply all modalities explicitly.
+    With individual drives, spectrum="two_matern" learns shorter and longer
+    length scales on either side of length_scale and their variance shares.
+    The default "single" uses the Whittle length_scale setting.
+    pooling="common" fits one response per modality. With individual
+    drives and one Gaussian or dilated HRF target, pooling="hierarchical"
+    integrates personal lag and log scale deviations and their spreads,
+    conditional on the common fit's loadings, noise and latent spectrum.
     """
 
     def __init__(
@@ -175,16 +152,23 @@ class GPAlign(_WhittleFit):
         features,
         responses,
         priors,
-        latent="joint",
+        latent="individual",
         noise="diag_ou",
         length_scale=3.0,
+        spectrum="single",
+        pooling="common",
         reference=None,
     ):
         if latent not in ("individual", "joint", "shared"):
             raise ValueError("latent must be 'individual', 'joint' or 'shared'")
         self.latent = latent
         self._data = self._validate(data, responses)
-        self._setup(data, features, responses, priors, noise, length_scale, reference, 16, latent)
+        self._setup(
+            data, features, responses, priors, noise, length_scale, reference, 16, latent, spectrum
+        )
+        if pooling not in ("common", "hierarchical"):
+            raise ValueError("pooling must be 'common' or 'hierarchical'")
+        self._pool = ResponsePool(self) if pooling == "hierarchical" else None
         self.scans = self._scan_grid(2.5, 4)
 
     @staticmethod
@@ -209,6 +193,21 @@ class GPAlign(_WhittleFit):
                     )
         return data
 
+    def select_rank(self, data=None) -> CommonRank:
+        """Screen for zero, one or two common directions by held-person relative phase.
+
+        Requires individual drives and two complete views with a fixed
+        reference. This exploratory score neither tests pairing nor changes
+        the fitted model. Choose features explicitly when fitting.
+        """
+        if data is None:
+            p = self.problem
+            runs = self.likelihood.struct
+        else:
+            p = self._problem(self._validate(data, self.problem.responses))
+            runs = self.likelihood._runs(p)
+        return common_rank(self, p, list(runs.values()))
+
     def fit_conditional(self, data=None, *, robust=False) -> ConditionalTiming:
         """Estimate haemodynamic timing conditional on the fast reference.
 
@@ -222,6 +221,10 @@ class GPAlign(_WhittleFit):
         robust=True use participant scores and a t interval. Both intervals
         condition on the estimated reference and noise model.
         """
+        if self._pool is not None:
+            raise ValueError("conditional timing requires common pooling")
+        if self.likelihood.spectrum != "single":
+            raise ValueError("conditional timing requires the single spectrum")
         if data is None:
             data = self._data
         else:
@@ -347,7 +350,8 @@ class GPAlign(_WhittleFit):
     ):
         """Fit once or reuse the compiled estimator on a matching roster and clocks.
 
-        By default intervals use the inverse Hessian. Robust errors use
+        Common fits use the inverse Hessian. Hierarchical fits use conditional
+        posterior SDs. For group timing robust errors instead use
         participant influences and t quantiles, conditional on the recording.
         With pairing=True test participant identity against the reference
         for each estimated target. The default lag scan (±15 s) requires
@@ -406,7 +410,28 @@ class GPAlign(_WhittleFit):
         v = lik.physical(best["u"])
         x = v[: lik.n]
         extras = self._extras(lik, v)
-        if hessian and not best["failed"]:
+        hits, bounded = self._bounds(x, extras)
+
+        def status(m, negative=False):
+            if not best["settled"] or negative:
+                return "not converged"
+            if m in bounded or self.reference in bounded:
+                return "at bound"
+            return "untested"
+
+        personal = {}
+        if self._pool is not None and not best["failed"]:
+            x, cov, personal = self._pooled_result(
+                p, v, d, robust, hessian, status(self.estimated[0])
+            )
+            info = dict(
+                method="conditional influence" if robust else "conditional posterior",
+                negative=0,
+                dropped=0,
+            )
+            if not hessian:
+                info["method"] = "none"
+        elif hessian and not best["failed"]:
             cov, info = self._covariance(v, d, robust=robust)
             if info["negative"]:
                 cov[:] = np.nan
@@ -414,22 +439,22 @@ class GPAlign(_WhittleFit):
             cov = np.full((len(self.free), len(self.free)), np.nan)
             info = dict(method="none", negative=0, dropped=0)
         values, se, _ = self._derived(x, cov)
-        hits, bounded = self._bounds(x, extras)
         timing = {}
         for i, m in enumerate(self.estimated):
-            status = "untested"
-            if not best["settled"] or info["negative"]:
-                status = "not converged"
-            elif m in bounded or self.reference in bounded:
-                status = "at bound"
-            elif self.latent != "shared" and m in evidence and evidence[m].p <= 0.05:
-                status = "pairing detected (timing untested)"
             timing[m] = Timing(
-                values[2 * i], se[2 * i], status, df=lik.people - 1 if robust else None
+                values[2 * i],
+                se[2 * i],
+                status(m, info["negative"]),
+                df=lik.people - 1 if robust else None,
             )
         return GPAlignResult(
             latent=self.latent,
             individual_fraction=float(extras.get("fraction", self.latent == "individual")),
+            spectrum=dict(
+                family=lik.spectrum,
+                lengths=extras.get("lengths", np.array([p.gp_length_scale(x)])),
+                variances=extras.get("variances", np.ones(1)),
+            ),
             peak_delay=timing,
             kernels={m: self._kernel(m, x) for m in p.modalities},
             loadings=x[: lik.nk * lik.K].reshape(lik.nk, lik.K),
@@ -442,6 +467,32 @@ class GPAlign(_WhittleFit):
             x=v,
             _problem=p,
             _noise=self.noise,
+            **personal,
+        )
+
+    def _pooled_result(self, p, v, d, robust, hessian, status):
+        centers, covs, sd, zero = self._pool.fit(v, d, robust)
+        if not hessian:
+            covs[:] = np.nan
+        x = np.tile(v[: self.likelihood.n], (len(centers), 1))
+        x[:, list(self.free.values())] = centers
+        m = self.estimated[0]
+        names = dict.fromkeys(s for s, _ in p.groups)
+        individual, timing = {}, {}
+        for name, row, cov in zip(names, x[1:], covs[1:]):
+            individual[name] = {m: self._kernel(m, row)}
+            values, se, _ = self._derived(row, cov)
+            timing[name] = {m: Timing(values[0], se[0], status)}
+        labels = ("lag", "log_scale")
+        return (
+            x[0],
+            covs[0],
+            dict(
+                individual_kernels=individual,
+                individual_peak_delay=timing,
+                spread={m: dict(zip(labels, sd))},
+                zero_probability={m: dict(zip(labels, zero))},
+            ),
         )
 
 

@@ -11,6 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Experimental GPAlign now defaults to independent participant drives.
+  It measures synchrony after fitting, accounting for reconstruction
+  attenuation and aliasing. Reports include power and modality shares by
+  frequency band. Individual fits can use `spectrum="two_matern"` to
+  learn two timescales with one response. Request `latent="joint"`
+  explicitly to reproduce the previous default. With one Gaussian or
+  dilated HRF target, `pooling="hierarchical"` estimates personal responses
+  and group spreads conditional on the common fit. `select_rank()`
+  compares zero, one and two cross-modal directions on held-out people.
+  Pairing results are separate from the timing status.
+
 - Experimental `GPAlign.fit(pairing=True)` and `evaluate_pairing` in
   `multimodalsrm.gp_align` test person-specific cross-modal alignment
   by permuting participant identities on simultaneous, coincident clocks.

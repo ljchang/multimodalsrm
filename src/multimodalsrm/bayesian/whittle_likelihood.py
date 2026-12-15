@@ -87,7 +87,7 @@ def _common_step(steps):
 class Run:
     """One run: every modality's regular grid embedded in a common fine grid."""
 
-    def __init__(self, problem, run, taper):
+    def __init__(self, problem, run, taper, *, minimum_length=None):
         system = problem.systems[run]
         key_index, group_index, modality_index = problem._packed[run]
         times, values = np.asarray(system.times), np.asarray(system.values)
@@ -123,6 +123,8 @@ class Run:
         # The grid must stay fixed during optimization, even for a learned length.
         prior = problem.length_scale_prior
         length = problem.length_scale if prior is None else prior.lower
+        if minimum_length is not None:
+            length = minimum_length
         self.refinement = max(1, int(np.ceil(2 * dt0 / length - GRID_TOLERANCE)))
         if self.refinement > 1:
             # Keep boundary protection local. A fixed fractional taper correlates
@@ -296,7 +298,16 @@ class CoherentWhittle:
     ``objective_physical`` in physical ones.
     """
 
-    def __init__(self, problem, noise="diag_ou", *, taper=0.2, coherent=True, latent="shared"):
+    def __init__(
+        self,
+        problem,
+        noise="diag_ou",
+        *,
+        taper=0.2,
+        coherent=True,
+        latent="shared",
+        spectrum="single",
+    ):
         if noise not in NOISE:
             raise ValueError(f"noise must be one of {NOISE}")
         jax, _, _, _ = runtime()
@@ -304,7 +315,22 @@ class CoherentWhittle:
         self.K, self.M = problem.features, len(problem.modalities)
         self.G, self.nk, self.n = len(problem.groups), len(problem.keys), len(problem.names)
         self.rq = problem.response_quadrature
-        self.struct = {run: Run(problem, run, taper) for run in problem.systems}
+        self.spectrum = spectrum
+        if spectrum not in ("single", "two_matern"):
+            raise ValueError("spectrum must be 'single' or 'two_matern'")
+        self.minimum_length = None
+        if spectrum == "two_matern":
+            if latent != "individual":
+                raise ValueError("two_matern requires individual drives")
+            if problem.length_scale_prior is not None:
+                raise ValueError("two_matern needs a fixed length_scale to separate the two ranges")
+            self.minimum_length = problem.length_scale / 2
+            if self.rq is not None:
+                for response in problem.responses.values():
+                    lo, hi = response.support_envelope()
+                    if np.sqrt(3.0) * (hi - lo) / self.minimum_length > 300:
+                        raise ValueError("increase length_scale for stable two_matern quadrature")
+        self.struct = self._runs(problem)
         self.latent = latent
         if latent not in ("shared", "individual", "joint"):
             raise ValueError("latent must be 'shared', 'individual' or 'joint'")
@@ -338,6 +364,8 @@ class CoherentWhittle:
             sizes.update(V=self.nk, private_ell=self.M)
         if latent == "joint":
             sizes["fraction"] = 1
+        if spectrum == "two_matern":
+            sizes["spectrum"] = 3
         self.slices, at = {}, 0
         for name, size in sizes.items():
             self.slices[name] = slice(at, at + size)
@@ -359,9 +387,15 @@ class CoherentWhittle:
             run: dict(J=jnp.asarray(d.J), window=jnp.asarray(d.window)) for run, d in struct.items()
         }
 
+    def _runs(self, problem):
+        return {
+            run: Run(problem, run, self.taper, minimum_length=self.minimum_length)
+            for run in problem.systems
+        }
+
     def data_for(self, problem):
         """Coefficients of another dataset with this likelihood's structure."""
-        struct = {run: Run(problem, run, self.taper) for run in problem.systems}
+        struct = self._runs(problem)
         if problem.names != self.problem.names or struct.keys() != self.struct.keys():
             raise ValueError("data structure differs from the data the estimator was built with")
         for run, d in struct.items():
@@ -394,6 +428,11 @@ class CoherentWhittle:
                 out[name] = jnp.exp(self.ell_lo + (self.ell_hi - self.ell_lo) * fraction)
         if "fraction" in self.slices:
             out["fraction"] = jax.nn.sigmoid(e[self.slices["fraction"]][0])
+        if "spectrum" in self.slices:
+            short, long, weight = jax.nn.sigmoid(e[self.slices["spectrum"]])
+            center = self.problem.length_scale
+            out["lengths"] = jnp.stack([center * 2 ** (short - 1), center * 4**long])
+            out["variances"] = jnp.stack([1 - weight, weight])
         return out
 
     def extra_log_prior(self, e):
@@ -401,6 +440,8 @@ class CoherentWhittle:
         prior = 0.0
         if "fraction" in self.slices:
             prior = -0.5 * (e[self.slices["fraction"]][0] / 3.0) ** 2
+        if "spectrum" in self.slices:
+            prior -= 0.5 * jnp.sum((e[self.slices["spectrum"]] / 2.5) ** 2)
         if "tau2" not in self.slices:
             return prior
         prior = prior - 0.5 * jnp.sum(
@@ -448,12 +489,24 @@ class CoherentWhittle:
         spectrum = jnp.fft.fft(c[bm][:, bm] * jnp.asarray(st.r), axis=2)
         return jnp.moveaxis(spectrum[:, :, 0 : 2 * st.N : 2], 2, 0)
 
-    def _latent_moments(self, st, x):
+    def _latent_moments(self, st, x, extras=None):
+        # Mix the covariances before projecting onto the total latent drive.
+        # Combining coherent gains would mix response amplitudes instead.
+        if self.spectrum == "single":
+            return self._component_moments(st, x, self.problem.gp_length_scale(x))
+        if extras is None:
+            extras = self.extras(self.start_extras())
+        short, long = extras["lengths"]
+        a, b = extras["variances"]
+        first = self._component_moments(st, x, short)
+        second = self._component_moments(st, x, long)
+        return tuple(a * u + b * v for u, v in zip(first, second))
+
+    def _component_moments(self, st, x, length):
         """Cross-moments of each block with the latent's own coefficient, and the latent's power."""
         _, jnp, _, _ = runtime()
         p = self.problem
         tau = jnp.asarray(st.tau * st.dt0)
-        length = p.gp_length_scale(x)
         bm = st.block_modality
         if self.rq is None:
             _, _, _, widths, lags = p.arrays(x)
@@ -488,10 +541,10 @@ class CoherentWhittle:
         gain = self._set_gain(st, x)
         return jnp.einsum("seq,sfq->sef", gain, jnp.conj(gain))
 
-    def _set_gain(self, st, x):
+    def _set_gain(self, st, x, extras=None):
         """Each set's coherent signal moments are ``gain @ gain^H``: one column per alias."""
         _, jnp, _, _ = runtime()
-        cross, power = self._latent_moments(st, x)
+        cross, power = self._latent_moments(st, x, extras)
         return (
             cross[st.set_blk[:, :, None], st.set_fine[:, None, :]]
             / jnp.sqrt(power[st.set_fine])[:, None, :]
@@ -619,7 +672,7 @@ class CoherentWhittle:
         conditional contributions before integrating out the shared drive.
         """
         _, jnp, _, _ = runtime()
-        gain = self._set_gain(st, x)
+        gain = self._set_gain(st, x, extras)
         D = precision[:, st.set_blk, st.set_idx]
         U = score[:, st.set_blk, st.set_idx]
         U = jnp.where(st.set_sgn[None, :, :, None] < 0, jnp.conj(U), U)
@@ -737,7 +790,7 @@ class CoherentWhittle:
         return terms
 
     # ---- latent reconstruction ------------------------------------------------------------
-    def _latent_systems(self, v, data, run, select=None, *, separate=False):
+    def _latent_systems(self, v, data, run, select=None, *, separate=False, responses=None):
         """Noise-weighted latent systems, merged at conjugate edge sets."""
         _, jnp, _, _ = runtime()
         p, st, K = self.problem, self.struct[run], self.K
@@ -765,7 +818,12 @@ class CoherentWhittle:
             else:
                 precision[block, :nf] += (gram / noise[:, :, None, None]).sum(0)
                 score[block, :nf] += (projected / noise[:, :, None]).sum(0)
-        cross, power = (np.asarray(a) for a in self._latent_moments(st, x))
+        cross, power = (np.asarray(a) for a in self._latent_moments(st, x, extras))
+        if responses is not None:
+            # Individual responses change the observation transfer, not latent power.
+            cross = np.stack(
+                [np.asarray(self._latent_moments(st, row, extras)[0]) for row in responses]
+            )
         # A real and a complex subset of an edge set alias onto the same fine frequencies:
         # the latent there is conditioned on both together.
         merged = {}
@@ -783,16 +841,16 @@ class CoherentWhittle:
             member = np.array([st.set_member[j, i][columns] for j, i in rows])
             level = np.sqrt(np.maximum(power[fine], 0.0))
             safe = np.where(level > 0, level, 1.0)
-            gain = cross[blk[:, None], fine[None, :]] / safe[None, :] * member * (level > 0)
+            gain = cross[..., blk[:, None], fine[None, :]] / safe[None, :] * member * (level > 0)
             D = precision[..., blk, idx, :, :]
             U = score[..., blk, idx, :]
             U = np.where(sgn[:, None] < 0, np.conj(U), U)
             size = len(fine) * K
             shape = D.shape[:-3]
-            A = np.einsum("eq,...ekl,er->...qkrl", np.conj(gain), D, gain).reshape(
+            A = np.einsum("...eq,...ekl,...er->...qkrl", np.conj(gain), D, gain).reshape(
                 *shape, size, size
             )
-            b = np.einsum("eq,...ek->...qk", np.conj(gain), U).reshape(*shape, size)
+            b = np.einsum("...eq,...ek->...qk", np.conj(gain), U).reshape(*shape, size)
             yield fine, power[fine], A, b, blk, idx, gain
 
     @staticmethod
@@ -804,12 +862,14 @@ class CoherentWhittle:
             both, 0.5 * (Z + Z[mirror].conj()), np.where(solved.reshape(shape), Z, Z[mirror].conj())
         )
 
-    def drive_posterior(self, v, run, q):
+    def drive_posterior(self, v, run, q, *, resolution=None, responses=None):
         """Conditional mean drives, component second moments and filtered means.
 
         T is the conditional covariance of an individual standard drive given
         the shared drive. Integrate over the latter to get marginal individual
-        power, including uncertainty propagated through (I - T).
+        power, including uncertainty propagated through (I - T). For
+        independent drives, optionally save the rows of I - T mapping
+        standardized aliases into each base-frequency posterior mean.
         """
         st = self.struct[run]
         n, K, N = self.people, self.K, st.N
@@ -818,7 +878,7 @@ class CoherentWhittle:
         solved = np.zeros(N, bool)
         filtered = np.zeros((st.B, st.nf_max, n, K), complex)
         for fine, power, A, b, blk, idx, gain in self._latent_systems(
-            v, self.data[run], run, separate=True
+            v, self.data[run], run, separate=True, responses=responses
         ):
             eye = np.eye(A.shape[-1])
             T = np.linalg.inv(eye + q * A)
@@ -826,6 +886,8 @@ class CoherentWhittle:
             shared = (1 - q) * np.linalg.inv(eye + (1 - q) * (T @ A).sum(0))
             mean = shared @ z.sum(0)
             other = eye - T
+            if resolution is not None and 0 < fine[0] < min(st.n) / 2:
+                resolution[fine[0]] = other[:, :K].reshape(n, K, len(fine), K)
             own = q * z - other @ mean
             cov = q * T + other @ shared @ other.conj().swapaxes(-1, -2)
             co = shared + np.outer(mean, mean.conj())
@@ -835,7 +897,7 @@ class CoherentWhittle:
                 moments[fine, j] = power[:, None, None] * np.einsum("qiqj->qij", blocks).real
             drives = np.vstack([mean, own]).reshape(n + 1, len(fine), K)
             Z[fine] = np.sqrt(power)[:, None, None] * drives.swapaxes(0, 1)
-            filtered[blk, idx] = np.einsum("eq,pqk->epk", gain, drives[:1] + drives[1:])
+            filtered[blk, idx] = np.einsum("...eq,...qk->e...k", gain, drives[:1] + drives[1:])
             solved[fine] = True
         return self._real_spectrum(Z, solved), self._real_spectrum(moments, solved), filtered
 
@@ -940,19 +1002,17 @@ class CoherentWhittle:
             self._pinned[key] = jax.jit(jax.value_and_grad(objective))
         return self._pinned[key]
 
+    def _weighted_nll(self, x, data, weights):
+        w = weights[self.owner]
+        return sum(
+            self._run_nll(x[: self.n], x[self.n :], run, data[run], w) for run in self.struct
+        )
+
     def participant_influence(self, v, data, columns):
         """Change in each free response per unit of participant weight, with priors fixed."""
         jax, jnp, _, _ = runtime()
         if self._influence is None:
-
-            def weighted(x, data, weights):
-                w = weights[self.owner]
-                return sum(
-                    self._run_nll(x[: self.n], x[self.n :], run, data[run], w)
-                    for run in self.struct
-                )
-
-            scores = jax.grad(weighted, argnums=2)
+            scores = jax.grad(self._weighted_nll, argnums=2)
 
             def influence(x, data, directions):
                 def score_at(y):

@@ -84,7 +84,10 @@ def test_recovery_and_reporting(latent):
     if latent != "joint":
         inactive = paths["shared"] if latent == "individual" else paths["individual"]["s1"]
         assert not inactive.any()
-        assert r["synchrony"]["total_shared"] == float(latent == "shared")
+        if latent == "shared":
+            assert r["synchrony"]["total_shared"] == 1
+        else:
+            assert abs(r["synchrony"]["total_shared"]) < 0.3
     else:
         assert 0 < r["synchrony"]["total_shared"] < 1
         assert np.linalg.norm(paths["individual"]["s1"]) > 0
@@ -93,7 +96,7 @@ def test_recovery_and_reporting(latent):
 def test_joint_posterior_and_rotation():
     design = gaussian_design()
     data = simulate(design, 6, participants=3, duration=80)
-    model = GPAlign(data, noise="white", **spec(design))
+    model = GPAlign(data, latent="joint", noise="white", **spec(design))
     result = model.fit(hessian=False)
     assert np.isnan(result.peak_delay["slow"].se)
     paths = result.infer_latent()["run"]
@@ -253,7 +256,9 @@ def test_conditional_hrf_on_simultaneous_recordings():
     with pytest.raises(ValueError, match="matching participant clocks"):
         model.fit_conditional(rotated)
     with pytest.raises(ValueError, match="individual factor"):
-        GPAlign(data, features=1, responses=responses, priors=priors).fit_conditional()
+        GPAlign(
+            data, features=1, responses=responses, priors=priors, latent="shared"
+        ).fit_conditional()
 
     # Concentrate all target energy far above the response passband.
     high = {}
@@ -360,6 +365,7 @@ def test_wide_scan_and_joint_endpoint_selection():
         features=1,
         noise="white",
         reference="A",
+        latent="joint",
         responses={
             "A": Response(Identity(), estimate=False),
             "B": Response(Gaussian(width=1.25), bounds={"lag": (-15, 15), "width": (0.25, 4)}),
@@ -385,7 +391,7 @@ def test_wide_scan_and_joint_endpoint_selection():
         model.fit(pairing_designs=designs)
     with pytest.raises(ValueError, match="per estimated target"):
         model.fit(pairing=True, pairing_templates={})
-    assert paired.peak_delay["B"].status == "pairing detected (timing untested)"
+    assert paired.peak_delay["B"].status == "untested"
     assert paired.individual_fraction == 1
     assert paired.search["objectives"]["individual_start"] > paired.objective + 100
     shared = model.fit(_paired_data(1, shared=True), pairing=True, robust=True)
@@ -399,7 +405,7 @@ def test_wide_scan_and_joint_endpoint_selection():
         assert fit.search["requested"] == "joint"
         assert fit.objective == min(fit.search["objectives"].values())
         assert abs(fit.peak_delay["B"].value - 10) < 0.2
-        assert fit.report()["synchrony"]["total_individual"] == fit.individual_fraction
+        assert abs(fit.report()["synchrony"]["total_individual"] - fit.individual_fraction) < 0.3
 
 
 def test_pairing_preserves_shared_regression_under_reassignment():
@@ -467,3 +473,252 @@ def test_template_pairing_large_roster():
     assert not result.exact and result.permutations == 10000
     assert result.p <= 0.05
     assert result == evaluate_pairing(data, "A", "B", template=template)
+
+
+def test_default_posthoc_synchrony_and_independent_rotations():
+    design = gaussian_design(dt=2.0)
+    data = simulate(design, 32, participants=4, duration=128)
+    fit = gp_align(data, noise="white", hessian=False, **spec(design))
+    assert fit.latent == "individual"
+    assert fit.individual_fraction == 1
+    assert fit.spectrum["family"] == "single"
+    report = fit.report()
+    assert set(report["rotation"]) == set(data)
+    assert report["synchrony"]["total_shared"] > 0.65
+    power = report["synchrony"]["power"]
+    np.testing.assert_allclose(sum(b["power"] for b in report["bands"].values()), power)
+    for band in report["bands"].values():
+        np.testing.assert_allclose(sum(band["modality_share"].values()), 1.0)
+        assert band["total_power"] == pytest.approx(band["power"].sum())
+    # Each individual loading matrix can be rotated separately.
+    w = fit.loadings.copy()
+    for j, person in enumerate(data):
+        angle = (1 + j) * 0.46
+        c, s = np.cos(angle), np.sin(angle)
+        rows = [key[0] == person for key in fit.keys]
+        w[rows] = w[rows] @ [[c, -s], [s, c]]
+    rotated = replace(fit, x=np.r_[w.ravel(), fit.x[w.size :]], loadings=w)
+    second = rotated.report()
+    for name, a in report["bands"].items():
+        b = second["bands"][name]
+        np.testing.assert_allclose(a["power"], b["power"], rtol=1e-8)
+        np.testing.assert_allclose(a["shared"], b["shared"], rtol=1e-8)
+        for view in design:
+            np.testing.assert_allclose(a["modality_share"][view], b["modality_share"][view])
+    empty = fit.report({"empty": (1.0, 2.0)})["bands"]["empty"]
+    assert np.isnan(empty["total_shared"]) and np.isnan(empty["modality_share"]["fast"]).all()
+
+
+def test_alias_attenuation_in_report():
+    from multimodalsrm._alignment_report import _individual_spectra
+
+    # Two standardized aliases per frequency. Cross transfer includes
+    # off-diagonal attenuation products beyond the base reliability.
+    z = np.ones((17, 4, 1), complex)
+    transfer = np.array([[0.5, 0.1], [0.6, 0.2], [0.4, 0.3]])
+    rows = {j: transfer.reshape(3, 1, 2, 1) for j in range(1, 17)}
+    runs = {"run": (z, None, None, rows)}
+    axes, result = _individual_spectra(runs, {"run": np.arange(1, 17)}, np.ones((3, 1, 1)))
+    shared, total = result["run"]
+    pairs = sum(a @ b for i, a in enumerate(transfer) for j, b in enumerate(transfer) if i != j)
+    np.testing.assert_allclose(shared, 6 / pairs)
+    np.testing.assert_allclose(total, 3 / transfer[:, 0].sum())
+    np.testing.assert_allclose(abs(axes), 1)
+
+
+def test_two_matern_covariance_fit_and_reconstruction():
+    design = gaussian_design(dt=2.0)
+    data = simulate(design, 64, participants=3, factors=1, duration=96)
+    options = spec(design, 1)
+    model = GPAlign(data, noise="white", spectrum="two_matern", **options)
+    fit = model.fit(data, robust=True)
+    lengths, weights = fit.spectrum["lengths"], fit.spectrum["variances"]
+    assert lengths[0] < 3 < lengths[1]
+    assert sum(weights) == pytest.approx(1.0)
+    assert np.isfinite(fit.peak_delay["slow"].se)
+    lik, runs = fit._posterior
+    st = lik.struct["run"]
+    assert st.dt0 <= 0.75
+    x = jnp.asarray(fit.x[: lik.n])
+    extra = lik.extras(jnp.asarray(fit.x[lik.n :]))
+    actual = lik._latent_moments(st, x, extra)
+    for j, array in enumerate(actual):
+        expected = sum(
+            v * lik._component_moments(st, x, length)[j] for length, v in zip(lengths, weights)
+        )
+        np.testing.assert_allclose(array, expected)
+    assert np.isfinite(fit.report()["synchrony"]["total_shared"])
+    assert np.isfinite(runs["run"][0]).all()
+    with pytest.raises(ValueError, match="individual"):
+        GPAlign(data, latent="joint", spectrum="two_matern", **options)
+    with pytest.raises(ValueError, match="spectrum"):
+        GPAlign(data, spectrum="other", **options)
+    from multimodalsrm.bayesian import Prior
+
+    learned = dict(options, length_scale=Prior.uniform(3.0, 5.0))
+    with pytest.raises(ValueError, match="fixed length_scale"):
+        GPAlign(data, spectrum="two_matern", **learned)
+    with pytest.raises(ValueError, match="single"):
+        model.fit_conditional()
+
+
+def test_pooling_integrates_spreads_and_recovers_exact_pooling():
+    from multimodalsrm._response_pooling import _integrate
+
+    lag = np.linspace(-2, 2, 65)
+    scale = np.linspace(-0.5, 0.5, 51)
+    centers = np.linspace(-0.7, 0.7, 18)[:, None, None]
+    for varied in (False, True):
+        ll = -0.5 * ((lag[None, :, None] - varied * centers) / 0.1) ** 2
+        ll = ll - 0.5 * (scale / 0.035) ** 2
+        x, cov, sd, zero = _integrate(ll, lag, scale, 0.0, False)
+        np.testing.assert_allclose(x[0], [0.0, 1.0], atol=1e-10)
+        assert zero[1] > 0.95
+        assert np.all(np.diagonal(cov, axis1=1, axis2=2) > 0)
+        if varied:
+            assert 0.30 < sd[0] < 0.60
+            assert zero[0] < 0.01
+            assert np.max(abs(x[1:, 0] - centers.ravel())) < 0.08
+        else:
+            assert sd[0] < 0.02
+            assert zero[0] > 0.95
+
+
+def test_hierarchical_native_surface_and_reconstruction():
+    design = gaussian_design(dt=2.0)
+    data = simulate(design, 13, participants=5, factors=1, duration=100)
+    options = spec(design, factors=1)
+    r = options["responses"]["slow"]
+    options["responses"]["slow"] = replace(r, bounds=dict(width=(1.0, 3.0), lag=(-3.0, 1.0)))
+    options.update(noise="white", pooling="hierarchical")
+    model = GPAlign(data, **options)
+    fit = model.fit(robust=True)
+    assert set(fit.individual_peak_delay) == set(data)
+    assert fit.peak_delay["slow"].df == 4
+    assert np.isfinite(fit.peak_delay["slow"].se)
+    assert fit.hessian["method"] == "conditional influence"
+    assert set(fit.spread["slow"]) == {"lag", "log_scale"}
+    for name in data:
+        personal = fit.individual_peak_delay[name]["slow"]
+        assert personal.value == fit.individual_kernels[name]["slow"].lag
+        assert personal.se > 0
+    lik = model.likelihood
+    grid = model._pool.grid[:: len(model._pool.grid) // 3]
+    logs = model._pool.surface(fit.x, lik.data, grid).sum(1)
+    direct = []
+    for point in grid:
+        v = fit.x.copy()
+        v[[model.free["slow", q] for q in ("lag", "width")]] = point
+        direct.append(
+            lik._run_nll(jnp.array(v[: lik.n]), jnp.array(v[lik.n :]), "run", lik.data["run"], None)
+        )
+    constant = 0.5 * lik.struct["run"].count * np.log(2 * np.pi)
+    np.testing.assert_allclose(logs, constant - np.array(direct), rtol=1e-10)
+    post, runs = fit._posterior
+    for j, name in enumerate(data):
+        v = fit.x.copy()
+        for q in ("lag", "width"):
+            v[model.free["slow", q]] = getattr(fit.individual_kernels[name]["slow"], q)
+        z, _, f = post.drive_posterior(v, "run", 1.0)
+        np.testing.assert_allclose(runs["run"][0][:, j + 1], z[:, j + 1], atol=1e-10)
+        np.testing.assert_allclose(runs["run"][2][:, :, j], f[:, :, j], atol=1e-10)
+    assert np.isfinite(fit.report()["synchrony"]["total_shared"])
+    with pytest.raises(ValueError, match="common pooling"):
+        model.fit_conditional()
+    with pytest.raises(ValueError, match="individual"):
+        GPAlign(data, latent="joint", **options)
+    with pytest.raises(ValueError, match="pooling"):
+        GPAlign(data, **dict(options, pooling="partial"))
+
+
+@pytest.mark.parametrize("rank", [0, 1, 2])
+def test_phase_selection_with_larger_private_directions(rank):
+    from scipy.ndimage import gaussian_filter1d
+
+    design = gaussian_design()
+    rng = np.random.default_rng(32)
+    data = {}
+    for i in range(12):
+        shared = gaussian_filter1d(rng.standard_normal((256, rank)), 1.5, axis=0)
+        views = {}
+        for name in design:
+            z = (
+                shared
+                if name == "fast"
+                else np.roll(gaussian_filter1d(shared, 1.65, axis=0), 2, axis=0)
+            )
+            private = gaussian_filter1d(rng.standard_normal(256), 1.5) * 5
+            y = np.column_stack([private, z, rng.normal(size=(256, 3 - rank)) * 0.12])
+            y = y @ np.linalg.qr(rng.normal(size=(4, 4)))[0]
+            views[name] = TimeSeries(y, np.arange(256))
+        data[str(i)] = views
+    model = GPAlign(data, **spec(design, 1))
+    result = model.select_rank()
+    assert result.rank == rank
+    if rank:
+        assert result.directions[rank] == (1, 1)
+    assert set(result.scores[1]) == set(data)
+    other = model.select_rank(dict(reversed(data.items())))
+    assert other.rank == rank
+    for k in result.scores:
+        assert other.scores[k] == pytest.approx(result.scores[k], abs=1e-9)
+    with pytest.raises(ValueError, match="individual"):
+        GPAlign(data, latent="shared", **spec(design, 1)).select_rank()
+
+
+def test_personal_hrfs_with_two_timescales():
+    from multimodalsrm import DilatedDoubleGamma, Identity, Response
+    from multimodalsrm.bayesian import BayesianPriors, Prior, hrf_priors
+    from multimodalsrm.lags import peak_delay
+
+    from .test_bayesian_whittle import modality
+
+    design = dict(
+        a=modality(Identity(), 2, 0.35, dt=1.0),
+        b=modality(DilatedDoubleGamma(), 2, 0.25, dt=2.0, start=0.4),
+    )
+    data = {
+        str(i): simulate(design, 508 + i, participants=1, factors=1, duration=96)["s0"]
+        for i in range(4)
+    }
+    responses = dict(
+        a=Response(Identity(), estimate=False),
+        b=Response.hrf(bounds={"lag": (-1, 1), "peak_scale": (0.7, 1.3)}),
+    )
+    priors = BayesianPriors(noise=Prior.lognormal(0.0, 1.0), filters=hrf_priors(responses))
+    fit = gp_align(
+        data,
+        features=1,
+        responses=responses,
+        priors=priors,
+        spectrum="two_matern",
+        pooling="hierarchical",
+        noise="white",
+    )
+    assert np.isfinite(fit.peak_delay["b"].se)
+    assert fit.peak_delay["b"].value == peak_delay(fit.kernels["b"])
+    for person in data:
+        assert fit.individual_peak_delay[person]["b"].value == peak_delay(
+            fit.individual_kernels[person]["b"]
+        )
+    assert np.isfinite(fit.report()["bands"]["low"]["power"]).all()
+
+
+def test_one_rotating_direction_can_explain_a_pair_of_pcs():
+    from scipy.ndimage import gaussian_filter1d
+
+    rng = np.random.default_rng(80)
+    design = gaussian_design()
+    data = {}
+    for i in range(18):
+        z = gaussian_filter1d(rng.standard_normal((320, 3)), 1.8, axis=0)
+        views = {}
+        for j, m in enumerate(design):
+            pair = z[:, [0, 1 + j]]
+            if j:
+                pair = np.roll(gaussian_filter1d(pair, 1.65, axis=0), 2, axis=0)
+            views[m] = TimeSeries(pair @ np.linalg.qr(rng.normal(size=(2, 2)))[0], np.arange(320))
+        data[str(i)] = views
+    result = GPAlign(data, **spec(design, 1)).select_rank()
+    assert result.rank == 1
+    assert sum(result.scores["rotated"].values()) > sum(result.scores[2].values())

@@ -408,6 +408,7 @@ class _WhittleFit:
         reference,
         response_quadrature_order,
         latent,
+        spectrum="single",
     ):
         self._spec = dict(
             features=features,
@@ -418,7 +419,7 @@ class _WhittleFit:
         )
         self.problem = p = self._problem(data)
         self.noise = noise
-        self.likelihood = CoherentWhittle(p, noise, taper=TAPER, latent=latent)
+        self.likelihood = CoherentWhittle(p, noise, taper=TAPER, latent=latent, spectrum=spectrum)
         self._gradient = None
         self.free = {
             (m, q): p.indices["filter", m, q]

@@ -426,7 +426,7 @@ interface are experimental.
 ```python
 from multimodalsrm.gp_align import GPAlign
 
-model = GPAlign(data, features=2, responses=responses, priors=priors, latent="joint")
+model = GPAlign(data, features=2, responses=responses, priors=priors)
 fit = model.fit(robust=True)
 timing = fit.peak_delay["fmri"]
 interval = timing.interval(0.95)
@@ -445,10 +445,14 @@ This version requires complete series, without masks or gaps.
 | `latent` | Drive seen by one person |
 | --- | --- |
 | `"shared"` | One set of time courses synchronized across participants. |
-| `"individual"` | Independent time courses for each participant, common to that person's modalities. |
-| `"joint"` (default) | A sum of shared and individual drives with the same loadings, spectrum and filters. |
+| `"individual"` (default) | Independent time courses for each participant, common to that person's modalities. |
+| `"joint"` | A sum of shared and individual drives with the same loadings, spectrum and filters. |
 
-The model fits one response per modality across participants and factors.
+The default fit links people through parameters. Each person has their
+own trajectories, even if several people happen to respond in sync.
+The fit uses no temporal alignment between people. The two time-locked
+options are explicit reference models for comparison. By default the
+model fits one response per modality across participants and factors.
 In the joint model, `fit.individual_fraction` estimates one fraction of
 latent variance across all factors, runs and frequencies. The logit has
 a Normal(0, 3) prior. In the other models this fraction is fixed at zero
@@ -621,9 +625,8 @@ change which pairs contribute. In a weak projected signal example it
 changed 179/500 decisions. Never try different groupings for significance.
 
 **Timing remains conditional.** A settled interior timing is `"untested"`.
-With an individual component and a pairing p-value at most .05 it reads
-`"pairing detected (timing untested)"`. Convergence and bound warnings
-take precedence. A positive check provides evidence of a pairing effect
+Read the separate pairing result in `fit.pairing[target]`. Its p-value
+never changes the peak status. Check convergence and bounds first. A positive check provides evidence of a pairing effect
 of any origin. It cannot validate a kernel peak. Compare the alignment
 profile with the fitted delay and investigate discrepancies, clock errors
 and nuisance signals before interpreting either. `robust=True` measures
@@ -640,33 +643,184 @@ It cannot capture all recording-level variation or correct model bias.
   `modality_share` divides each value by its sum across modalities.
   **Share is not coupling.** `total_explained_variance` uses the combined
   fitted signal including cross terms. These are training-fit summaries.
-- `synchrony` gives `shared` and `individual` arrays and rotation-invariant
-  `total_shared` and `total_individual`. These are ratios of posterior
-  component powers, including posterior uncertainty. The denominator is the
-  sum of the two component powers. This allocation ignores their conditional
-  cross term. Only the joint model can show both components. `bands` gives
-  the same breakdown over positive frequencies below each run's slowest
-  Nyquist frequency. Intervals are left-inclusive and right-exclusive,
-  with default cuts at 0.05 and 0.15 Hz. An empty band returns NaN.
-  These are descriptions of the realized recording. They shrink toward
-  the global fitted fraction where the data are weak.
-- The joint report diagonalizes shared power in excess of the model's
-  expected share of total component power. It orders these orthogonal
-  directions from most to least synchronized. Pure models use descending
-  loading energy. Directions near ties are unstable. In individual mode
-  each person's factors may rotate independently, so pooled factor
-  columns have no unique correspondence. Prefer the totals.
+- `synchrony` gives per-factor `shared` and `individual` fractions and
+  overall `total_shared` and `total_individual`. In individual mode,
+  `fit.individual_fraction` is fixed at one by construction. Use the
+  report to ask how much synchrony the fitted trajectories exhibit.
+- `bands` repeats these summaries and the modality shares for positive
+  frequencies below each run's slowest Nyquist. Bands include their
+  lower edge and exclude their upper edge. Default cuts are .05 and
+  .15 Hz. Each entry's `power` gives one-sided latent power
+  by factor, averaged over the represented duration across runs.
+  `total_power` is its sum. Divide by
+  `report["synchrony"]["power"]` to get fractions of each factor's
+  common-band power. Band contributions use full observed variance
+  as the denominator. Overall fitted contributions also include
+  frequencies unique to faster views. Empty bands have undefined ratios.
 - `paths[run]["shared"]` and `paths[run]["individual"][person]` are
-  time-by-factor posterior means given the whole roster. Add them for
-  that person's total drive. Absent components are zero. Use
-  `paths[run]["times"]` for the fine grid and multiply the means on the
-  right by `report["rotation"]` for report coordinates. Reconstruction
-  uses the untapered likelihood and a periodic window. Treat run edges
+  time-by-factor posterior means. Add them for a person's total drive.
+  An absent component is zero. Use `paths[run]["times"]` for the fine
+  grid. Reconstruction uses an untapered periodic window. Treat edges
   and interpolation beyond an observed bandwidth with care.
+
+**How post-fit synchrony works.** In individual mode the report aligns
+signs or orthogonal factor rotations after fitting. For each six-bin
+group it uses the other frequencies, excluding one more bin on each
+side. It projects the leading eigenvectors of the across-person
+coefficient Gram matrix onto orthogonal frames, then orders the axes
+by pooled loading energy. The report estimates shared power from
+different people's cross-products and total power from their individual
+energies. It corrects for attenuation of the reconstructed signals,
+including contributions from frequencies folded together by sampling.
+This assumes comparable synchrony across aliases and a stable
+orientation across frequency. Weak reconstructions, tied directions
+and different underlying spectra can make the estimate unreliable.
+The fractions can fall outside [0, 1]. Without another person or
+frequencies to orient the comparison, synchrony is undefined.
+
+For plots, multiply individual trajectories on the right by
+`report["rotation"][person]`, the orientation from all frequencies.
+Factor identities can change when bins are excluded. Prefer the
+totals in that case. The reference models use a single
+`report["rotation"]` matrix. They report ratios of fitted component
+powers including posterior uncertainty, ignoring the conditional
+cross term. The joint model orders directions by synchrony after
+diagonalizing excess shared power. A shared-only fit has shared
+fraction one by definition.
+
+**Sensitivity to the latent spectrum.** With individual drives,
+`spectrum="single"` uses one Matérn-3/2 kernel at the supplied
+`length_scale` in seconds. Try `spectrum="two_matern"` to let the
+drive contain faster and slower activity. Supply a fixed positive
+length for this option. Both components pass
+through the same response. For example, `length_scale=1.5` puts
+the shorter length between .75 and 1.5 s and the longer between
+1.5 and 6 s. In general the limits are half and four times the
+supplied length. The positions in each log-length interval and the
+long component's variance fraction have independent Normal(0, 2.5)
+priors on their logits. The variances sum to one. Total amplitude is
+in the loadings. Read `fit.spectrum["lengths"]` and
+`fit.spectrum["variances"]` in short-to-long order.
+
+Compare peak and width between spectra. Overlapping lengths or tiny
+component weights can leave the decomposition uncertain. A change in
+width can indicate sensitivity to assumptions about latent power.
+The extra component costs more to fit and cannot establish a second
+source, a second delay or calibrated width uncertainty. Conditional
+timing for weak parcels uses only the single spectrum.
 
 **Synchrony cannot identify a source.** A synchronized nuisance alone can
 produce stronger intersubject correlation than a partly shared neural
 signal. Agreement across models does not establish a neural delay.
+
+#### How many directions reach both views?
+
+The likelihood can improve by fitting activity confined to one view.
+For a pair with a fixed reference and at least three people, use
+`model.select_rank()` **before** choosing the number of common factors.
+This is an exploratory comparison of zero, one and two directions.
+It takes the same individual-drive model and data as `fit()`. The
+maximum rank screened is independent of the `features` argument.
+
+`choice = model.select_rank()` returns the suggested `choice.rank`,
+the predictive log gain over independent relative phase in
+`choice.scores[rank][person]` and the full-roster PC indices in
+`choice.directions[rank]`. Indices start at zero, reference first.
+Rank two uses each index and its successor. The additional
+`"rotated"` entries describe one common direction allowed to turn
+within an adjacent pair in each view. A zero recommendation means
+there was too little predictive gain to choose a common factor.
+For a positive recommendation, compare fits with that many factors
+and neighboring counts, especially if the proposed directions are
+far down either PC list. The screen does not change `features` or
+constrain the loading maps.
+
+The score holds out one person at a time, keeping every run intact.
+Each person's own principal components use only information within
+each view. On the remaining roster the procedure chooses a pair
+from the first six directions per view, a lag across the configured
+bounds and a phase concentration. It also considers adjacent pairs
+containing those directions. It scores the held person's relative
+phase with the initial response shapes, integrating over sign or
+two-dimensional orientation. The comparison uses a working circular
+density at common positive frequencies. Power confined to one view
+does not itself earn a gain. Each comparison requires an average
+gain above 1.64 participant standard errors. Either one-direction
+model can beat independence. Rank two must beat independence and
+both one-direction alternatives. This guards against counting a
+single direction between two PCs as two factors.
+
+The margin is a selection heuristic. The training rosters overlap,
+frequency bins can be dependent and similar components can exchange
+places across people. Weak or varying maps and different personal
+responses can mislead the search. Adding a factor can still degrade
+personal estimates when private structure is strong. Either a
+synchronized source or a personal nuisance reaching both views can score well. Use the
+separate pairing test for a claim about participant identity.
+
+#### Learning personal responses
+
+For one free Gaussian or `DilatedDoubleGamma` target, use
+`pooling="hierarchical"` with independent drives. Keep the reference
+and all other responses fixed. Free only lag and a positive scale
+(Gaussian width or HRF peak scale). Supply finite bounds with a
+strictly positive minimum scale. Leave the `Response` objects at their
+usual sharing setting. The pooling option belongs to `GPAlign`.
+
+```python
+model = GPAlign(
+    data,
+    features=1,
+    reference="eeg",
+    responses=responses,
+    priors=priors,
+    pooling="hierarchical",
+)
+fit = model.fit(robust=True)
+group = fit.peak_delay["fmri"]
+group_interval = group.interval(0.95)
+person = next(iter(data))
+personal = fit.individual_peak_delay[person]["fmri"]
+personal_interval = personal.interval(0.95)
+spread = fit.spread["fmri"]
+```
+
+The initial common fit supplies maps, private noise and the latent
+spectrum. Holding those estimates fixed, the estimator evaluates each
+person's full Whittle likelihood on a grid in lag and log scale.
+Each coordinate has a Gaussian distribution around its population
+center, truncated at the supplied bounds. The group center uses
+the supplied filter priors. Each SD has a 65% prior probability of
+exact pooling, with the remaining probability approximating a
+half-normal on seven positive values. The half-normal scales are
+0.6 s and 0.22 log units. The largest SDs considered are 1.4 s and
+0.40 log units. These experimental priors favor a common response
+when the evidence for variation is weak. Small spreads can be
+underestimated.
+
+The estimator integrates over personal responses, group centers and
+both spreads. `fit.spread` gives posterior mean SDs in `lag` and
+`log_scale`. `fit.zero_probability` gives their probabilities of
+exact pooling. `fit.kernels` and `fit.peak_delay` describe the group
+center, evaluated at mean lag and exponentiated mean log scale.
+This peak can differ from the average personal peak.
+`fit.individual_kernels` and `fit.individual_peak_delay` use the same
+convention per person. Reconstruction and reporting use the personal
+filters. The objective, search, parameter vector `x` and bound checks
+describe the initial common fit. Hierarchical fits skip the full
+Hessian check. Check the initial search status before using either
+the population or the personal responses.
+
+Group and personal intervals use local propagation of the conditional
+posterior covariance. With `robust=True` the group interval uses the
+sensitivity of the integrated group center to participant weights and
+a Student t quantile. Personal intervals remain conditional posterior
+approximations. These intervals omit first-fit nuisance uncertainty
+and can be too narrow. Very sharp or boundary solutions can be
+sensitive to quadrature. Compare with `pooling="common"`, the default,
+especially for width, weak maps or activity specific to one view.
+The conditional parcel regression only supports common pooling.
+
 
 #### Timing with many weak parcels
 
