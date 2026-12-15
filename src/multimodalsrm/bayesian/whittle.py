@@ -462,6 +462,50 @@ class _WhittleFit:
             warnings.simplefilter("ignore")
             return _prepare(model, data)[1]
 
+    def _scan_grid(self, scan_step, scan_points):
+        scans = {}
+        p = self.problem
+        for m in self.estimated:
+            names = p.responses[m].free_parameters
+            q = "lag" if "lag" in names else next((s for s in SCALE_LIKE if s in names), None)
+            if q is None:
+                continue
+            lo, hi = p.bounds[self.free[m, q]]
+            if q == "lag":
+                count = max(3, int(np.ceil((hi - lo) / scan_step)))
+                grid = lo + (np.arange(count) + 0.5) * (hi - lo) / count
+            else:
+                steps = (np.arange(scan_points) + 0.5) / scan_points
+                grid = np.exp(np.log(lo) + steps * np.log(hi / lo))
+            scans[m, q] = grid
+        return scans
+
+    def _search(self, lik, d, x0):
+        """Pinned scans and releases. Returns the best released run, the scans and all runs."""
+        p = self.problem
+        runs, profiles, best = [], {}, None
+        start = np.concatenate([p.to_unconstrained(_interior(p, x0)), lik.start_extras()])
+        if not self.scans:
+            best = self._solve(lik, d, start)
+            runs.append(best)
+        for (m, q), grid in self.scans.items():
+            index = self.free[m, q]
+            pinned = [self._solve(lik, d, start, pin=([index], [value])) for value in grid]
+            # A failed scan point has no objective to compare.
+            k = int(np.argmin([np.inf if r["failed"] else r["objective"] for r in pinned]))
+            u = np.array(pinned[k]["u"])
+            v = lik.physical(u)
+            v[index] = grid[k]
+            u[: lik.n] = p.to_unconstrained(_interior(p, v[: lik.n]))
+            released = self._solve(lik, d, u)
+            runs += pinned + [released]
+            profiles[m, q] = dict(grid=grid.tolist(), objective=[r["objective"] for r in pinned])
+            if best is None or _better(released, best):
+                best = released
+            start = best["u"]
+        best = self._orient(lik, d, x0, best, runs)
+        return best, profiles, runs
+
     def _solve(self, lik, d, u0, pin=None):
         _, jnp, _, _ = runtime()
         p = self.problem
@@ -778,54 +822,14 @@ class WhittleEstimator(_WhittleFit):
             response_quadrature_order,
             "shared",
         )
-        p = self.problem
         self._test_likelihood = None
-        self.scans = {}
-        for m in self.estimated:
-            names = p.responses[m].free_parameters
-            q = "lag" if "lag" in names else next((s for s in SCALE_LIKE if s in names), None)
-            if q is None:
-                continue
-            lo, hi = p.bounds[self.free[m, q]]
-            if q == "lag":
-                count = max(3, int(np.ceil((hi - lo) / scan_step)))
-                grid = lo + (np.arange(count) + 0.5) * (hi - lo) / count
-            else:
-                steps = (np.arange(scan_points) + 0.5) / scan_points
-                grid = np.exp(np.log(lo) + steps * np.log(hi / lo))
-            self.scans[m, q] = grid
+        self.scans = self._scan_grid(scan_step, scan_points)
 
     # ---- pieces --------------------------------------------------------------------------
     def _untapered(self):
         if self._test_likelihood is None:
             self._test_likelihood = CoherentWhittle(self.problem, self.noise, taper=0.0)
         return self._test_likelihood
-
-    def _search(self, lik, d, x0):
-        """Pinned scans and releases. Returns the best released run, the scans and all runs."""
-        p = self.problem
-        runs, profiles, best = [], {}, None
-        start = np.concatenate([p.to_unconstrained(_interior(p, x0)), lik.start_extras()])
-        if not self.scans:
-            best = self._solve(lik, d, start)
-            runs.append(best)
-        for (m, q), grid in self.scans.items():
-            index = self.free[m, q]
-            pinned = [self._solve(lik, d, start, pin=([index], [value])) for value in grid]
-            # A failed scan point has no objective to compare.
-            k = int(np.argmin([np.inf if r["failed"] else r["objective"] for r in pinned]))
-            u = np.array(pinned[k]["u"])
-            v = lik.physical(u)
-            v[index] = grid[k]
-            u[: lik.n] = p.to_unconstrained(_interior(p, v[: lik.n]))
-            released = self._solve(lik, d, u)
-            runs += pinned + [released]
-            profiles[m, q] = dict(grid=grid.tolist(), objective=[r["objective"] for r in pinned])
-            if best is None or _better(released, best):
-                best = released
-            start = best["u"]
-        best = self._orient(lik, d, x0, best, runs)
-        return best, profiles, runs
 
     def _noise(self, x, extras):
         p = self.problem

@@ -8,7 +8,7 @@ import pytest
 
 from multimodalsrm import TimeSeries
 from multimodalsrm.bayesian import WhittleEstimator, whittle_estimate
-from multimodalsrm.gp_align import GPAlign, gp_align
+from multimodalsrm.gp_align import GPAlign, evaluate_pairing, gp_align
 
 from .test_bayesian_whittle import gaussian_design, jnp, simulate, spec
 
@@ -55,6 +55,14 @@ def test_recovery_and_reporting(latent):
         data = {
             f"s{i}": simulate(design, 80 + i, participants=1, factors=1)["s0"] for i in range(6)
         }
+    elif latent == "joint":
+        # Inject a smaller person-specific trajectory through the same maps.
+        # Each circular shift represents the same delay in both clocks.
+        for i, person in enumerate(data.values()):
+            for m, y in person["run"].items():
+                step = y.times[1] - y.times[0]
+                shifted = np.roll(y.values, int(24 * (i + 1) / step), axis=0)
+                person["run"][m] = TimeSeries(y.values + 0.35 * shifted, y.times)
     result = gp_align(data, latent=latent, noise="white", robust=True, **spec(design, 1))
     delay = result.peak_delay["slow"]
     assert delay.status == "untested"
@@ -139,7 +147,7 @@ def test_joint_posterior_and_rotation():
 def test_reversal_screen_recovers_a_wrong_orientation():
     design = gaussian_design(dt=2.0)
     data = simulate(design, 15, participants=6, factors=1)
-    model = GPAlign(data, noise="white", **spec(design, 1))
+    model = GPAlign(data, latent="shared", noise="white", **spec(design, 1))
     fit = model.fit(hessian=False)
     p, lik = model.problem, model.likelihood
     # Start the sign check at a deliberately reversed endpoint.
@@ -263,3 +271,119 @@ def test_conditional_hrf_on_simultaneous_recordings():
     assert absent.kernel is None
     assert absent.peak_delay.status == "no loading variance"
     assert np.isnan(absent.peak_delay.value)
+
+
+def _paired_data(seed, shared=False, n=6):
+    from scipy.ndimage import gaussian_filter1d
+
+    rng = np.random.default_rng(seed)
+    drives = gaussian_filter1d(rng.normal(size=(n, 160)), 1.5)
+    if shared:
+        drives[:] = drives[0]
+    data = {}
+    for i, row in enumerate(drives):
+        signals = {"A": row[16:-16], "B": gaussian_filter1d(row, 1.25)[6:-26]}
+        data[str(i)] = {
+            m: TimeSeries(
+                signal[:, None] * rng.normal(size=3) + 0.2 * rng.normal(size=(128, 3)),
+                np.arange(128),
+            )
+            for m, signal in signals.items()
+        }
+    return data
+
+
+def test_pairing_permutations_and_lag_scan():
+    data = _paired_data(0)
+    result = evaluate_pairing(data, "A", "B")
+    assert result.exact and result.permutations == 720
+    assert result.p == 1 / 720
+    assert result.peak_lag == 10
+    # The same permutation applies across runs. Duplicating a run cannot
+    # increase the number of independent participants.
+    twice = {s: {"first": views, "second": views} for s, views in reversed(data.items())}
+    reverse = evaluate_pairing(twice, "B", "A")
+    assert reverse.p == result.p and reverse.peak_lag == -10
+    np.testing.assert_allclose(reverse.lag_profile[::-1], result.lag_profile, atol=1e-12)
+
+
+def test_pairing_with_private_low_rank_structure():
+    rng = np.random.default_rng(245)
+
+    def private(p):
+        values = rng.normal(size=(80, 2)) @ rng.normal(size=(2, p))
+        return TimeSeries(values + 0.1 * rng.normal(size=values.shape), np.arange(80))
+
+    data = {i: {"A": private(9), "B": private(8)} for i in range(6)}
+    result = evaluate_pairing(data, "A", "B", max_lag=5)
+    assert result.p == 453 / 720
+    assert abs(result.peak_lag) <= 5
+
+
+def test_pairing_respects_roster_and_feature_rotations():
+    data = _paired_data(27, n=9)
+    result = evaluate_pairing(data, "A", "B", seed=12)
+    rng = np.random.default_rng(53)
+    for views in data.values():
+        y = views["B"]
+        rotation = np.linalg.qr(rng.normal(size=(3, 3)))[0]
+        views["B"] = TimeSeries(7 * y.values @ rotation, y.times)
+    other = evaluate_pairing(dict(reversed(data.items())), "A", "B", seed=12)
+    assert not result.exact and result.permutations == 1000
+    assert other.p == result.p
+    np.testing.assert_allclose(other.lag_profile, result.lag_profile, atol=1e-12)
+
+
+def test_pairing_requires_coincident_clocks_and_residuals():
+    data = _paired_data(0)
+    with pytest.raises(ValueError, match="lag window"):
+        evaluate_pairing(data, "A", "B", max_lag=65)
+    with pytest.raises(ValueError, match="rank"):
+        evaluate_pairing(data, "A", "B", rank=0)
+    view = data["0"]["A"]
+    data["0"]["A"] = TimeSeries(view.values, view.times + 0.2)
+    with pytest.raises(ValueError, match="coincident"):
+        evaluate_pairing(data, "A", "B")
+    for views in data.values():
+        views["A"] = TimeSeries(view.values[:, :1], view.times)
+    with pytest.raises(ValueError, match="residual"):
+        evaluate_pairing(data, "A", "B")
+
+
+def test_wide_scan_and_joint_endpoint_selection():
+    from multimodalsrm import Gaussian, Identity, Response
+    from multimodalsrm.bayesian import BayesianPriors, Prior
+
+    data = _paired_data(0)
+    model = GPAlign(
+        data,
+        features=1,
+        noise="white",
+        reference="A",
+        responses={
+            "A": Response(Identity(), estimate=False),
+            "B": Response(Gaussian(width=1.25), bounds={"lag": (-15, 15), "width": (0.25, 4)}),
+        },
+        priors=BayesianPriors(
+            noise=Prior.lognormal(-0.5, 1),
+            loading_sd=1.0,
+            filters={"B": {"lag": Prior.normal(0.0, 8.0), "width": Prior.lognormal(0.0, 0.8)}},
+        ),
+    )
+    paired = model.fit(pairing=True, hessian=False)
+    assert paired.pairing["B"].p == 1 / 720
+    assert paired.peak_delay["B"].status == "pairing detected (timing untested)"
+    assert paired.individual_fraction == 1
+    assert paired.search["objectives"]["individual_start"] > paired.objective + 100
+    shared = model.fit(_paired_data(1, shared=True), pairing=True, robust=True)
+    assert shared.pairing["B"].p > 0.05
+    assert shared.peak_delay["B"].status == "untested"
+    assert shared.individual_fraction == 0
+    assert shared.search["objectives"]["shared_start"] > shared.objective + 100
+    assert shared.peak_delay["B"].df == 5
+    for fit, mode in [(paired, "individual"), (shared, "shared")]:
+        assert fit.latent == mode
+        assert fit.search["requested"] == "joint"
+        assert fit.objective == min(fit.search["objectives"].values())
+        assert abs(fit.peak_delay["B"].value - 10) < 0.2
+        assert fit.report()["synchrony"]["total_individual"] == fit.individual_fraction

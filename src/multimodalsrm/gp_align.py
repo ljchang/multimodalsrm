@@ -6,9 +6,10 @@ from functools import cached_property
 import numpy as np
 
 from ._conditional_timing import ConditionalTiming, _conditional_timing
+from ._pairing import PairingResult, evaluate_pairing
 from .bayesian._backend import runtime
 from .bayesian.fitting import initial_points
-from .bayesian.whittle import Timing, _interior, _WhittleFit
+from .bayesian.whittle import Timing, _better, _interior, _WhittleFit
 from .bayesian.whittle_likelihood import CoherentWhittle
 from .data import normalize_data
 
@@ -20,6 +21,9 @@ class GPAlignResult:
     The fitted loadings follow keys in participant, modality, feature order.
     Use peak_delay[modality].interval(0.95) for conditional intervals. The
     individual_fraction is a single model parameter across all frequencies.
+    latent identifies the selected model. search["requested"] records the
+    requested mode, and search["objectives"] includes the alternatives.
+    pairing holds optional participant pairing tests by estimated modality.
     """
 
     latent: str
@@ -35,6 +39,7 @@ class GPAlignResult:
     x: np.ndarray
     _problem: object = field(repr=False)
     _noise: str = field(repr=False)
+    pairing: dict[str, PairingResult] = field(default_factory=dict)
 
     @cached_property
     def _posterior(self):
@@ -156,6 +161,8 @@ class GPAlign(_WhittleFit):
     time axis. Use latent="individual" for independent drives, "shared" for
     synchronization alone, or "joint" for an estimated mixture. The mixture
     shares filters, maps and spectra, with a Normal(0, 3) logit prior.
+    A joint search also considers both pure models with no logit penalty,
+    returning the best penalized objective and its actual latent mode.
     Data, features, responses, priors, noise, length_scale and reference use
     the WhittleEstimator conventions. Supply all modalities explicitly.
     """
@@ -177,6 +184,7 @@ class GPAlign(_WhittleFit):
         self.latent = latent
         self._data = self._validate(data, responses)
         self._setup(data, features, responses, priors, noise, length_scale, reference, 16, latent)
+        self.scans = self._scan_grid(2.5, 4)
 
     @staticmethod
     def _validate(data, responses):
@@ -266,32 +274,108 @@ class GPAlign(_WhittleFit):
             W *= -1
         return x
 
-    def _start(self, p, d):
-        x = self._loading_start(self.likelihood, d, initial_points(p, 1, 0)[0])
-        return x, self.likelihood.start_extras()
+    @cached_property
+    def _endpoints(self):
+        # Compile once per mode, also when fit() is reused with new observations.
+        return [
+            GPAlign(
+                self._data,
+                latent=mode,
+                noise=self.noise,
+                reference=self.reference,
+                features=self._spec["features"],
+                responses=self._spec["responses"],
+                priors=self._spec["priors"],
+                length_scale=self._spec["length_scale"],
+            )
+            for mode in ("shared", "individual")
+        ]
 
-    def fit(self, data=None, *, robust=False, hessian=True):
+    def _candidates(self, p, d, runs, objectives):
+        """Compare the original free start with scans or a nested start."""
+        lik = self.likelihood
+        initial = initial_points(p, 1, 0)[0]
+        x0 = self._loading_start(lik, d, initial.copy())
+        e = lik.start_extras()
+
+        def release(u):
+            fit = self._solve(lik, d, u)
+            runs.append(fit)
+            return self._orient(lik, d, x0, fit, runs, screen=True)
+
+        best = release(np.r_[p.to_unconstrained(_interior(p, x0)), e])
+        objectives[self.latent + "_start"] = best["objective"]
+        if self.latent != "joint":
+            # Use the Whittle scan unchanged for the shared model. For
+            # independent drives start with the person-specific directions.
+            trial, _, scan_runs = self._search(lik, d, initial if self.latent == "shared" else x0)
+            runs.extend(scan_runs)
+            if _better(trial, best):
+                best = trial
+            objectives[self.latent] = best["objective"]
+            return self, best
+
+        # The logit penalty diverges at 0 and 1. Keep exact endpoint
+        # models as separate candidates with no free fraction parameter.
+        ends = [m._candidates(p, d, runs, objectives) for m in self._endpoints]
+        for model, endpoint in ends:
+            if endpoint["failed"]:
+                continue
+            # The two pure fits may favor different lags. Release each
+            # one prior SD into the corresponding tail of the logit prior.
+            logit = 3.0 if model.latent == "individual" else -3.0
+            trial = release(np.r_[endpoint["u"], logit])
+            if _better(trial, best):
+                best = trial
+        objectives["joint"] = best["objective"]
+        selected = self
+        for model, endpoint in ends:
+            if _better(endpoint, best):
+                selected, best = model, endpoint
+        return selected, best
+
+    def fit(self, data=None, *, robust=False, hessian=True, pairing=False):
         """Fit once or reuse the compiled estimator on a matching roster and clocks.
 
         By default intervals use the inverse Hessian. Robust errors use
         participant influences and t quantiles, conditional on the recording.
+        With pairing=True test participant identity against the reference
+        for each estimated modality on coincident complete clocks (±15 s).
         """
         lik = self.likelihood
         if data is None:
             p, d = self.problem, lik.data
+            data = self._data
         else:
-            self._validate(data, self.problem.responses)
+            data = self._validate(data, self.problem.responses)
             p = self._problem(data)
             d = lik.data_for(p)
         if lik.missing:
             raise ValueError("GPAlign requires regular clocks without missing samples")
         if robust and (not hessian or lik.people < 2):
             raise ValueError("robust errors require hessian=True and two or more people")
-        x0, e = self._start(p, d)
-        u = np.r_[p.to_unconstrained(_interior(p, x0)), e]
-        best = self._solve(lik, d, u)
-        runs = [best]
-        best = self._orient(lik, d, x0, best, runs, screen=True)
+        evidence = {
+            m: evaluate_pairing(data, self.reference, m, rank=lik.K)
+            for m in self.estimated
+            if pairing and m != self.reference
+        }
+        runs, objectives = [], {}
+        model, best = self._candidates(p, d, runs, objectives)
+        evaluations = sum(r["evaluations"] + r.get("relative_checks", 0) for r in runs)
+        search = dict(
+            settled=best["settled"],
+            stop=best["stop"],
+            gradient=best["gradient"],
+            evaluations=evaluations,
+            objectives=objectives,
+            requested=self.latent,
+            anchor_restarts=best.get("anchor_restarts", 0),
+            relative_updates=best.get("relative_updates", []),
+        )
+        return model._result(p, d, best, search, evidence, hessian, robust)
+
+    def _result(self, p, d, best, search, evidence, hessian, robust):
+        lik = self.likelihood
         v = lik.physical(best["u"])
         x = v[: lik.n]
         extras = self._extras(lik, v)
@@ -311,6 +395,8 @@ class GPAlign(_WhittleFit):
                 status = "not converged"
             elif m in bounded or self.reference in bounded:
                 status = "at bound"
+            elif self.latent != "shared" and m in evidence and evidence[m].p <= 0.05:
+                status = "pairing detected (timing untested)"
             timing[m] = Timing(
                 values[2 * i], se[2 * i], status, df=lik.people - 1 if robust else None
             )
@@ -322,15 +408,8 @@ class GPAlign(_WhittleFit):
             loadings=x[: lik.nk * lik.K].reshape(lik.nk, lik.K),
             keys=list(p.keys),
             objective=best["objective"],
-            search=dict(
-                settled=best["settled"],
-                stop=best["stop"],
-                gradient=best["gradient"],
-                evaluations=sum(r["evaluations"] for r in runs) + best.get("relative_checks", 0),
-                anchor_restarts=best.get("anchor_restarts", 0),
-                relative_updates=best.get("relative_updates", []),
-                bounds=hits,
-            ),
+            search=dict(search, bounds=hits),
+            pairing=evidence,
             hessian=info,
             covariance=cov,
             x=v,
@@ -339,6 +418,6 @@ class GPAlign(_WhittleFit):
         )
 
 
-def gp_align(data, *, robust=False, hessian=True, **options):
+def gp_align(data, *, robust=False, hessian=True, pairing=False, **options):
     """Experimental one-call fit. See GPAlign for the model options."""
-    return GPAlign(data, **options).fit(robust=robust, hessian=hessian)
+    return GPAlign(data, **options).fit(robust=robust, hessian=hessian, pairing=pairing)

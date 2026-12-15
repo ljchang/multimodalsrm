@@ -452,26 +452,101 @@ The model fits one response per modality across participants and factors.
 In the joint model, `fit.individual_fraction` estimates one fraction of
 latent variance across all factors, runs and frequencies. The logit has
 a Normal(0, 3) prior. In the other models this fraction is fixed at zero
-or one. The search starts from principal directions after projecting
-each feature through the initial responses onto the latent clock.
-It fits freely from that start, with a restart for a collapsed sign
-anchor. For one factor it checks each distinct modality sign reversal
-at the fitted and initial responses. It refits a reversal only if it
-already improves the objective. This saves work over the full reversal
-and pinned searches in `WhittleEstimator` but can miss local optima. Check
-`fit.search`, conditional timing intervals and sensitivity to feature
-choice. Weak signal spread over many features can yield a settled but
-badly biased estimate.
+or one. The joint search includes the two pure models as separate
+candidates. This matters because the logit penalty grows without limit
+as the fraction approaches either endpoint. The pure fits have no logit
+penalty. `fit.latent` names the selected model and `fit.search["requested"]`
+records the request. `fit.search["objectives"]` gives the penalized
+objectives for comparison. Smaller is better. A winning pure model gives
+exactly zero or one, with intervals and reconstruction from that model.
+This comparison is a search rule. The scores are not model probabilities.
 
-**Timing assumes coupling.** An interior, settled estimate is
-`"untested"`. The fit provides neither an evidence test nor a bootstrap.
-Even independent modalities can yield narrow intervals. A delayed motion
-or physiological artefact can drive both views of a participant. Check
-clock synchronization, nuisance measurements and independent runs before
-interpreting a delay. `robust=True` measures roster sensitivity using
-participant clusters and t quantiles. It cannot cover all recording-level
-variation or correct bias from a wrong model. `hessian=False` skips
-intervals and the curvature check.
+The search keeps the original start from principal directions projected
+through the initial responses. Each pure model also scans the lag grid
+used by `WhittleEstimator` (or a scale grid if lag is fixed), then
+releases the best grid fit. The individual model starts the scan from
+each person's own spatial directions. The joint search also starts
+from each fitted pure model, with the logit one prior standard deviation
+toward that endpoint. This can cost many more optimizations, especially
+with wide lag bounds. Reuse the compiled model for repeated fits. The
+search checks one-factor signs and restarts a collapsed sign anchor.
+Even a lower objective can favor the wrong timing when one view has
+strong internal structure or many weak features.
+
+**Check which kind of coupling the data support.** Several features
+of a person can move together within one modality. The individual
+latent can spend its capacity on that single view. A large improvement
+over the shared model, a fraction near one and sizeable modality shares
+can all occur with independent modalities.
+
+```python
+from multimodalsrm import evaluate_coupling
+from multimodalsrm.gp_align import evaluate_pairing
+
+# For example, two simultaneously recorded views at 1 Hz.
+individual = evaluate_pairing(data, "face", "rating", rank=1, max_lag=15)
+shared = evaluate_coupling(data, "face", "rating")
+print(individual.p, individual.peak_lag, shared.p)
+```
+
+- `evaluate_coupling` asks whether different people show a consistent
+  cross-modal relation. Shared activity can pass this test even if the
+  participant identities do not matter.
+- `evaluate_pairing` asks whether the real pairing aligns the views
+  better than random assignments of whole people. It needs complete,
+  coincident regular clocks, a common sampling rate across runs and
+  equal feature counts across people within each modality. Choose
+  `rank` and `max_lag` before seeing the results. Each run needs at
+  least eight samples and must be longer than the full lag window.
+- `model.fit(pairing=True)` or `gp_align(..., pairing=True)` requests
+  that same check against the reference for each estimated target.
+  Find it in `fit.pairing[target]`. It uses `rank=features`, ±15 s and
+  seed zero. It does not change the fitted parameters. Each p-value
+  covers the lag scan for one pair. Account separately for testing
+  several pairs or trying several ranks.
+
+Within each view the check smooths over one sample (Gaussian standard
+deviation), downweights dominant spatial directions and estimates
+`rank` pooled time courses across participants. It removes those
+courses from the smoothed observations and whitens the residuals again
+with a ridge of 5% of mean feature variance. It then compares patterns
+of similarity between separated time points across views. A feature
+rotation or an overall change of units leaves this comparison unchanged.
+
+`lag_profile` gives mean matched similarity minus the mean over all
+pairings at each shift in `lag_grid`. Runs get equal weight. The test
+repeats the maximum over shifts for each reassignment, keeping all runs
+of a person together. It enumerates all permutations for up to seven
+people. For larger groups it counts the observation and 999 uniform
+random permutations. Some matches can remain by chance. Restricting
+the randomizations to derangements would invalidate this reference
+distribution. `peak_lag` gives the largest excess on the sample grid,
+positive when the target is later. It exists even under independence.
+A boundary peak leaves the location unresolved.
+
+**Interpretation depends on exchangeability.** Under the null the
+target identities must be interchangeable given the reference data.
+A person's movement or physiology measured in both views can pass the
+test. So can matched traits, recording sites or person-specific strengths
+of synchronized signals. Removing group time courses helps with the
+last problem, but missing a shared direction can still inflate rejection.
+For simultaneous synthetic 1 Hz recordings with 25 people, 504 samples
+and 20 and 16 features, 12 null designs gave 3.4–6.8% rejection at 5%
+(500 datasets each). With three shared directions, matched gains and
+only one direction removed, 35 of 300 rejected. With three removed,
+12 of 300 rejected. Check sensitivity on independent recordings.
+
+**Timing remains conditional.** A settled interior timing is `"untested"`.
+With an individual component and a pairing p-value at most .05 it reads
+`"pairing detected (timing untested)"`. Convergence and bound warnings
+take precedence. A positive check provides evidence of a pairing effect
+of any origin. It cannot validate a kernel peak. Compare the alignment
+profile with the fitted delay and investigate discrepancies, clock errors
+and nuisance signals before interpreting either. `robust=True` measures
+roster sensitivity conditional on the recording and selected model.
+It cannot capture all recording-level variation or correct model bias.
+`hessian=False` skips intervals and the curvature check.
+
 
 **Reading the report.**
 
