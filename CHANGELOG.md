@@ -12,7 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Experimental `GPAlign.fit(pairing=True)` and `evaluate_pairing` in
   `multimodalsrm.gp_align` test person-specific cross-modal alignment
   by permuting participant identities on simultaneous, coincident clocks.
-  This check does not establish a response delay.
+  A fixed prediction template and participant-specific regression designs
+  allow a separate pairing check across sampling rates that preserves
+  preprocessing under reassignment. Neither check establishes a response delay.
 
 - GPAlign scans timing before releasing pure fits. Joint searches keep
   the better of the mixture and both pure models. Results identify the

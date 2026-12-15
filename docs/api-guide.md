@@ -536,6 +536,90 @@ and 20 and 16 features, 12 null designs gave 3.4–6.8% rejection at 5%
 only one direction removed, 35 of 300 rejected. With three removed,
 12 of 300 rejected. Check sensitivity on independent recordings.
 
+**When preprocessing varies by person, use a fixed template.** Regressing
+the same time courses out of two views leaves a recognizable pattern in
+both residuals, even for independent recordings. Shuffling those residuals
+can identify the regression design alone. Use the following test in place
+of the lag scan. It can also compare different sampling rates.
+
+```python
+from multimodalsrm import DilatedDoubleGamma
+from multimodalsrm.gp_align import evaluate_pairing
+
+# Pick a response from the reference clock to the target clock in advance.
+template = DilatedDoubleGamma()
+designs = {
+    s: {r: {"face": face_regressors[s][r], "brain": brain_regressors[s][r]} for r in runs}
+    for s, runs in data.items()
+}
+check = evaluate_pairing(data, "face", "brain", template=template, designs=designs)
+print(check.p, check.pc_excess, check.ridge_excess, check.groups)
+
+# Equivalently, for a model with reference "face" and one target "brain"
+fit = model.fit(pairing=True, pairing_templates={"brain": template}, pairing_designs=designs)
+```
+
+Supply every participant and run (`"run-01"` for short-form data).
+Each matrix has one row per sample of that view, with a column per
+regressor. Omit a view key for intercept only, or omit `designs` for
+intercepts throughout. Use raw inputs or residuals from exactly these
+ordinary least squares designs. Include all earlier projections in the
+design only if their combined action is accounted for. Unknown filters,
+different censoring or designs chosen using the association can invalidate
+the test. Design arguments affect only the evidence. The model fits the
+observations you supply. With several estimated targets, give a fixed
+template for each and correct for multiple tests.
+
+The test sorts IDs by type name and representation and forms adjacent
+pairs with a final triple for odd rosters. Fix IDs before analysis.
+Within each group and view it removes the combined span of the group's
+regressors and an intercept from **every** member. This removes the
+specified regressions again under every reassignment and sacrifices
+extra directions to keep the comparison fair. A complete, regular
+reference clock and common clocks across people within each view are
+required. The template filters the reference onto the target clock.
+Unsupported endpoints are dropped. Target regression applies on the
+retained rows to both predictions and observations.
+
+The first score is the fraction of target energy explained in sample
+by the leading time course of the filtered reference. The second
+measures normalized overlap across all ridge-weighted directions
+(5% of mean feature power). The excesses subtract the mean over
+assignments. They describe identity alignment and can be negative.
+The test takes the larger standardized excess, repeating that choice
+under every reassignment. It weights runs equally and keeps all runs
+of a person together. It enumerates up to 65,536 assignments and
+otherwise counts the observation and 9,999 uniform draws. With six
+people there are only eight assignments, too few to reject at 5%.
+
+Conditional on the designs, at least one view must have exchangeable
+residuals within groups given the other. Account for personal motion
+in the clock and form in which it occurs. A delayed artefact can survive
+contemporaneous regression. Matched signal strengths, sites, arousal
+and other personal effects can still give a positive result. A shared
+source alone is a separate question for `evaluate_coupling`. Global
+regression can affect its block assumptions and reduce power too.
+No positive result here establishes physiological origin or peak timing.
+Never choose the template from the fitted response on the same data.
+
+In synthetic tests with 17–25 people and 16–100 features the fixed
+template test rejected at most 6.8% across 58 null conditions at 5%
+(500 or 1,000 draws each). The 95% Wilson interval for that highest
+rate was 5.4–8.5%. It detected at least 98.6% of strong individual
+signals (500 draws per condition). Regression can still cost substantial
+power. At an intermediate signal level with 300 seconds of 10 Hz and
+TR 2 s observations, detection fell from 220/300 to 101/300 after
+removing unrelated regressors from both views. A negative test after
+regression alone cannot localize the original association to a nuisance.
+
+A shared time course can also identify people if each person's strength
+is matched across views. With that trait alone, 295/500 synthetic
+recordings gave positive tests, compared with 22/500 for independently
+assigned strengths. The matched case violates exchangeability. Treat a
+positive as evidence for identity alignment only. Even renaming IDs can
+change which pairs contribute. In a weak projected signal example it
+changed 179/500 decisions. Never try different groupings for significance.
+
 **Timing remains conditional.** A settled interior timing is `"untested"`.
 With an individual component and a pairing p-value at most .05 it reads
 `"pairing detected (timing untested)"`. Convergence and bound warnings

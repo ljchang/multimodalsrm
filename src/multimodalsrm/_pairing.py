@@ -8,6 +8,7 @@ from scipy.fft import irfft, next_fast_len, rfft
 from scipy.linalg import eigh
 from scipy.ndimage import gaussian_filter1d
 
+from ._projected_pairing import projected_pairing
 from .data import normalize_data
 
 
@@ -115,10 +116,25 @@ def _pair_scores(data, reference, target, max_lag, rank):
     return shifts * step, total.transpose(1, 2, 0) / len(runs)
 
 
-def evaluate_pairing(data, reference, target, *, rank=1, max_lag=15.0, seed=0):
+def evaluate_pairing(
+    data, reference, target, *, rank=1, max_lag=15.0, seed=0, template=None, designs=None
+):
     """Test whether the true participant pairing gives excess alignment.
 
-    Experimental. Requires complete, simultaneous observations on coincident
+    Experimental. For person-specific regression, supply a prespecified
+    kernel template mapping reference observations onto the target clock.
+    designs maps each participant to runs to optional modality-specific
+    matrices (samples by regressors, with an intercept added automatically).
+    Use run-01 for short-form data. Within each group of two or three IDs
+    both views remove the respective combined regressor spaces. The test
+    randomizes within groups, jointly testing leading-direction regression
+    and ridge overlap. At least one residual view must be exchangeable
+    given the other and the designs. Returns a ProjectedPairingResult.
+    A positive test can reflect personal artefacts and cannot validate timing.
+
+    Without a template, returns a PairingResult from a lag scan. Avoid this
+    scan after person-specific regression, which can induce matching temporal
+    patterns. It requires complete, simultaneous observations on coincident
     regular clocks. Choose max_lag in seconds and rank before looking at
     the data. Each view removes rank pooled temporal directions to reduce
     sensitivity to shared activity expressed with person-specific gains.
@@ -136,6 +152,12 @@ def evaluate_pairing(data, reference, target, *, rank=1, max_lag=15.0, seed=0):
     n = len(data)
     if n < 2 or target == reference:
         raise ValueError("pairing needs two different modalities and at least two people")
+    if template is not None:
+        if rank != 1 or max_lag != 15.0:
+            raise ValueError("rank and max_lag apply only to the lag scan without a template")
+        return projected_pairing(data, reference, target, template, designs, seed)
+    if designs is not None:
+        raise ValueError("pairing designs require a prespecified template")
     if not np.isfinite(max_lag) or max_lag < 0:
         raise ValueError("max_lag must be finite and nonnegative")
     if not isinstance(rank, (int, np.integer)) or rank < 1:

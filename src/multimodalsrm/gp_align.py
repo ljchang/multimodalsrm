@@ -7,6 +7,7 @@ import numpy as np
 
 from ._conditional_timing import ConditionalTiming, _conditional_timing
 from ._pairing import PairingResult, evaluate_pairing
+from ._projected_pairing import ProjectedPairingResult
 from .bayesian._backend import runtime
 from .bayesian.fitting import initial_points
 from .bayesian.whittle import Timing, _better, _interior, _WhittleFit
@@ -39,7 +40,7 @@ class GPAlignResult:
     x: np.ndarray
     _problem: object = field(repr=False)
     _noise: str = field(repr=False)
-    pairing: dict[str, PairingResult] = field(default_factory=dict)
+    pairing: dict[str, PairingResult | ProjectedPairingResult] = field(default_factory=dict)
 
     @cached_property
     def _posterior(self):
@@ -334,13 +335,25 @@ class GPAlign(_WhittleFit):
                 selected, best = model, endpoint
         return selected, best
 
-    def fit(self, data=None, *, robust=False, hessian=True, pairing=False):
+    def fit(
+        self,
+        data=None,
+        *,
+        robust=False,
+        hessian=True,
+        pairing=False,
+        pairing_templates=None,
+        pairing_designs=None,
+    ):
         """Fit once or reuse the compiled estimator on a matching roster and clocks.
 
         By default intervals use the inverse Hessian. Robust errors use
         participant influences and t quantiles, conditional on the recording.
         With pairing=True test participant identity against the reference
-        for each estimated modality on coincident complete clocks (±15 s).
+        for each estimated target. The default lag scan (±15 s) requires
+        coincident complete clocks. After participant-specific regression
+        use pairing_templates (a fixed kernel per target) and pairing_designs
+        as in evaluate_pairing. These affect only the tests, never the fit.
         """
         lik = self.likelihood
         if data is None:
@@ -354,11 +367,25 @@ class GPAlign(_WhittleFit):
             raise ValueError("GPAlign requires regular clocks without missing samples")
         if robust and (not hessian or lik.people < 2):
             raise ValueError("robust errors require hessian=True and two or more people")
-        evidence = {
-            m: evaluate_pairing(data, self.reference, m, rank=lik.K)
-            for m in self.estimated
-            if pairing and m != self.reference
-        }
+        targets = [m for m in self.estimated if m != self.reference]
+        if not pairing and (pairing_templates is not None or pairing_designs is not None):
+            raise ValueError("pairing templates and designs require pairing=True")
+        if pairing_templates is not None and (
+            set(pairing_templates) != set(targets)
+            or any(t is None for t in pairing_templates.values())
+        ):
+            raise ValueError("provide one pairing template per estimated target")
+        evidence = {}
+        if pairing:
+            for m in targets:
+                options = (
+                    dict(rank=lik.K)
+                    if pairing_templates is None
+                    else dict(template=pairing_templates[m])
+                )
+                evidence[m] = evaluate_pairing(
+                    data, self.reference, m, designs=pairing_designs, **options
+                )
         runs, objectives = [], {}
         model, best = self._candidates(p, d, runs, objectives)
         evaluations = sum(r["evaluations"] + r.get("relative_checks", 0) for r in runs)
@@ -418,6 +445,21 @@ class GPAlign(_WhittleFit):
         )
 
 
-def gp_align(data, *, robust=False, hessian=True, pairing=False, **options):
+def gp_align(
+    data,
+    *,
+    robust=False,
+    hessian=True,
+    pairing=False,
+    pairing_templates=None,
+    pairing_designs=None,
+    **options,
+):
     """Experimental one-call fit. See GPAlign for the model options."""
-    return GPAlign(data, **options).fit(robust=robust, hessian=hessian, pairing=pairing)
+    return GPAlign(data, **options).fit(
+        robust=robust,
+        hessian=hessian,
+        pairing=pairing,
+        pairing_templates=pairing_templates,
+        pairing_designs=pairing_designs,
+    )

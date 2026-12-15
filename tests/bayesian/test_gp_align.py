@@ -372,6 +372,19 @@ def test_wide_scan_and_joint_endpoint_selection():
     )
     paired = model.fit(pairing=True, hessian=False)
     assert paired.pairing["B"].p == 1 / 720
+    template = Gaussian(lag=10, width=1.25)
+    designs = {s: {"run-01": {"B": np.arange(128)[:, None]}} for s in data}
+    checked = model.fit(
+        pairing=True, hessian=False, pairing_templates={"B": template}, pairing_designs=designs
+    )
+    assert checked.objective == paired.objective
+    assert checked.pairing["B"] == evaluate_pairing(
+        data, "A", "B", template=template, designs=designs
+    )
+    with pytest.raises(ValueError, match="pairing=True"):
+        model.fit(pairing_designs=designs)
+    with pytest.raises(ValueError, match="per estimated target"):
+        model.fit(pairing=True, pairing_templates={})
     assert paired.peak_delay["B"].status == "pairing detected (timing untested)"
     assert paired.individual_fraction == 1
     assert paired.search["objectives"]["individual_start"] > paired.objective + 100
@@ -387,3 +400,70 @@ def test_wide_scan_and_joint_endpoint_selection():
         assert fit.objective == min(fit.search["objectives"].values())
         assert abs(fit.peak_delay["B"].value - 10) < 0.2
         assert fit.report()["synchrony"]["total_individual"] == fit.individual_fraction
+
+
+def test_pairing_preserves_shared_regression_under_reassignment():
+    from scipy.ndimage import gaussian_filter1d
+
+    from multimodalsrm import Gaussian
+
+    rng = np.random.default_rng(0)
+    data, raw, designs = {}, {}, {}
+    for i in range(11):
+        z = gaussian_filter1d(rng.normal(size=(160, 12)), 2, axis=0)
+        q = np.linalg.qr(z)[0]
+        designs[i] = {"r": {"A": z, "B": z}}
+        data[i], raw[i] = {"r": {}}, {"r": {}}
+        for m in "AB":
+            x = rng.normal(size=(160, 24))
+            raw[i]["r"][m] = TimeSeries(x, np.arange(160))
+            data[i]["r"][m] = TimeSeries(x - q @ (q.T @ x), np.arange(160))
+
+    # Independent views bear the same person's regression fingerprint.
+    assert evaluate_pairing(data, "A", "B").p == 0.001
+    options = dict(template=Gaussian(width=1.3), designs=designs)
+    result = evaluate_pairing(data, "A", "B", **options)
+    replay = evaluate_pairing(dict(reversed(raw.items())), "A", "B", **options)
+    assert result.exact and result.permutations == 2**4 * 6
+    assert result.p == replay.p == 0.25
+    np.testing.assert_allclose(result.pc_excess, replay.pc_excess)
+    np.testing.assert_allclose(result.ridge_excess, replay.ridge_excess)
+    with pytest.raises(ValueError, match="template"):
+        evaluate_pairing(raw, "A", "B", designs=designs)
+    designs[0]["r"]["B"] = z[:-1]
+    with pytest.raises(ValueError, match="one row"):
+        evaluate_pairing(data, "A", "B", **options)
+
+
+def test_template_pairing_native_clocks_and_multiple_runs():
+    from multimodalsrm import Gaussian
+
+    data = _paired_data(2, n=11)
+    template = Gaussian(lag=10, width=1.25)
+    for views in data.values():
+        y = views["B"]
+        views["B"] = TimeSeries(y.values[1::2], y.times[1::2])
+    got = evaluate_pairing(data, "A", "B", template=template)
+    assert got.p == 1 / 96
+    identical = {s: {**v, "B": data["0"]["B"]} for s, v in data.items()}
+    assert evaluate_pairing(identical, "A", "B", template=template).p == 1
+    assert got.pc_excess > 0 and got.ridge_excess > 0
+    twice = {s: {"first": v, "second": v} for s, v in data.items()}
+    assert evaluate_pairing(twice, "A", "B", template=template) == got
+    with pytest.raises(ValueError, match="rank"):
+        evaluate_pairing(data, "A", "B", template=template, rank=2)
+    with pytest.raises(ValueError, match="match"):
+        evaluate_pairing(data, "A", "B", template=template, designs={})
+    with pytest.raises(ValueError, match="residual"):
+        evaluate_pairing(data, "A", "B", template=Gaussian(lag=200, width=1))
+
+
+def test_template_pairing_large_roster():
+    from multimodalsrm import Gaussian
+
+    data = _paired_data(28, n=36)
+    template = Gaussian(lag=10, width=1.25)
+    result = evaluate_pairing(data, "A", "B", template=template)
+    assert not result.exact and result.permutations == 10000
+    assert result.p <= 0.05
+    assert result == evaluate_pairing(data, "A", "B", template=template)
