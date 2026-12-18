@@ -722,3 +722,578 @@ def test_one_rotating_direction_can_explain_a_pair_of_pcs():
     result = GPAlign(data, **spec(design, 1)).select_rank()
     assert result.rank == 1
     assert sum(result.scores["rotated"].values()) > sum(result.scores[2].values())
+
+
+def _spatial_data(seed, *, coupled=True):
+    from scipy.ndimage import gaussian_filter1d
+
+    rng = np.random.default_rng(seed)
+    data = {}
+    for i in range(5):
+        drive, other, private = gaussian_filter1d(rng.normal(size=(3, 128)), 1.5)
+        slow = gaussian_filter1d(drive if coupled else other, 1.3)[::2]
+        fast = np.outer(drive, [2, -2, 1, -1, 0])
+        target = np.outer(slow, [2, -2, 1, -1]) + 4 * private[::2, None]
+        data[str(i)] = {
+            "run": {
+                "fast": TimeSeries(fast + 0.2 * rng.normal(size=fast.shape), np.arange(128.0)),
+                "slow": TimeSeries(
+                    target + 0.2 * rng.normal(size=target.shape), np.arange(0.0, 128.0, 2.0)
+                ),
+            }
+        }
+    return data
+
+
+def test_spatial_maps_reuse_and_empty_rank():
+    data = _spatial_data(8)
+    model = GPAlign(
+        data, **spec(gaussian_design(dt=2.0)), noise="white", private={"slow": 1}, cross_modal=True
+    )
+    result = model.fit(hessian=False)
+    assert result.common_rank == 1
+    assert abs(result.peak_delay["slow"].value) < 0.5
+    report = result.report()
+    assert report["common_rank"] == 1
+    assert report["synchrony"]["power"][1] == 0
+    assert np.isfinite(report["synchrony"]["total_power"])
+    assert list(report["private"]["lengths"]) == ["slow"]
+    for person in data:
+        rows = [key[:2] == (person, "slow") for key in result.keys]
+        private = report["private"]["loadings"][person, "slow"]
+        assert private.shape == (4, 1)
+        assert abs(private.mean()) > 0.5
+        np.testing.assert_allclose(private.T @ result.loadings[rows], 0, atol=1e-10)
+        np.testing.assert_array_equal(result.loadings[rows, 1], 0)
+    # Reusing the estimator must recompute the maps on the new data.
+    null = model.fit(_spatial_data(28, coupled=False), hessian=False)
+    assert null.common_rank == 0
+    np.testing.assert_array_equal(null.loadings, 0)
+    assert null.peak_delay["slow"].status == "no common direction"
+    assert np.isnan(null.peak_delay["slow"].value)
+    assert null.report()["synchrony"]["total_power"] == 0
+
+
+def test_private_likelihood_matches_unrestricted_noise_on_orthogonal_maps():
+    from multimodalsrm.bayesian.whittle_likelihood import CoherentWhittle
+
+    data = _spatial_data(9)
+    model = GPAlign(data, **spec(gaussian_design(dt=2.0)), private={"slow": 1, "fast": 1})
+    lik = model.likelihood
+    d, _, _ = lik.spatial_data(data, lik.data)
+    row = d["run"]
+    e = lik.start_extras()
+    rng = np.random.default_rng(51)
+    x = model.problem.initial.copy()
+    x[: lik.nk * lik.K] = rng.normal(size=lik.nk * lik.K)
+    w = lik.project(jnp.asarray(x), row)
+    np.testing.assert_allclose(lik.project(w, row), w, atol=1e-12)
+    other = CoherentWhittle(model.problem, "lowrank_ou", latent="individual", taper=lik.taper)
+    extra = other.start_extras()
+    extra[other.slices["V"]] = sum(v[:, 0] for v in row["private"].values())
+    expected = other.nll_physical(w, jnp.asarray(extra), other.data)
+    actual = lik.nll_physical(jnp.asarray(x), jnp.asarray(e), d)
+    assert float(actual) == pytest.approx(float(expected), abs=1e-8)
+    v = jnp.asarray(np.r_[x, e])
+    assert float(lik._weighted_nll(v, d, jnp.ones(lik.people))) == pytest.approx(float(actual))
+
+
+def test_spatial_options():
+    data = _spatial_data(4)
+    opt = spec(gaussian_design(dt=2.0))
+    for private in ({"other": 1}, {"fast": 0}, {"slow": True}, {"slow": 1.5}):
+        with pytest.raises(ValueError, match="positive integer"):
+            GPAlign(data, private=private, **opt)
+    for option in (dict(noise="lowrank_ou"), dict(latent="joint")):
+        with pytest.raises(ValueError, match="individual"):
+            GPAlign(data, private={"fast": 1}, **option, **opt)
+    with pytest.raises(ValueError, match="feature count"):
+        GPAlign(data, private={"slow": 3}, **opt).fit()
+
+
+def test_individual_block_covariance_matches_dense_solve():
+    from multimodalsrm.bayesian.whittle import _WhittleFit
+
+    design = gaussian_design(dt=2.0)
+    data = simulate(design, 36, participants=3, duration=80)
+    model = GPAlign(data, noise="white", **spec(design))
+    fit = model.fit(robust=True)
+    assert fit.hessian["method"] == "participant blocks"
+    d = model.likelihood.data
+    dense, _ = _WhittleFit._covariance(model, fit.x, d, robust=True)
+    np.testing.assert_allclose(fit.covariance, dense, rtol=1e-7, atol=1e-10)
+    expected, _ = _WhittleFit._covariance(model, fit.x, d)
+    actual, _ = model._covariance(fit.x, d)
+    np.testing.assert_allclose(actual, expected, rtol=1e-7, atol=1e-10)
+
+
+def _buried_pair(seed, *, independent=False):
+    """A common feature below five stronger, unrelated directions per view."""
+    from scipy.ndimage import gaussian_filter1d
+
+    rng = np.random.default_rng(seed)
+    data = {}
+    for i in range(12):
+        fast, other = gaussian_filter1d(rng.normal(size=(2, 128)), 1.5)
+        slow = gaussian_filter1d(other if independent else fast, 1.5)[::2]
+        views = {}
+        for name, drive, step in [("fast", fast, 1), ("slow", slow, 2)]:
+            private = np.linalg.qr(rng.normal(size=(11, 5)))[0]
+            y = 0.12 * rng.normal(size=(len(drive), 12))
+            y[:, 0] += drive
+            y[:, 1:] += 2 * rng.normal(size=(len(drive), 5)) @ private.T
+            views[name] = TimeSeries(y, step * np.arange(len(y)))
+        data[str(i)] = {"run": views}
+    return data
+
+
+def test_pooled_cross_modal_recovers_buried_pair_and_refuses_independence():
+    data = _buried_pair(4)
+    options = spec(gaussian_design(dt=2.0))
+    model = GPAlign(data, **options, noise="white", private={"slow": 2}, cross_modal="pooled")
+    result = model.fit(hessian=False)
+    report = result.report()
+    assert report["common_rank"] == 1
+    screen = report["spatial_screen"]
+    assert screen["p_value"] == 0.01
+    assert screen["templates"]["fast"]["family"] == "Identity"
+    assert screen["fitted"]["templates"]["slow"]["parameters"] == result.kernels["slow"].parameters
+    assert screen["rank"] == screen["fitted"]["rank"] == result.common_rank
+    assert "p_value" not in screen["fitted"]
+    assert screen["singular_values"][0] > screen["threshold"] > screen["singular_values"][1]
+    for person in data:
+        np.testing.assert_array_equal(report["rotation"][person], np.eye(2))
+        for view in ("fast", "slow"):
+            rows = [k[:2] == (person, view) for k in result.keys]
+            w = result.loadings[rows]
+            assert abs(w[0, 0]) > 0.85 * np.linalg.norm(w[:, 0]) > 0
+            np.testing.assert_array_equal(w[:, 1], 0)
+            if view == "slow":
+                private = result.private_loadings[person, view]
+                np.testing.assert_allclose(private.T @ w, 0, atol=1e-10)
+
+    null = model.fit(_buried_pair(4, independent=True), hessian=False)
+    assert null.report()["spatial_screen"]["p_value"] > 0.01
+    assert null.common_rank == 0
+    assert "fitted" not in null.report()["spatial_screen"]
+    np.testing.assert_array_equal(null.loadings, 0)
+    assert null.peak_delay["slow"].status == "no common direction"
+
+
+def test_pooled_maps_ignore_time_origin_across_people():
+    from multimodalsrm._spatial_factors import _directions, _pooled_directions
+
+    data = _buried_pair(4)
+    model = GPAlign(data, **spec(gaussian_design(dt=2.0)))
+    args = (model.problem, {}, 2, {"fast": 1, "slow": 1})
+    assert _directions(data, *args)[2] == 0
+    original, _, first = _pooled_directions(data, *args)
+    # Apply a different circular shift to each person in both modalities.
+    shifted = {}
+    for i, (name, runs) in enumerate(reversed(data.items())):
+        shifted[name] = {
+            "run": {
+                m: TimeSeries(np.roll(x.values, i * (2 if m == "fast" else 1), axis=0), x.times)
+                for m, x in runs["run"].items()
+            }
+        }
+    moved, _, second = _pooled_directions(shifted, *args)
+    assert first["paired_rank"] == second["paired_rank"] == 1
+    assert first["spatial_screen"]["p_value"] == second["spatial_screen"]["p_value"]
+    for person in data:
+        a, b = [(person, m) for m in ("fast", "slow")]
+        np.testing.assert_allclose(original[a] @ original[b].T, moved[a] @ moved[b].T, atol=1e-10)
+
+
+def test_pooled_requires_matching_features_and_enough_people():
+    data = _buried_pair(2)
+    options = spec(gaussian_design(dt=2.0))
+    with pytest.raises(ValueError, match="cross_modal"):
+        GPAlign(data, **options, cross_modal="yes")
+    with pytest.raises(ValueError, match="eight participants"):
+        GPAlign(dict(list(data.items())[:7]), **options, cross_modal="pooled").fit()
+    x = data["1"]["run"]["fast"]
+    data["1"]["run"]["fast"] = TimeSeries(x.values[:, :-1], x.times)
+    with pytest.raises(ValueError, match="matching feature counts"):
+        GPAlign(data, **options, cross_modal="pooled").fit()
+
+
+def test_pooled_screen_uses_all_directions_and_predicts_from_other_people():
+    from multimodalsrm._spatial_factors import _pooled_lines, _pooled_rank
+
+    maps = np.tile(np.diag([1.0, 0.98, 0.1]), (12, 1, 1))
+    screen = _pooled_rank(maps, 3)
+    np.testing.assert_allclose(screen["singular_values"], [1, 0.98, 0.1])
+    assert 0.1 < screen["threshold"] < 0.98
+    # No contribution on the held-out person's unique axis. Copying the
+    # template or learning it with this person included would both fail.
+    maps[1:, 2, 2] = 0
+    maps[0] = np.diag([0, 0, 20])
+    a, b = next(_pooled_lines(maps, 2))
+    np.testing.assert_allclose(a, 0, atol=1e-12)
+    np.testing.assert_allclose(b, 0, atol=1e-12)
+
+
+def test_pooled_fit_warns_if_final_kernel_loses_the_pair(monkeypatch):
+    from multimodalsrm import Gaussian
+
+    model = GPAlign(
+        _buried_pair(4), **spec(gaussian_design(dt=2.0)), noise="white", cross_modal="pooled"
+    )
+    # Force an incompatible endpoint. The screen and optimizer still use
+    # the original data and starting response.
+    kernel = model._kernel
+    monkeypatch.setattr(
+        model, "_kernel", lambda m, x: Gaussian(1, 10) if m == "slow" else kernel(m, x)
+    )
+    fit = model.fit(hessian=False)
+    screen = fit.report()["spatial_screen"]
+    assert screen["rank"] == fit.common_rank == 1
+    assert screen["fitted"]["rank"] == 0
+    assert screen["warning"] == "no common direction at fitted response"
+    assert screen["warning"] in fit.peak_delay["slow"].status
+
+
+@pytest.mark.parametrize("people", [11, 22])
+def test_pooled_rank_distinguishes_weaker_pairs_from_noise(people):
+    from multimodalsrm._spatial_factors import _pooled_rank
+
+    rng = np.random.default_rng(42)
+    noise = rng.normal(scale=0.03, size=(people, 5, 4))
+    for k in (1, 2, 3):
+        maps = noise.copy()
+        maps[:, :k, :k] += np.diag([1, 0.3, 0.12][:k])
+        screen = _pooled_rank(maps, 3)
+        assert screen["rank"] == k
+        assert screen["extra_threshold"] < 0.12 < screen["threshold"]
+        first = _pooled_rank(maps, 1)
+        assert first["rank"] == 1 and first["extra_threshold"] is None
+        assert screen["p_value"] == first["p_value"]
+
+
+def test_pooled_rank_does_not_turn_roundoff_into_extra_pairs():
+    from multimodalsrm._spatial_factors import _pooled_rank
+
+    maps = np.tile(np.outer([1.0, 2.0, 3.0], [2.0, 3.0, 5.0]), (12, 1, 1))
+    assert _pooled_rank(maps, 3)["rank"] == 1
+
+
+def test_pooled_fit_keeps_three_unequal_pairs():
+    from scipy.ndimage import gaussian_filter1d
+
+    data = _buried_pair(4)
+    rng = np.random.default_rng(199)
+    for person in data.values():
+        fast = gaussian_filter1d(rng.normal(size=(128, 2)), 1.5, axis=0)
+        slow = gaussian_filter1d(fast, 1.5, axis=0)[::2]
+        for m, drive in [("fast", fast), ("slow", slow)]:
+            ts = person["run"][m]
+            values = ts.values.copy()
+            values[:, 1:3] = drive * [0.39, 0.28] + 0.12 * rng.normal(size=drive.shape)
+            person["run"][m] = TimeSeries(values, ts.times)
+
+    options = spec(gaussian_design(dt=2.0), factors=3)
+    fit = GPAlign(data, **options, noise="white", cross_modal="pooled").fit(hessian=False)
+    screen = fit.report()["spatial_screen"]
+    assert screen["extra_threshold"] < screen["singular_values"][2] < screen["threshold"]
+    assert fit.common_rank == screen["fitted"]["rank"] == 3
+    assert (np.linalg.norm(fit.loadings, axis=0) > 0).all()
+
+
+@pytest.mark.parametrize("mode", ["anchored", "operator"])
+def test_personal_target_fit_and_independent_null(mode):
+    data = _buried_pair(4)
+    rng = np.random.default_rng(29)
+    target = {}
+    for person, runs in data.items():
+        for m, ts in runs["run"].items():
+            if m == "fast" and mode == "anchored":
+                continue
+            perm = rng.permutation(ts.values.shape[1])
+            runs["run"][m] = TimeSeries(ts.values[:, perm], ts.times)
+            target[person, m] = np.argmin(perm)
+
+    model = GPAlign(
+        data, **spec(gaussian_design(dt=2)), noise="white", cross_modal=mode, private={"slow": 1}
+    )
+    result = model.fit(hessian=False)
+    report = result.report()
+    screen = report["spatial_screen"]
+    assert screen["method"] == mode
+    assert screen["rank"] == result.common_rank == 1
+    assert screen["p_value"] <= 0.01
+    assert "p_value" not in screen["fitted"]
+    for person in data:
+        rows = [key[:2] == (person, "slow") for key in result.keys]
+        w = result.loadings[rows, 0]
+        assert np.argmax(abs(w)) == target[person, "slow"]
+        np.testing.assert_allclose(result.private_loadings[person, "slow"].T @ w, 0, atol=1e-10)
+    if mode == "operator":
+        assert np.isnan(report["synchrony"]["total_shared"])
+        assert np.isfinite(report["synchrony"]["power"][0])
+
+    null = model.fit(_buried_pair(4, independent=True), hessian=False)
+    assert null.common_rank == 0
+    assert null.peak_delay["slow"].status == "no common direction"
+
+
+def test_anchored_axes_exclude_their_owner():
+    from multimodalsrm._operator_alignment import _reference_axes
+
+    rng = np.random.default_rng(12)
+    refs = [rng.normal(size=(25, 7)) for _ in range(9)]
+    before = list(_reference_axes(refs, 2))
+    refs[2] = rng.normal(size=refs[2].shape)
+    after = list(_reference_axes(refs, 2))
+    np.testing.assert_array_equal(before[2], after[2])
+    assert not np.allclose(before[3], after[3])
+    refs[2] = refs[2][:, :-1]
+    with pytest.raises(ValueError, match="matching reference"):
+        list(_reference_axes(refs, 2))
+
+
+@pytest.mark.parametrize("mode", ["anchored", "operator"])
+def test_personal_screens_equivariant_to_unregistered_rotations(mode):
+    from multimodalsrm._spatial_factors import _personal_maps
+
+    data = _buried_pair(4)
+    model = GPAlign(data, **spec(gaussian_design(dt=2)), cross_modal=mode)
+    p = model.problem
+    kernels = {m: r.initial_kernel() for m, r in p.responses.items()}
+    args = p, kernels, mode, "fast", 2
+    people, _, lines, screen = _personal_maps(data, *args)
+    rng = np.random.default_rng(22)
+    rotations = {}
+    for i, person in enumerate(people):
+        for m, ts in data[person]["run"].items():
+            # Isometries into different numbers of features preserve the data Gram.
+            width = ts.values.shape[1]
+            q = np.linalg.qr(rng.normal(size=(width + i, width)))[0].T
+            if m == "fast" and mode == "anchored":
+                q = np.eye(width)
+            rotations[person, m] = q
+            data[person]["run"][m] = TimeSeries(ts.values @ q, ts.times)
+    _, _, changed, other = _personal_maps(data, *args)
+    assert screen["rank"] == other["rank"] == 1
+    np.testing.assert_allclose(screen["scores"], other["scores"], atol=1e-10)
+    for person, (a, b), (u, v) in zip(people, lines, changed):
+        restored = rotations[person, "fast"] @ u @ v.T @ rotations[person, "slow"].T
+        np.testing.assert_allclose(restored, a @ b.T, atol=1e-10)
+
+
+def test_ridge_spectrum_uses_one_metric_across_runs_and_handles_wide_features():
+    from multimodalsrm._operator_alignment import ridge_spectrum
+
+    rng = np.random.default_rng(52)
+    filters = [np.ones(3), np.array([1j, 2j])]
+    for width in (5, 55):
+        runs = [rng.normal(size=(rows, width)) for rows in (10, 6)]
+        actual = ridge_spectrum(runs, filters, 12)
+        gram = np.concatenate(runs).T @ np.concatenate(runs)
+        ridge = np.trace(gram) / 12
+        transform = np.linalg.inv(gram + ridge * np.eye(width))
+        expected = np.concatenate(
+            [
+                np.fft.rfft(x @ transform, axis=0)[1 : len(h) + 1] * h[:, None] / np.sqrt(len(x))
+                for x, h in zip(runs, filters)
+            ]
+        )
+        np.testing.assert_allclose(actual, expected, atol=1e-12)
+
+
+def test_anchored_follows_named_reference_when_listed_last():
+    from multimodalsrm._spatial_factors import _personal_maps
+
+    data = _buried_pair(4)
+    options = spec(gaussian_design(dt=2))
+    options["responses"] = dict(reversed(options["responses"].items()))
+    model = GPAlign(data, **options, reference="fast", cross_modal="anchored")
+    p = model.problem
+    kernels = {m: r.initial_kernel() for m, r in p.responses.items()}
+    _, _, pairs, screen = _personal_maps(data, p, kernels, "anchored", model.reference, 2)
+    assert screen["rank"] == 1
+    for axes in pairs:
+        assert np.linalg.norm(axes[p.modalities.index("fast")]) == pytest.approx(1)
+
+
+def _parcel_roster():
+    """Identical population profiles, independent time bases and native feature orders."""
+    from scipy.linalg import helmert
+
+    rng = np.random.default_rng(113)
+    labels = np.repeat(np.arange(6), [1, 2, 3, 1, 1, 4])
+    p = len(labels)
+    b = rng.normal(size=p)
+    for g in np.unique(labels):
+        b[labels == g] -= b[labels == g].mean()
+    b /= np.linalg.norm(b)
+    # The paired line is an eigenvector. The remaining modes determine
+    # full-rank parcel profiles without looking at the reference view.
+    maps = rng.normal(size=(p, p)) @ (np.eye(p) - np.outer(b, b))
+    data, partitions, truth, rotations = {}, {}, {}, {}
+    t = np.arange(64)
+    for i in range(12):
+        person = str(i)
+        waves = np.column_stack(
+            [np.ones(len(t)), np.cos(2 * np.pi * t / 16), np.sin(2 * np.pi * t / 16)]
+        )
+        phase = rng.uniform(0, 2 * np.pi)
+        drive = np.cos(2 * np.pi * t / 16 + phase)
+        basis = np.linalg.qr(np.column_stack([waves, rng.normal(size=(len(t), p))]))[0][:, 3:]
+        y = np.outer(drive, b) + basis @ maps
+        native = np.eye(p)
+        for g in np.unique(labels):
+            mask = labels == g
+            q = mask.sum()
+            if not i or q == 1:
+                continue
+            if i % 2:
+                r = np.eye(q)[rng.permutation(q)]
+            else:
+                h = helmert(q)
+                r = h.T @ np.linalg.qr(rng.normal(size=(q - 1, q - 1)))[0] @ h + 1 / q
+            native[np.ix_(mask, mask)] = r
+        order = rng.permutation(p) if i else np.arange(p)
+        native = native[:, order]
+        partitions[person] = labels[order]
+        rotations[person] = native
+        truth[person] = native.T @ b
+        data[person] = {
+            "run": dict(fast=TimeSeries(drive[:, None], t), slow=TimeSeries(y @ native, t))
+        }
+    return data, dict(view="slow", method="connectivity", parcels=partitions), truth, rotations
+
+
+def test_pooled_connectivity_in_native_coordinates():
+    data, align, truth, rotations = _parcel_roster()
+    options = dict(**spec(gaussian_design(), 1), noise="white", cross_modal="pooled")
+    model = GPAlign(data, **options, align=align, private={"slow": 1})
+    fit = model.fit(hessian=False)
+    report = fit.report()
+    assert fit.common_rank == 1
+    info = report["alignment"]
+    assert info["reference"] == "0" and info["iterations"] == 4
+    assert info["before"] < info["after"] == pytest.approx(1.0)
+    assert info["parcels"][2]["size"] == 3
+    transform = fit.alignment
+    registered = {}
+    for person in data:
+        views = data[person]["run"]
+        native = views["slow"].values
+        aligned = transform.to_aligned(person, native)
+        registered[person] = {"run": dict(views, slow=TimeSeries(aligned, views["slow"].times))}
+        np.testing.assert_allclose(aligned, native @ rotations[person].T, atol=1e-10)
+        np.testing.assert_array_equal(transform.transforms[person][0], [[1]])
+        rows = [k[:2] == (person, "slow") for k in fit.keys]
+        w = fit.loadings[rows, 0]
+        assert abs(w @ truth[person]) / np.linalg.norm(w) == pytest.approx(1.0)
+        np.testing.assert_allclose(w @ fit.private_loadings[person, "slow"], 0, atol=1e-10)
+        np.testing.assert_allclose(fit.x[: len(fit.keys)][rows], w)
+    # Run the original pipeline on explicitly transformed data.
+    baseline = GPAlign(data, **options, private={"slow": 1})
+    assert baseline.fit(hessian=False).common_rank == 0
+    manual = baseline.fit(registered, hessian=False)
+    assert fit.objective == pytest.approx(manual.objective, rel=1e-7)
+    a = fit.infer_latent()["run"]["individual"]
+    b = manual.infer_latent()["run"]["individual"]
+    for person in data:
+        np.testing.assert_allclose(a[person], b[person], atol=1e-4)
+    expected = manual.report()["spatial_screen"]
+    for s, t in [
+        (report["spatial_screen"], expected),
+        (report["spatial_screen"]["fitted"], expected["fitted"]),
+    ]:
+        np.testing.assert_allclose(s["singular_values"], t["singular_values"], atol=1e-8)
+
+    # Changing only EEG must leave the fitted fMRI transformations alone.
+    rng = np.random.default_rng(43)
+    for runs in data.values():
+        ts = runs["run"]["fast"]
+        spec_fast = np.fft.rfft(ts.values, axis=0)
+        spec_fast[1:-1] *= np.exp(2j * np.pi * rng.random((len(spec_fast) - 2, 1)))
+        runs["run"]["fast"] = TimeSeries(np.fft.irfft(spec_fast, axis=0), ts.times)
+    null = model.fit(data, hessian=False)
+    assert null.common_rank == 0
+    assert null.report()["alignment"] == info
+    for person in data:
+        for g, rotation in transform.transforms[person].items():
+            np.testing.assert_array_equal(null.alignment.transforms[person][g], rotation)
+
+
+def test_alignment_off_is_the_original_pooled_fit():
+    options = dict(**spec(gaussian_design(dt=2.0)), noise="white", cross_modal="pooled")
+    data = _buried_pair(4)
+    default = gp_align(data, **options, hessian=False)
+    explicit = gp_align(data, **options, align=None, hessian=False)
+    assert default.common_rank == explicit.common_rank == 1
+    assert default.alignment is explicit.alignment is None
+    assert "alignment" not in default.report()
+    assert default.objective == explicit.objective
+    np.testing.assert_array_equal(default.x, explicit.x)
+
+
+def test_parcel_options_and_shared_labels():
+    from multimodalsrm._parcel_alignment import fit_alignment, parcel_indices
+
+    data = _buried_pair(4)
+    options = spec(gaussian_design(dt=2))
+    labels = np.repeat(["x", "y", "z"], [3, 1, 8])
+    align = dict(view="slow", method="connectivity", parcels=labels)
+    for mode in (False, True, "anchored", "operator"):
+        with pytest.raises(ValueError, match="pooled"):
+            GPAlign(data, **options, align=align, cross_modal=mode)
+    different = dict.fromkeys(data, labels)
+    different["1"] = np.repeat(["x", "y", "z"], [1, 3, 8])
+    for change, message in [
+        ({"method": "timed"}, "connectivity"),
+        ({"view": "missing"}, "view"),
+        ({"parcels": labels[:-1]}, "one parcel label"),
+        ({"parcels": different}, "per parcel"),
+        ({"parcels": {"0": labels}}, "every participant"),
+        ({"unknown": 1}, "align"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            GPAlign(data, **options, align={**align, **change}, cross_modal="pooled")
+    result = fit_alignment(data, *parcel_indices(data, align))
+    reorder = dict(reversed(data.items()))
+    other = fit_alignment(reorder, *parcel_indices(reorder, align))
+    assert other.diagnostics == result.diagnostics
+    for s in data:
+        x = data[s]["run"]["slow"].values
+        aligned = result.to_aligned(s, x)
+        np.testing.assert_array_equal(aligned[:, 3], x[:, 3])
+        np.testing.assert_allclose(result.to_native(s, aligned.T), x.T, atol=1e-12)
+
+
+def test_connectivity_wide_multirun_screen_matches_explicit_alignment():
+    from types import SimpleNamespace
+
+    from multimodalsrm import Identity
+    from multimodalsrm._parcel_alignment import fit_alignment, parcel_indices
+    from multimodalsrm._spatial_factors import _pooled_moments
+
+    rng = np.random.default_rng(79)
+    labels = np.repeat(np.arange(4), [1, 3, 5, 67])
+    data = {}
+    for s in range(8):
+        data[s] = {
+            j: dict(
+                a=TimeSeries(rng.normal(size=(n, len(labels))) + 10 * j, np.arange(n)),
+                b=TimeSeries(rng.normal(size=(n, 5)), np.arange(n)),
+            )
+            for j, n in enumerate([24, 32])
+        }
+    align = dict(view="a", method="connectivity", parcels=labels)
+    fit = fit_alignment(data, *parcel_indices(data, align))
+    assert fit.diagnostics["parcels"][3]["min_rank"] <= 4
+    explicit = {}
+    for s, runs in data.items():
+        explicit[s] = {}
+        for j, views in runs.items():
+            ts = views["a"]
+            explicit[s][j] = dict(views, a=TimeSeries(fit.to_aligned(s, ts.values), ts.times))
+    problem = SimpleNamespace(modalities=["a", "b"])
+    kernels = dict(a=Identity(), b=Identity())
+    _, _, actual = _pooled_moments(data, problem, kernels, fit)
+    _, _, expected = _pooled_moments(explicit, problem, kernels)
+    np.testing.assert_allclose(actual, expected, atol=1e-12)

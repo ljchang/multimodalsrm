@@ -3,9 +3,16 @@
 import numpy as np
 
 
-def _axes(gram, energy):
+def _axes(gram, energy, paired=False):
     """Synchronize signs or orthogonal frames, then order by pooled loading energy."""
     n, k = energy.shape[:2]
+    if paired:
+        # Spectral pairs have their own order. Only their signs are free.
+        axes = np.zeros_like(energy)
+        for i in range(k):
+            sign = np.linalg.eigh(gram[i::k, i::k])[1][:, -1]
+            axes[:, i, i] = np.where(sign < 0, -1.0, 1.0)
+        return axes
     basis = np.linalg.eigh(gram)[1][:, -k:].reshape(n, k, k)
     left, _, right = np.linalg.svd(basis)
     axes = left @ right
@@ -13,13 +20,17 @@ def _axes(gram, energy):
     return axes @ np.linalg.eigh(pooled)[1][:, ::-1]
 
 
-def _individual_spectra(runs, frequencies, energy):
+def _individual_spectra(runs, frequencies, energy, rank=None, pooled=False):
     # Each row of Z contains all participants at a single positive frequency.
     z = np.concatenate([runs[key][0][idx, 1:] for key, idx in frequencies.items()])
     bins, n, k = z.shape
     flat = z.reshape(bins, n * k)
-    gram = (flat.conj().T @ flat).real
-    axes = _axes(gram, energy)
+    if pooled:
+        # Pooled loadings already have a common spatial orientation.
+        axes = np.broadcast_to(np.eye(k), (n, k, k))
+    else:
+        gram = (flat.conj().T @ flat).real
+        axes = _axes(gram, energy, rank is not None)
     out = {}
     start = 0
     for key, idx in frequencies.items():
@@ -29,8 +40,10 @@ def _individual_spectra(runs, frequencies, energy):
         total = np.full_like(shared, np.nan)
         for j in range(0, len(idx), 6):
             stop = min(j + 6, len(idx))
-            skip = flat[start + max(j - 1, 0) : start + min(stop + 1, len(idx))]
-            rot = _axes(gram - (skip.conj().T @ skip).real, energy)
+            rot = axes
+            if not pooled:
+                skip = flat[start + max(j - 1, 0) : start + min(stop + 1, len(idx))]
+                rot = _axes(gram - (skip.conj().T @ skip).real, energy, rank is not None)
             y = np.einsum("bpi,pik->bpk", z[start + j : start + stop], rot)
             response = np.stack([runs[key][3][m] for m in idx[j:stop]])
             # Transfer from independent standardized aliases to the
@@ -39,11 +52,14 @@ def _individual_spectra(runs, frequencies, energy):
             r = np.diagonal(h[:, :, :, 0, :], axis1=-2, axis2=-1).real.sum(1)
             auto = (abs(y) ** 2).sum(1)
             np.divide(auto, r, out=total[j:stop], where=r > 0)
-            if n == 1 or len(skip) == bins:
+            if n == 1 or (not pooled and len(skip) == bins):
                 continue
             cross = abs(y.sum(1)) ** 2 - auto
             folded = (abs(h.sum(1)) ** 2 - (abs(h) ** 2).sum(1)).sum((-1, -2))
             np.divide(cross, folded, out=shared[j:stop], where=folded > 0)
+        if rank is not None:
+            shared[:, rank:] = 0
+            total[:, rank:] = 0
         out[key] = shared, total
         start += len(idx)
     return axes, out
@@ -95,7 +111,9 @@ def alignment_report(fit, lik, runs, bands):
         energy = np.zeros((lik.people, lik.K, lik.K))
         for (s, _, _), w in zip(fit.keys, fit.loadings):
             energy[names.index(s)] += np.outer(w, w)
-        axes, spectra = _individual_spectra(runs, frequencies, energy)
+        axes, spectra = _individual_spectra(
+            runs, frequencies, energy, fit.common_rank, pooled="spatial_screen" in fit.search
+        )
         rotation = dict(zip(names, axes))
     else:
         moments = {run: runs[run][1][idx] for run, idx in frequencies.items()}
@@ -131,6 +149,10 @@ def alignment_report(fit, lik, runs, bands):
         with np.errstate(invalid="ignore", divide="ignore"):
             fraction = shared / total
             pooled = shared.sum() / total.sum()
+        if fit.search.get("spatial_screen", {}).get("method") == "operator":
+            # Independent SVD signs cannot define cross-person synchrony.
+            fraction[:] = np.nan
+            pooled = np.nan
         return dict(
             shared=fraction,
             individual=1 - fraction,

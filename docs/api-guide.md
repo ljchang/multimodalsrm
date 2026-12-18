@@ -477,6 +477,58 @@ search checks one-factor signs and restarts a collapsed sign anchor.
 Even a lower objective can favor the wrong timing when one view has
 strong internal structure or many weak features.
 
+**Align voxels within parcels before pooling.** The experimental
+`cross_modal="pooled"` screen looks for spatial associations that recur
+across people. Both feature spaces must correspond. If only the parcel
+boundaries correspond in one view, you can estimate a rotation inside
+each parcel from that view's connectivity.
+
+```python
+model = GPAlign(
+    data,
+    features=3,
+    responses=responses,
+    priors=priors,
+    cross_modal="pooled",
+    align={"view": "fmri", "method": "connectivity", "parcels": labels},
+)
+fit = model.fit(hessian=False)
+info = fit.report()["alignment"]
+print(info["reference"], info["iterations"], info["before"], info["after"])
+print(info["parcels"])
+```
+
+Use one label per feature in native order. Supply a shared vector or a
+dictionary keyed by participant if the feature order differs. Parcels
+can differ in size. Each label must have the same count in every person
+and the layout must stay fixed across runs. Singletons keep their values.
+The other modality still needs common feature order, units and polarity.
+Leave `align` unset to use the original feature spaces. For large voxel
+sets, `hessian=False` avoids the separate, potentially large parameter
+covariance calculation.
+
+For each person the alignment centers features within runs, stacks the
+runs and measures each voxel's covariance with that person's standardized
+parcel means. Use comparable voxel units. The first orthogonal fit uses
+the profiles of the first participant sorted by `repr`. Three more use
+the mean aligned profiles of the other people. This matches profiles
+without comparing time points across people. The same rotations enter
+the initial and fitted-response screens. Common and private loadings
+and the latent reconstruction use native coordinates. The block for
+a participant and label is `fit.alignment.transforms[person][label]`.
+Use `fit.alignment.to_aligned(person, values)` for time-by-feature data
+and `fit.alignment.to_native(person, loadings)` for feature-by-factor maps.
+
+Agreement is the average cosine between pairs of flattened parcel
+profiles, weighted across parcels by size. A parcel's `min_rank` is the
+smallest rank of the final profile product across people. A value below
+the parcel size means some rotation directions are undetermined.
+Agreement can improve even when alignment obscures the coupled signal.
+The method assumes the coupled source follows the same spatial change
+as the dominant connectivity. Choose whether to align before looking
+at the pooled result. Trying both and reporting whichever passes
+invalidates the nominal screen threshold.
+
 **Check which kind of coupling the data support.** Several features
 of a person can move together within one modality. The individual
 latent can spend its capacity on that single view. A large improvement

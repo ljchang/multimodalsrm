@@ -5,12 +5,15 @@ from functools import cached_property
 
 import numpy as np
 
+from ._alignment_covariance import ParticipantHessian
 from ._alignment_report import alignment_report
 from ._common_rank import CommonRank, common_rank
 from ._conditional_timing import ConditionalTiming, _conditional_timing
 from ._pairing import PairingResult, evaluate_pairing
+from ._parcel_alignment import ParcelAlignment, fit_alignment, parcel_indices
 from ._projected_pairing import ProjectedPairingResult
 from ._response_pooling import ResponsePool
+from ._spatial_factors import SpatialWhittle
 from .bayesian._backend import runtime
 from .bayesian.fitting import initial_points
 from .bayesian.whittle import Timing, _better, _interior, _WhittleFit
@@ -35,6 +38,14 @@ class GPAlignResult:
     then target. spread and zero_probability give posterior mean SDs and
     probabilities of exact pooling by target and coordinate. The search,
     objective and x describe the initial common fit in this case.
+    With spatial restrictions, loadings contains only the effective common
+    maps. private_loadings maps (person, modality) to a feature-by-private
+    matrix. common_rank records the retained paired rank when cross_modal
+    is enabled. Columns beyond that rank are inactive.
+    With parcel alignment, alignment.transforms[person][label] stores
+    the native-to-aligned block for row vectors. alignment.indices gives
+    its native indices. Both common and private loadings, x and posterior
+    reconstruction use the original, native feature order.
     """
 
     latent: str
@@ -57,9 +68,15 @@ class GPAlignResult:
     individual_peak_delay: dict = field(default_factory=dict)
     spread: dict = field(default_factory=dict)
     zero_probability: dict = field(default_factory=dict)
+    common_rank: int | None = None
+    private_loadings: dict = field(default_factory=dict)
+    private_lengths: dict = field(default_factory=dict)
+    alignment: ParcelAlignment | None = field(default=None, repr=False)
 
     @cached_property
     def _posterior(self):
+        # The private axes are orthogonal to all effective common maps.
+        # They drop out of the conditional common posterior exactly.
         # Use an untapered window for reconstruction, as in infer_latent.
         lik = CoherentWhittle(
             self._problem,
@@ -87,8 +104,9 @@ class GPAlignResult:
     def infer_latent(self):
         """Return run to times, shared mean and participant to individual mean.
 
-        Arrays are time by factor on the internal fine grid in fitted loading
-        coordinates. Add the shared and individual means to get a total drive.
+        Arrays contain the common factors only, time by factor on the
+        internal fine grid in fitted loading coordinates. Add the shared
+        and individual means to get a total drive.
         Interpolation above an observation's Nyquist frequency relies on the GP.
         """
         lik, runs = self._posterior
@@ -113,7 +131,24 @@ class GPAlignResult:
         with a correction for reconstruction loss and aliasing. Estimates
         can fall outside [0, 1]. Empty bands have undefined ratios. Each band gives
         power per factor and modality shares. See the API guide for the
-        rotation conventions and interpretation.
+        rotation conventions and interpretation. For spatial fits, private
+        lists separate one-view maps and their Matérn lengths in seconds.
+        They contribute to neither common-factor shares nor synchrony.
+        For named cross_modal modes, spatial_screen gives initial templates,
+        threshold, rank and a global randomization p-value, including when
+        no pair survives. Pooled fits give singular_values. Anchored and
+        operator fits give scores and retained zero-based candidate indices.
+        When a pair survives, fitted repeats the diagnostic at the final
+        group response without a p-value. A lower rank triggers a warning
+        in both spatial_screen and the peak status. These modes preserve
+        the screen orientation. Operator fits have no common sign, so
+        synchrony fractions are NaN and power remains available.
+        With align, alignment gives the reference participant, iteration
+        count and mean pairwise profile cosines before and after rotation,
+        by parcel and as a size-weighted average across defined parcels.
+        min_rank is the smallest numerical rank across participants of
+        the final Procrustes product, or None for an unchanged singleton.
+        A rank below parcel size leaves some axes undetermined.
         """
         lik, runs = self._posterior
         if bands is None:
@@ -121,7 +156,16 @@ class GPAlignResult:
         for lo, hi in bands.values():
             if not 0 <= lo < hi:
                 raise ValueError("expected increasing nonnegative band edges")
-        return alignment_report(self, lik, runs, bands)
+        result = alignment_report(self, lik, runs, bands)
+        if self.private_loadings:
+            result["private"] = dict(loadings=self.private_loadings, lengths=self.private_lengths)
+        if self.common_rank is not None:
+            result["common_rank"] = self.common_rank
+        if "spatial_screen" in self.search:
+            result["spatial_screen"] = self.search["spatial_screen"]
+        if self.alignment is not None:
+            result["alignment"] = self.alignment.diagnostics
+        return result
 
 
 class GPAlign(_WhittleFit):
@@ -143,6 +187,99 @@ class GPAlign(_WhittleFit):
     drives and one Gaussian or dilated HRF target, pooling="hierarchical"
     integrates personal lag and log scale deviations and their spreads,
     conditional on the common fit's loadings, noise and latent spectrum.
+
+    With two views and individual drives, private={"fmri": 1} reserves
+    one residual principal direction per person for an independent Matérn
+    process on the fMRI clock. Each requested modality has its own fitted
+    length and each line its own loading amplitude. Common maps cannot
+    use that axis. Extra private structure can still attract common maps.
+
+    Private alone and cross_modal=True estimate pairs using spectral CCA
+    on leading PCs filtered by the other view's initial response. They
+    retain directions whose average correlation exceeds the largest mean
+    leading correlation in 99 phase rotations. Private lines are estimated
+    in the remaining space. With cross_modal=True the common maps must
+    follow those pairs, with relative gains set by projected RMS and
+    initial filter gain. Only one multiplier per pair and person is fitted.
+    features is then an upper bound. If no pair survives the peak is NaN.
+
+    Set cross_modal="pooled" for matching feature spaces across people
+    (same order, units and polarity after any alignment). It needs eight
+    or more independent people. It pools ridge-regularized cross-spectra
+    over all features. Each person's axes use that person's cross-spectrum
+    applied to opposite-view templates estimated on the other people.
+    Only spatial maps are pooled. The initial responses set the filters.
+    Both views use the inverse covariance with a ridge equal to the trace
+    divided by the total slow samples. Normalize each cross-map to unit
+    Frobenius norm so each person has equal weight. As with True, keep
+    the resulting directions fixed while fitting the Whittle amplitudes.
+    Reusing the same data can pull timing toward the starting template.
+    The fitted-response check only compares ranks. It neither reselects
+    maps nor validates their identities, the lag or the width.
+
+    To align one view before both pooled screens, supply
+    align={"view": "fmri", "method": "connectivity", "parcels": labels}.
+    Use a vector of labels in feature order or a participant-to-vector
+    mapping. Parcel sizes may vary by label but must match across people.
+    Four orthogonal Procrustes steps align voxel profiles against each
+    person's own standardized parcel means. Start with the first person
+    sorted by repr, then use averages of the other aligned profiles.
+    Singletons stay fixed. This needs recurring connectivity and assumes
+    that the coupled direction follows the same transformation. Specify
+    this choice before testing. The other view must already correspond.
+
+    Require the first singular value to exceed the largest of 99
+    participant sign-flip maxima. The global screen assumes independent,
+    sign-symmetric maps under the null. Its p-value concerns consistent
+    spatial association. With nine or more people, screen further values
+    against the largest leading value of 99 balanced participant contrasts
+    (extra_threshold). For odd counts each contrast omits one person and
+    rescales to equal energy. This estimates the noise floor assuming
+    exchangeable fluctuations about a common mean map. It is a rank
+    heuristic with no per-direction p-values. With eight people use the
+    global threshold throughout.
+    Screening does not test participant identity or validate a peak. Temporally
+    synchronized participants can violate its independence assumption.
+    A shared nuisance may also produce consistent maps. Use the
+    separate pairing test for identity. Loading t statistics after fitting
+    are descriptive because rank and spatial orientation are selected.
+
+    With cross_modal="anchored" only the reference features must match.
+    For each person, learn up to features ordered directions from the
+    other people's mean filtered reference power matrix. Each matrix
+    uses ridge-regularized spectra and has trace one. Orient the largest
+    entry of each axis positively. Predict a personal target map from
+    the cross-spectrum along each axis. Compare its squared norm with
+    99 independent phase rotations of the reference, shared across its
+    channels at each frequency. Average the energy relative to each
+    person's randomization mean and keep scores above every null maximum.
+    Recurring reference-only structure can exhaust the candidate axes.
+
+    With cross_modal="operator" neither view needs registered features.
+    Within each person use the SVD of the real ridge cross-spectrum after
+    filtering. Compare ordered singular values with those after a quarter
+    cycle shift at every positive frequency. Normalize differences by
+    the sum of each pair, then divide each order's group sum by its
+    across-person Euclidean norm. Keep a leading sequence above all null
+    maxima from swapping the two spectra independently by person (all
+    assignments through ten people, otherwise 999 random assignments).
+    This tests a common response phase. Similar singular values can mix
+    sources, and their order does not establish factor correspondence.
+
+    Both options require at least eight independent participants and
+    latent="individual". Neither aligns time across people. The nulls
+    assume phase invariance under the stated rotations. Transients or
+    shared nuisance can violate this. The p-value tests global association,
+    not exact rank, participant identity, or the accuracy of timing.
+    Choose the mode and initial kernels before examining the results.
+    Both keep the selected lines fixed and repeat the rank diagnostic
+    at the fitted kernels just as for pooled fits.
+
+    Use equal FFT periods (sample count times sample interval) within each
+    run, white or diag_ou noise and at least features plus private rank
+    channels in each view. A poor filter template or overlapping spatial
+    maps can hide a real association. Intervals condition on the selected
+    axes and ranks. This screen never establishes coupling or timing.
     """
 
     def __init__(
@@ -157,15 +294,32 @@ class GPAlign(_WhittleFit):
         length_scale=3.0,
         spectrum="single",
         pooling="common",
+        private=None,
+        cross_modal=False,
+        align=None,
         reference=None,
     ):
         if latent not in ("individual", "joint", "shared"):
             raise ValueError("latent must be 'individual', 'joint' or 'shared'")
         self.latent = latent
         self._data = self._validate(data, responses)
+        if align is not None and cross_modal != "pooled":
+            raise ValueError('align requires cross_modal="pooled"')
+        self._alignment = None if align is None else parcel_indices(self._data, align)
         self._setup(
             data, features, responses, priors, noise, length_scale, reference, 16, latent, spectrum
         )
+        if not isinstance(cross_modal, bool) and cross_modal not in (
+            "pooled",
+            "anchored",
+            "operator",
+        ):
+            raise ValueError("cross_modal must be boolean, 'pooled', 'anchored' or 'operator'")
+        self.cross_modal = cross_modal
+        if private is None:
+            private = {}
+        if cross_modal or private != {}:
+            self.likelihood = SpatialWhittle(self.likelihood, private, cross_modal, self.reference)
         if pooling not in ("common", "hierarchical"):
             raise ValueError("pooling must be 'common' or 'hierarchical'")
         self._pool = ResponsePool(self) if pooling == "hierarchical" else None
@@ -221,6 +375,8 @@ class GPAlign(_WhittleFit):
         robust=True use participant scores and a t interval. Both intervals
         condition on the estimated reference and noise model.
         """
+        if isinstance(self.likelihood, SpatialWhittle):
+            raise ValueError("conditional timing does not use spatial factors")
         if self._pool is not None:
             raise ValueError("conditional timing requires common pooling")
         if self.likelihood.spectrum != "single":
@@ -232,6 +388,37 @@ class GPAlign(_WhittleFit):
             if data.keys() != self._data.keys():
                 raise ValueError("expected the original participants")
         return _conditional_timing(self, data, robust)
+
+    def _rotations(self, v):
+        # Paired columns have a fixed orientation in observation space.
+        return None if self.cross_modal else super()._rotations(v)
+
+    def _orient(self, lik, d, x0, best, runs, *, screen=False):
+        if self.cross_modal:
+            # A single-view sign reversal is outside the paired model.
+            return best
+        return super()._orient(lik, d, x0, best, runs, screen=screen)
+
+    @cached_property
+    def _participant_hessian(self):
+        return ParticipantHessian(self)
+
+    def _covariance(self, v, d, rtol=1e-9, *, robust=False):
+        lik = self.likelihood
+        if self.latent != "individual" or self._finite_differences or lik.people == 1:
+            return super()._covariance(v, d, rtol, robust=robust)
+        try:
+            columns = self._participant_hessian.solve(v, d, rtol)
+        except np.linalg.LinAlgError:
+            # Retain the original eigensystem checks at singular solutions.
+            return super()._covariance(v, d, rtol, robust=robust)
+        if robust:
+            scores = lik.participant_influence(v, d, columns)
+            scores = scores - scores.mean(axis=0)
+            cov = lik.people / (lik.people - 1) * (scores.T @ scores)
+        else:
+            cov = columns[list(self.free.values())]
+        return cov, dict(method="participant blocks", dropped=0, negative=0)
 
     def _loading_groups(self):
         """Rows whose factors share one rotation."""
@@ -295,11 +482,15 @@ class GPAlign(_WhittleFit):
             for mode in ("shared", "individual")
         ]
 
-    def _candidates(self, p, d, runs, objectives):
+    def _candidates(self, p, d, runs, objectives, axes=None):
         """Compare the original free start with scans or a nested start."""
         lik = self.likelihood
         initial = initial_points(p, 1, 0)[0]
-        x0 = self._loading_start(lik, d, initial.copy())
+        if self.cross_modal:
+            x0 = initial.copy()
+            x0[: axes.size] = axes.ravel()
+        else:
+            x0 = self._loading_start(lik, d, initial.copy())
         e = lik.start_extras()
 
         def release(u):
@@ -309,6 +500,9 @@ class GPAlign(_WhittleFit):
 
         best = release(np.r_[p.to_unconstrained(_interior(p, x0)), e])
         objectives[self.latent + "_start"] = best["objective"]
+        if self.cross_modal and not axes.any():
+            objectives[self.latent] = best["objective"]
+            return self, best
         if self.latent != "joint":
             # Use the Whittle scan unchanged for the shared model. For
             # independent drives start with the person-specific directions.
@@ -351,7 +545,10 @@ class GPAlign(_WhittleFit):
         """Fit once or reuse the compiled estimator on a matching roster and clocks.
 
         Common fits use the inverse Hessian. Hierarchical fits use conditional
-        posterior SDs. For group timing robust errors instead use
+        posterior SDs. With independent drives the Hessian solve exploits
+        the participant blocks. The original dense checks remain the fallback
+        at singular fits and can be expensive. For very large exploratory
+        fits use hessian=False to skip uncertainty. Robust errors use
         participant influences and t quantiles, conditional on the recording.
         With pairing=True test participant identity against the reference
         for each estimated target. The default lag scan (±15 s) requires
@@ -391,7 +588,11 @@ class GPAlign(_WhittleFit):
                     data, self.reference, m, designs=pairing_designs, **options
                 )
         runs, objectives = [], {}
-        model, best = self._candidates(p, d, runs, objectives)
+        alignment = None if self._alignment is None else fit_alignment(data, *self._alignment)
+        axes, spatial = None, {}
+        if isinstance(lik, SpatialWhittle):
+            d, axes, spatial = lik.spatial_data(data, d, alignment)
+        model, best = self._candidates(p, d, runs, objectives, axes)
         evaluations = sum(r["evaluations"] + r.get("relative_checks", 0) for r in runs)
         search = dict(
             settled=best["settled"],
@@ -403,7 +604,21 @@ class GPAlign(_WhittleFit):
             anchor_restarts=best.get("anchor_restarts", 0),
             relative_updates=best.get("relative_updates", []),
         )
-        return model._result(p, d, best, search, evidence, hessian, robust)
+        search.update(spatial)
+        result = model._result(p, d, best, search, evidence, hessian, robust)
+        result.alignment = alignment
+        if "spatial_screen" in spatial and result.common_rank:
+            screen = result.search["spatial_screen"]
+            fitted = lik.fitted_screen(data, result.kernels, alignment)
+            screen["fitted"] = fitted
+            if fitted["rank"] < result.common_rank:
+                warning = "fitted response loses spatial support"
+                if not fitted["rank"]:
+                    warning = "no common direction at fitted response"
+                screen["warning"] = warning
+                for timing in result.peak_delay.values():
+                    timing.status += f" ({warning})"
+        return result
 
     def _result(self, p, d, best, search, evidence, hessian, robust):
         lik = self.likelihood
@@ -419,8 +634,12 @@ class GPAlign(_WhittleFit):
                 return "at bound"
             return "untested"
 
+        empty = self.cross_modal and search["paired_rank"] == 0
         personal = {}
-        if self._pool is not None and not best["failed"]:
+        if empty:
+            cov = np.full((len(self.free), len(self.free)), np.nan)
+            info = dict(method="none", negative=0, dropped=0)
+        elif self._pool is not None and not best["failed"]:
             x, cov, personal = self._pooled_result(
                 p, v, d, robust, hessian, status(self.estimated[0])
             )
@@ -442,10 +661,20 @@ class GPAlign(_WhittleFit):
         timing = {}
         for i, m in enumerate(self.estimated):
             timing[m] = Timing(
-                values[2 * i],
+                np.nan if empty else values[2 * i],
                 se[2 * i],
-                status(m, info["negative"]),
+                "no common direction" if empty else status(m, info["negative"]),
                 df=lik.people - 1 if robust else None,
+            )
+        if isinstance(lik, SpatialWhittle):
+            row = next(iter(d.values()))
+            _, jnp, _, _ = runtime()
+            v = v.copy()
+            v[: lik.n] = np.asarray(lik.project(jnp.asarray(v[: lik.n]), row, orient=True))
+            personal.update(
+                private_loadings=lik.private_maps(v, row),
+                private_lengths=dict(zip(lik.private, extras.get("spatial_lengths", []))),
+                common_rank=search["paired_rank"] if self.cross_modal else None,
             )
         return GPAlignResult(
             latent=self.latent,
@@ -457,7 +686,7 @@ class GPAlign(_WhittleFit):
             ),
             peak_delay=timing,
             kernels={m: self._kernel(m, x) for m in p.modalities},
-            loadings=x[: lik.nk * lik.K].reshape(lik.nk, lik.K),
+            loadings=v[: lik.nk * lik.K].reshape(lik.nk, lik.K),
             keys=list(p.keys),
             objective=best["objective"],
             search=dict(search, bounds=hits),
