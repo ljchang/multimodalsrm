@@ -1,4 +1,4 @@
-"""Conditional spatial factors for GPAlign's individual-drive likelihood."""
+"""Conditional spatial factors for GPAlign, for individual drives and pooled shared drives."""
 
 from collections.abc import Mapping
 
@@ -320,12 +320,21 @@ class SpatialWhittle(CoherentWhittle):
     """
 
     def __init__(self, base, private, cross_modal, reference):
-        if base.latent != "individual" or base.M != 2 or base.noise == "lowrank_ou":
+        # A drive shared across people can use the pooled lines, whose
+        # orientation is common to everyone. Private lines and the screens
+        # with a free sign per person remain specific to individual drives.
+        shared = base.latent == "shared" and cross_modal == "pooled" and not private
+        if base.M != 2 or base.noise == "lowrank_ou":
             raise ValueError(
                 "spatial factors require individual drives, two views and white or diag_ou noise"
             )
+        if base.latent != "individual" and not shared:
+            raise ValueError(
+                "spatial factors require individual drives, except "
+                'latent="shared" with cross_modal="pooled" and no private factors'
+            )
         super().__init__(
-            base.problem, base.noise, taper=base.taper, latent="individual", spectrum=base.spectrum
+            base.problem, base.noise, taper=base.taper, latent=base.latent, spectrum=base.spectrum
         )
         if not isinstance(private, Mapping) or any(
             m not in self.problem.modalities
@@ -423,9 +432,10 @@ class SpatialWhittle(CoherentWhittle):
         if self.cross_modal:
             lines = jnp.asarray(data["lines"])
             coeff = jnp.zeros((self.people, self.K)).at[self.row_owner].add(w * lines)
-            if orient and isinstance(self.cross_modal, str):
+            if orient and isinstance(self.cross_modal, str) and self.latent == "individual":
                 # The likelihood is invariant to each personal column sign.
-                # Keep the spatial screen's orientation in the result.
+                # Keep the spatial screen's orientation in the result. With
+                # a shared drive the sign of a person's amplitude is fitted.
                 coeff = jnp.abs(coeff)
             w = lines * coeff[self.row_owner]
         else:

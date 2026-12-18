@@ -477,6 +477,23 @@ search checks one-factor signs and restarts a collapsed sign anchor.
 Even a lower objective can favor the wrong timing when one view has
 strong internal structure or many weak features.
 
+**A shared drive on pooled maps.** With time-locked recordings and
+registered features in both views, `latent="shared"` can be combined
+with `cross_modal="pooled"`. The spatial screen and the loading lines are
+the pooled ones. The fit then estimates one signed amplitude per person
+and pair for a single drive common to everyone, instead of one drive per
+person. Private factors, the joint model and the other spatial screens
+are not available with a shared drive.
+
+```python
+model = GPAlign(data, features=3, responses=responses, priors=priors,
+                latent="shared", cross_modal="pooled")
+```
+
+The screen still uses each person's own two views, so it does not use
+the time-locking. Anything synchronized across people along the retained
+lines enters the shared drive, including a shared artefact.
+
 **Align voxels within parcels before pooling.** The experimental
 `cross_modal="pooled"` screen looks for spatial associations that recur
 across people. Both feature spaces must correspond. If only the parcel

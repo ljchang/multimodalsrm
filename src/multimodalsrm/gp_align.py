@@ -266,6 +266,13 @@ class GPAlign(_WhittleFit):
     This tests a common response phase. Similar singular values can mix
     sources, and their order does not establish factor correspondence.
 
+    latent="shared" with cross_modal="pooled" is the one spatial option
+    with a drive common to everyone. It assumes time-locked recordings and
+    registered features in both views. The screen and lines are those of
+    the pooled option. The fit then estimates one signed amplitude per
+    person and pair for a single shared drive. Private factors and the
+    joint model are not available with it.
+
     Both options require at least eight independent participants and
     latent="individual". Neither aligns time across people. The nulls
     assume phase invariance under the stated rotations. Transients or
@@ -506,7 +513,9 @@ class GPAlign(_WhittleFit):
         if self.latent != "joint":
             # Use the Whittle scan unchanged for the shared model. For
             # independent drives start with the person-specific directions.
-            trial, _, scan_runs = self._search(lik, d, initial if self.latent == "shared" else x0)
+            # A shared drive on pooled lines also starts from those lines.
+            free_start = self.latent == "shared" and not self.cross_modal
+            trial, _, scan_runs = self._search(lik, d, initial if free_start else x0)
             runs.extend(scan_runs)
             if _better(trial, best):
                 best = trial

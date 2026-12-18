@@ -880,6 +880,67 @@ def test_pooled_cross_modal_recovers_buried_pair_and_refuses_independence():
     assert null.peak_delay["slow"].status == "no common direction"
 
 
+def _locked_pair(seed):
+    """One drive for everyone below five stronger, unrelated directions per view."""
+    from scipy.ndimage import gaussian_filter1d
+
+    rng = np.random.default_rng(seed)
+    common = gaussian_filter1d(rng.normal(size=128), 1.5)
+    data = {}
+    for i in range(12):
+        views = {}
+        for name, drive, step in [
+            ("fast", common, 1),
+            ("slow", gaussian_filter1d(common, 1.5)[::2], 2),
+        ]:
+            private = np.linalg.qr(rng.normal(size=(11, 5)))[0]
+            y = 0.12 * rng.normal(size=(len(drive), 12))
+            y[:, 0] += drive
+            y[:, 1:] += 2 * rng.normal(size=(len(drive), 5)) @ private.T
+            views[name] = TimeSeries(y, step * np.arange(len(y)))
+        data[str(i)] = {"run": views}
+    return data, common
+
+
+def test_shared_drive_on_pooled_lines():
+    data, common = _locked_pair(4)
+    options = dict(**spec(gaussian_design(dt=2.0)), noise="white")
+
+    def track(fit):
+        latent = fit.infer_latent()["run"]
+        z = latent["shared"][:, 0]
+        if fit.latent == "individual":
+            z = np.mean(list(latent["individual"].values()), 0)[:, 0]
+        return abs(np.corrcoef(np.interp(np.arange(128), latent["times"], z), common)[0, 1])
+
+    fit = GPAlign(data, **options, latent="shared", cross_modal="pooled").fit(hessian=False)
+    assert fit.latent == "shared" and fit.common_rank == 1
+    assert fit.peak_delay["slow"].status == "untested"
+    assert abs(fit.peak_delay["slow"].value) < 0.2
+    first = []
+    for person in data:
+        for view in ("fast", "slow"):
+            w = fit.loadings[[k[:2] == (person, view) for k in fit.keys]]
+            assert abs(w[0, 0]) > 0.85 * np.linalg.norm(w[:, 0]) > 0
+            np.testing.assert_array_equal(w[:, 1], 0)
+            first.append(w[0, 0])
+    # One drive for everyone: the fitted amplitudes share a sign.
+    assert abs(np.sign(first).sum()) == len(first)
+    # Without the spatial restriction the shared drive follows the
+    # stronger unrelated directions. Averaged personal drives are noisier.
+    assert track(fit) > 0.95
+    assert track(GPAlign(data, **options, cross_modal="pooled").fit(hessian=False)) < track(fit)
+    assert track(GPAlign(data, **options, latent="shared").fit(hessian=False)) < 0.5
+
+    for unsupported in (
+        dict(latent="shared", cross_modal="anchored"),
+        dict(latent="shared", cross_modal="pooled", private={"slow": 2}),
+        dict(latent="joint", cross_modal="pooled"),
+    ):
+        with pytest.raises(ValueError, match="except"):
+            GPAlign(data, **options, **unsupported)
+
+
 def test_pooled_maps_ignore_time_origin_across_people():
     from multimodalsrm._spatial_factors import _directions, _pooled_directions
 
