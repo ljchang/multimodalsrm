@@ -60,7 +60,7 @@ def test_spectral_block_evidence_uses_original_data_once_with_jackknife():
         "A": Response(Identity(), estimate=False),
         "B": Response(Gaussian(1, 0), bounds={"lag": (-10, 10), "width": (0.1, 4)}),
     }
-    model = MultimodalSRM(features=1, latent_dt=1.0, responses=responses, random_state=0)
+    model = MultimodalSRM(n_factors=1, latent_dt=1.0, responses=responses, random_state=0)
     options = dict(rounds=1, lag_starts=1)
     plain = estimate_responses(model, data, **options)
     with patch("multimodalsrm.coupling.evaluate_coupling", wraps=evaluate_coupling) as check:
@@ -595,7 +595,7 @@ def test_spectral_asymmetric_alignment_and_reversed_reference():
     d = hrf_recording()
     responses = dict(A=Response(Identity(), estimate=False), B=Response.hrf())
     model = MultimodalSRM(
-        features=1,
+        n_factors=1,
         latent_dt=1.0,
         responses=responses,
         random_state=0,

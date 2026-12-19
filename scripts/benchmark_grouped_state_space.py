@@ -88,7 +88,7 @@ def main():
         parser.error("learned parameters require --response bateman")
     data, responses = dataset(args)
     model = BayesianMultimodalSRM(
-        features=2,
+        n_factors=2,
         responses=responses,
         priors=BayesianPriors(
             noise=Prior.lognormal(np.log(0.0625), 0.7),

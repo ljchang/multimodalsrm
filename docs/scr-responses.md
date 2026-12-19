@@ -34,7 +34,7 @@ import numpy as np
 from multimodalsrm.bayesian import BayesianMultimodalSRM, BayesianPriors, Prior
 
 model = BayesianMultimodalSRM(
-    features=1,
+    n_factors=1,
     responses=responses,
     reference_modality="reference",
     priors=BayesianPriors(

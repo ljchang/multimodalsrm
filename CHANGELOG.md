@@ -19,6 +19,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   anchored and operator screens are removed. Result and report keys use
   `idiosyncratic` in place of `individual`.
 
+- Experimental GPAlign accepts `"identity"` and `"hrf"` as responses and
+  supplies default priors when none are given. Results gain `maps`,
+  `time_courses`, `times`, `screen` and `summary()`. The one-call
+  `gp_align` function is removed; use `GPAlign(...).fit()`.
+
+- The number of latent factors is now `n_factors` in `MultimodalSRM`,
+  `BayesianMultimodalSRM`, `WhittleEstimator`, `whittle_estimate` and
+  `GPAlign`, replacing `features`, and fitted estimators expose
+  `n_factors`. Models pickled with the old attribute do not load.
+
+- `WhittleEstimator.fit`, `whittle_estimate`, `GPAlign.fit` and
+  `GPAlign.fit_conditional` take `uncertainty="hessian"`, `"robust"` or
+  `"none"` in place of `robust` and `hessian`.
+
+- `WhittleEstimator` and `GPAlign` take the recordings in `fit(data)`,
+  not in the constructor, like the other estimators. The model compiles
+  on the first fit and is reused for data with the same participants,
+  features and sample times. `fit_conditional`, `select_rank` and
+  `test_pairing` also take `data`.
+
+- The GPAlign pairing test is the separate method `test_pairing`; `fit`
+  no longer takes pairing arguments and results have no `pairing` field.
+
 - Experimental GPAlign now defaults to independent participant drives.
   It measures synchrony after fitting, accounting for reconstruction
   attenuation and aliasing. Reports include power and modality shares by

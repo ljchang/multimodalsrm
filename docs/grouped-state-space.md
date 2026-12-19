@@ -12,7 +12,7 @@ from multimodalsrm import BatemanSCR, Identity, Response
 from multimodalsrm.bayesian import BayesianMultimodalSRM, BayesianPriors, Prior
 
 model = BayesianMultimodalSRM(
-    features=2,
+    n_factors=2,
     responses={
         "reference": Response(Identity(), estimate=False, pooling="shared"),
         "scr": Response(BatemanSCR(), estimate=False, pooling="shared"),

@@ -137,7 +137,7 @@ def _estimator_data():
 def _fit_estimator(policy="feature"):
     data = _estimator_data()
     model = MultimodalSRM(
-        features=1,
+        n_factors=1,
         latent_dt=1,
         responses={m: Response(Identity(), estimate=False) for m in ("x", "y")},
         loading_penalty_scaling=policy,
@@ -188,7 +188,7 @@ def test_invalid_loading_penalty_scaling_is_rejected_at_public_boundaries():
     data = _estimator_data()
     with pytest.raises(ValueError, match="loading_penalty_scaling"):
         MultimodalSRM(
-            features=1,
+            n_factors=1,
             latent_dt=1,
             loading_penalty_scaling="features",
             max_iter=1,

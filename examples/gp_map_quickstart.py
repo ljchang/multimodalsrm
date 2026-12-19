@@ -52,7 +52,7 @@ def predict(model, donors):
 
 def main():
     model = BayesianMultimodalSRM(
-        features=1,
+        n_factors=1,
         anchor=("a", "reference", 0),
         responses={
             "reference": Response(Identity(), estimate=False, pooling="shared"),

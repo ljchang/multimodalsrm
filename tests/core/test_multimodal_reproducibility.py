@@ -22,7 +22,7 @@ data={s:{'brain':TimeSeries(np.sin(t[:,None]+i),t),
          'rating':TimeSeries(np.cos(t[:,None]+i),t)} for i,s in enumerate(['a','b'])}
 with warnings.catch_warnings():
     warnings.simplefilter('ignore')
-    m=MultimodalSRM(features=2,latent_dt=1,max_iter=3,random_state=13).fit(data)
+    m=MultimodalSRM(n_factors=2,latent_dt=1,max_iter=3,random_state=13).fit(data)
 print(json.dumps({'brain':m.loadings_['a']['brain'].tolist(),'rating':m.loadings_['a']['rating'].tolist(),'objective':m.objective_history_}))
 """
     outputs = []

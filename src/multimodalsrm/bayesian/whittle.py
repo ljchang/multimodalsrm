@@ -20,7 +20,7 @@ Procedure
     4. Standard errors come from the inverse Hessian, with the rotation of
        factors held fixed, and by the delta method for peak delays and widths.
        ``bootstrap`` adds parametric-bootstrap standard errors. Alternatively
-       ``robust=True`` gives participant-robust errors and t intervals.
+       ``uncertainty="robust"`` gives participant-robust errors and t intervals.
     5. ``coupling="blocks"`` checks each estimated modality against the reference
        on the original observations. The legacy alternative, ``surrogates``, tests
        each estimated modality's coupling to the others:
@@ -33,6 +33,7 @@ relative to a reference modality, and widths as the signed root of the
 difference of squared widths.
 """
 
+import hashlib
 import time
 import uuid
 import warnings
@@ -54,7 +55,7 @@ from ..coupling import (
     _check_coupling,
     _width_status,
 )
-from ..data import TimeSeries
+from ..data import TimeSeries, normalize_data
 from ..kernels import Gaussian, Identity
 from ..lags import peak_delay
 from ._backend import runtime
@@ -62,6 +63,8 @@ from .whittle_likelihood import NOISE, CoherentWhittle
 
 TAPER = 0.2
 SCALE_LIKE = ("scale", "peak_scale", "decay", "width")
+# Iteration budget of each pinned scan fit. None uses the optimizer's own.
+SCAN_MAXITER = None
 OPTIMIZER = dict(maxiter=3000, ftol=1e-12, gtol=1e-6, maxcor=50, maxls=40)
 BOUND_TOLERANCE = 1e-3
 ANCHOR_TOLERANCE = 1e-4  # fraction of the anchor's starting magnitude
@@ -139,7 +142,9 @@ def _worker_estimator(token, spec):
     jax.config.update("jax_enable_x64", True)
     if token not in _WORKER:
         _WORKER.clear()
-        _WORKER[token] = WhittleEstimator(**spec)
+        spec = dict(spec)
+        data = spec.pop("data")
+        _WORKER[token] = WhittleEstimator(**spec)._compile(data)
     return _WORKER[token]
 
 
@@ -164,7 +169,14 @@ def _plain(fit):
     return {k: np.asarray(v) if k == "u" else v for k, v in fit.items()}
 
 
-def _minimize(value_gradient, u0, anchor=None):
+def _uncertainty(choice, choices=("hessian", "robust", "none")):
+    """Whether to compute the Hessian and whether to use participant-robust errors."""
+    if choice not in choices:
+        raise ValueError("uncertainty must be " + " or ".join(f'"{c}"' for c in choices))
+    return choice != "none", choice == "robust"
+
+
+def _minimize(value_gradient, u0, anchor=None, maxiter=None):
     """One L-BFGS-B run. Reject non-finite evaluations and sign-anchor underflow."""
     count, bad = [0], [0]
 
@@ -182,7 +194,13 @@ def _minimize(value_gradient, u0, anchor=None):
             return REJECTED, np.zeros(len(u))
         return value, gradient
 
-    result = minimize(evaluate, u0, jac=True, method="L-BFGS-B", options=OPTIMIZER)
+    result = minimize(
+        evaluate,
+        u0,
+        jac=True,
+        method="L-BFGS-B",
+        options=dict(OPTIMIZER, maxiter=maxiter or OPTIMIZER["maxiter"]),
+    )
     stop = {0: "converged", 1: "budget"}.get(int(result.status), "line search")
     gradient = float(np.max(np.abs(result.jac)))
     return _ended(result.x, float(result.fun), gradient, stop, count[0], bad[0])
@@ -395,13 +413,51 @@ class WhittleResult:
         return "\n".join(lines)
 
 
+def _signature(data):
+    """What a compiled model is tied to, and a digest of the observations.
+
+    The layout lists participants, runs, modalities, feature counts and sample
+    times. The digest changes when any value or mask does, including data
+    edited in place.
+    """
+    layout, content = [], hashlib.blake2b(digest_size=16)
+    for s, runs in normalize_data(data).items():
+        for run, views in runs.items():
+            for m, y in views.items():
+                layout.append((s, run, m, y.values.shape[1], y.times.tobytes()))
+                content.update(np.ascontiguousarray(y.values).tobytes())
+                content.update(np.ascontiguousarray(y.mask).tobytes())
+    return layout, content.digest()
+
+
 class _WhittleFit:
     """Problem, likelihood, optimization and response uncertainty common to both estimators."""
+
+    _signed = None  # layout and digest of the data the model was compiled with
+    _same = False  # whether the latest data are those observations
+    problem = None
+    likelihood = None
+
+    def _ready(self, data):
+        """Compile for ``data``, or reuse the compiled model when its layout is the same.
+
+        Returns the problem and the likelihood data for ``data``.
+        """
+        if data is None:
+            raise ValueError("data is required")
+        layout, content = _signature(data)
+        if self._signed is None or layout != self._signed[0]:
+            self._compile(data)
+        self._same = content == self._signed[1]
+        if self._same:
+            return self.problem, self.likelihood.data
+        problem = self._problem(data)
+        return problem, self.likelihood.data_for(problem)
 
     def _setup(
         self,
         data,
-        features,
+        n_factors,
         responses,
         priors,
         noise,
@@ -412,7 +468,7 @@ class _WhittleFit:
         spectrum="single",
     ):
         self._spec = dict(
-            features=features,
+            n_factors=n_factors,
             responses=responses,
             priors=priors,
             length_scale=length_scale,
@@ -447,7 +503,7 @@ class _WhittleFit:
             type(r.initial_kernel()) in (Identity, Gaussian) for r in spec["responses"].values()
         )
         model = BayesianMultimodalSRM(
-            features=spec["features"],
+            n_factors=spec["n_factors"],
             anchor=None,
             factor_anchors=None,
             responses=spec["responses"],
@@ -532,7 +588,7 @@ class _WhittleFit:
             return _minimize(lambda u: lik.value_gradient(jnp.asarray(u), d), u0, anchor)
         function = lik.pinned_value_gradient(pin[0])
         values = jnp.asarray(np.asarray(pin[1], float))
-        return _minimize(lambda u: function(jnp.asarray(u), values, d), u0, anchor)
+        return _minimize(lambda u: function(jnp.asarray(u), values, d), u0, anchor, SCAN_MAXITER)
 
     def _orient_anchor(self, lik, d, x0, best, runs):
         """Retry a one-factor fit whose positive sign anchor collapsed."""
@@ -762,18 +818,16 @@ class _WhittleFit:
 
 
 class WhittleEstimator(_WhittleFit):
-    """Compiled estimator for datasets that share ``data``'s structure.
+    """Frequency-domain estimator of shared response timing.
 
-    Build once and call ``fit`` for each dataset with the same participants,
-    modalities, features and sample times; ``whittle_estimate`` does both for one
-    dataset. See the module documentation for the procedure.
+    Describe the model here and pass the recordings to ``fit``. Fits of
+    datasets with the same participants, modalities, features and sample times
+    reuse one compiled model; ``whittle_estimate`` builds and fits in one call.
+    See the module documentation for the procedure.
 
     Parameters
     ----------
-    data : nested mapping
-        Participant to run to modality to ``TimeSeries``. Each modality's samples
-        must lie on a regular grid within a run; missing samples are simply absent.
-    features, responses, priors, length_scale
+    n_factors, responses, priors, length_scale
         As for ``BayesianMultimodalSRM``. Responses with free parameters are
         estimated; a response that has none stays fixed.
     noise : {"diag_ou", "white", "lowrank_ou"}
@@ -795,9 +849,8 @@ class WhittleEstimator(_WhittleFit):
 
     def __init__(
         self,
-        data,
         *,
-        features,
+        n_factors,
         responses,
         priors,
         noise="diag_ou",
@@ -813,13 +866,9 @@ class WhittleEstimator(_WhittleFit):
             raise ValueError("scan_step must be positive")
         if _count(scan_points, "scan_points") < 2:
             raise ValueError("scan_points must be at least 2")
-        self._data = data
         self._fitted = None
-        # What a worker process needs to rebuild this estimator.
-        self._token = uuid.uuid4().hex
-        self._init = dict(
-            data=data,
-            features=features,
+        self._options = dict(
+            n_factors=n_factors,
             responses=responses,
             priors=priors,
             noise=noise,
@@ -829,19 +878,29 @@ class WhittleEstimator(_WhittleFit):
             scan_points=scan_points,
             response_quadrature_order=response_quadrature_order,
         )
+
+    def _compile(self, data):
+        """Build the problem and likelihood for these participants, features and clocks."""
+        o = self._options
+        self._data = data
+        self._signed = _signature(data)
+        # What a worker process needs to rebuild this estimator.
+        self._token = uuid.uuid4().hex
+        self._init = dict(o, data=data)
         self._setup(
             data,
-            features,
-            responses,
-            priors,
-            noise,
-            length_scale,
-            reference,
-            response_quadrature_order,
+            o["n_factors"],
+            o["responses"],
+            o["priors"],
+            o["noise"],
+            o["length_scale"],
+            o["reference"],
+            o["response_quadrature_order"],
             "shared",
         )
         self._test_likelihood = None
-        self.scans = self._scan_grid(scan_step, scan_points)
+        self.scans = self._scan_grid(o["scan_step"], o["scan_points"])
+        return self
 
     # ---- pieces --------------------------------------------------------------------------
     def _untapered(self):
@@ -1000,7 +1059,7 @@ class WhittleEstimator(_WhittleFit):
     # ---- the procedure -------------------------------------------------------------------
     def fit(
         self,
-        data=None,
+        data,
         *,
         coupling=None,
         surrogates=0,
@@ -1008,16 +1067,22 @@ class WhittleEstimator(_WhittleFit):
         alpha=0.05,
         random_state=0,
         n_jobs=1,
-        hessian=True,
-        robust=False,
+        uncertainty="hessian",
     ):
-        """Estimate one dataset; ``data`` defaults to the data the estimator was built with.
+        """Estimate one dataset.
+
+        The model is compiled on the first call and reused for every later
+        dataset with the same participants, modalities, features and sample
+        times. A different layout compiles again.
 
         Parameters
         ----------
+        data : nested mapping
+            Participant to run to modality to ``TimeSeries``. Each modality's samples
+            must lie on a regular grid within a run; missing samples are simply absent.
         coupling : {None, "blocks"}
             Request ``"blocks"`` to run ``evaluate_coupling`` on the observations
-            against the reference, with times in seconds, rank ``min(3, features)``
+            against the reference, with times in seconds, rank ``min(3, n_factors)``
             and seed 0. For Gaussian or identity responses an interior, settled
             peak delay needs p <= 0.05, a positive held-out effect interval,
             within-modality support and agreement with the diagnostic's delay
@@ -1034,11 +1099,6 @@ class WhittleEstimator(_WhittleFit):
             Each surrogate repeats the whole search.
         bootstrap : int
             Parametric-bootstrap replicates for standard errors; 0 skips them.
-        robust : bool
-            Use a participant sandwich covariance and t intervals with one fewer
-            degree of freedom than participants. This measures roster variation
-            conditional on the shared recording. It cannot capture variation
-            across recordings. Requires the Hessian and no bootstrap.
         alpha : float
             Level for the legacy test. The block test always uses 0.05.
         random_state : int
@@ -1049,12 +1109,16 @@ class WhittleEstimator(_WhittleFit):
             compiles its own copy of the model, so it pays off when a search takes
             longer than that. Leave it at 1 on a GPU: the workers would compete for
             the device's memory, and a search there is fast already.
-        hessian : bool
-            Whether to compute the Hessian at the estimate. Without it the
-            inverse-Hessian standard errors and ``covariance`` are nan, and nothing
+        uncertainty : {"hessian", "robust", "none"}
+            ``"hessian"`` gives inverse-Hessian standard errors. ``"robust"`` uses
+            a participant sandwich covariance and t intervals with one fewer
+            degree of freedom than participants. This measures roster variation
+            conditional on the shared recording. It cannot capture variation
+            across recordings, and it excludes the bootstrap. ``"none"`` skips the
+            Hessian: the standard errors and ``covariance`` are nan, and nothing
             checks that the estimate is a minimum; the estimate, the bootstrap and
-            the coupling test are the same. Its cost grows with the square of the
-            number of parameters.
+            the coupling test are the same. The Hessian's cost grows with the
+            square of the number of parameters.
         """
         _, jnp, _, _ = runtime()
         from .fitting import initial_points
@@ -1062,23 +1126,20 @@ class WhittleEstimator(_WhittleFit):
         surrogates = _replicates(surrogates, "surrogates")
         _check_coupling(coupling, surrogates)
         bootstrap = _replicates(bootstrap, "bootstrap")
+        hessian, robust = _uncertainty(uncertainty)
+        problem, d = self._ready(data)
         df = None
         if robust:
-            if bootstrap or not hessian:
-                raise ValueError("robust=True requires hessian=True and bootstrap=0")
+            if bootstrap:
+                raise ValueError('uncertainty="robust" requires bootstrap=0')
             df = len({s for s, _ in self.problem.groups}) - 1
             if df < 1:
-                raise ValueError("robust=True requires at least two participants")
+                raise ValueError('uncertainty="robust" requires at least two participants')
         seed = _count(random_state, "random_state")
         if not 0 < alpha < 1:
             raise ValueError("alpha must lie strictly between 0 and 1")
         started = time.perf_counter()
         lik, p = self.likelihood, self.problem
-        if data is None:
-            data, problem, d = self._data, p, lik.data
-        else:
-            problem = self._problem(data)
-            d = lik.data_for(problem)
         x0 = initial_points(problem, 1, seed)[0]
         best, profiles, runs = self._search(lik, d, x0)
         searched = time.perf_counter()
@@ -1468,7 +1529,7 @@ class WhittleEstimator(_WhittleFit):
 def whittle_estimate(
     data,
     *,
-    features,
+    n_factors,
     responses,
     priors,
     noise="diag_ou",
@@ -1480,8 +1541,7 @@ def whittle_estimate(
     alpha=0.05,
     random_state=0,
     n_jobs=1,
-    hessian=True,
-    robust=False,
+    uncertainty="hessian",
     **options,
 ):
     """Estimate shared response timing of the GP model in the frequency domain.
@@ -1489,15 +1549,14 @@ def whittle_estimate(
     A fast alternative to the exact MAP fit of ``BayesianMultimodalSRM`` for
     shared responses on regularly sampled data. See ``WhittleEstimator`` for the
     arguments, ``WhittleEstimator.fit`` for ``coupling``, ``surrogates``, ``bootstrap``,
-    ``alpha``, ``robust`` and ``hessian``, and ``WhittleResult`` for what is returned.
+    ``alpha`` and ``uncertainty``, and ``WhittleResult`` for what is returned.
 
     What it does not provide: absolute lags or widths, intervals with guaranteed
     coverage, reliable widths or standard errors when a block of samples is
     missing, or evidence of no coupling from a test that does not reject.
     """
     estimator = WhittleEstimator(
-        data,
-        features=features,
+        n_factors=n_factors,
         responses=responses,
         priors=priors,
         noise=noise,
@@ -1506,12 +1565,12 @@ def whittle_estimate(
         **options,
     )
     return estimator.fit(
+        data,
         coupling=coupling,
         surrogates=surrogates,
         bootstrap=bootstrap,
         alpha=alpha,
         random_state=random_state,
         n_jobs=n_jobs,
-        hessian=hessian,
-        robust=robust,
+        uncertainty=uncertainty,
     )

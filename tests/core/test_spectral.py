@@ -68,7 +68,7 @@ def simulate(seed, design, *, subjects=8, duration=300.0, factors=2, coupled=Tru
 
 def model(responses, ridge=0.1, factors=2):
     return MultimodalSRM(
-        features=factors,
+        n_factors=factors,
         latent_dt=1.0,
         responses=responses,
         modality_weights={m: 1 / len(responses) for m in responses},

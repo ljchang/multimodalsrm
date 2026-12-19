@@ -19,7 +19,7 @@ def fixture():
 
 
 def test_rank_shared_reproducible_and_monotone():
-    kwargs = dict(features=3, latent_dt=1, latent_pooling="shared", max_iter=15, random_state=4)
+    kwargs = dict(n_factors=3, latent_dt=1, latent_pooling="shared", max_iter=15, random_state=4)
     with pytest.warns(ConvergenceWarning):
         a = MultimodalSRM(**kwargs).fit(fixture())
     with pytest.warns(ConvergenceWarning):
@@ -39,7 +39,7 @@ def test_weights_and_observed_preprocessing():
         MultimodalSRM(latent_dt=1, modality_weights={"a": 1, "b": 1}).fit(fixture())
     with pytest.warns(ConvergenceWarning):
         model = MultimodalSRM(
-            features=2,
+            n_factors=2,
             latent_dt=1,
             max_iter=1,
             random_state=0,
@@ -61,7 +61,7 @@ def test_graph_validation_and_kernel_pooling():
     for pooling in ["shared", "partial", "none"]:
         with pytest.warns(ConvergenceWarning):
             m = MultimodalSRM(
-                features=2,
+                n_factors=2,
                 latent_dt=1,
                 max_iter=1,
                 random_state=0,
@@ -85,7 +85,7 @@ def test_mask_runs_constant_statistics_and_actual_domain():
         }
     }
     with pytest.warns(ConvergenceWarning):
-        m = MultimodalSRM(features=3, latent_dt=1.0, max_iter=1, random_state=0).fit(data)
+        m = MultimodalSRM(n_factors=3, latent_dt=1.0, max_iter=1, random_state=0).fit(data)
     np.testing.assert_allclose(m.preprocessing_["s"]["a"]["mean"], [5, 2])
     assert m.preprocessing_["s"]["a"]["scale"][1] == 1
     assert set(m.training_latents_["s"]) == {"one", "two"}
@@ -97,7 +97,7 @@ def test_native_sparse_solver_matches_objective_stationarity():
     from multimodalsrm.objective import complete_objective, solve_latents
 
     with pytest.warns(ConvergenceWarning):
-        m = MultimodalSRM(features=2, latent_dt=1.0, max_iter=1, random_state=0).fit(fixture())
+        m = MultimodalSRM(n_factors=2, latent_dt=1.0, max_iter=1, random_state=0).fit(fixture())
     z, diagnostics = solve_latents(
         m.observation_blocks_,
         m.run_grids_,
@@ -151,7 +151,7 @@ def test_nonlinear_pooled_kernels_fixed_parameters_and_priors():
         )
         with pytest.warns(ConvergenceWarning):
             model = MultimodalSRM(
-                features=1,
+                n_factors=1,
                 latent_dt=0.5,
                 max_iter=2,
                 kernel_max_iter=4,
@@ -181,7 +181,7 @@ def test_zero_weight_cannot_extend_domain_and_unusable_pair_excluded():
     }
     with pytest.warns(ConvergenceWarning):
         m = MultimodalSRM(
-            features=2,
+            n_factors=2,
             latent_dt=1,
             max_iter=1,
             random_state=0,
@@ -192,7 +192,7 @@ def test_zero_weight_cannot_extend_domain_and_unusable_pair_excluded():
     data["s"]["b"] = TimeSeries([[1.0], [2.0]], [0, 2])
     with pytest.warns(ConvergenceWarning):
         m = MultimodalSRM(
-            features=2,
+            n_factors=2,
             latent_dt=1,
             max_iter=1,
             random_state=0,
@@ -213,7 +213,7 @@ def test_operator_cache_equivalence():
     from multimodalsrm.objective import make_blocks
 
     with pytest.warns(ConvergenceWarning):
-        model = MultimodalSRM(features=1, latent_dt=1, max_iter=1, random_state=0, tol=1e-12).fit(
+        model = MultimodalSRM(n_factors=1, latent_dt=1, max_iter=1, random_state=0, tol=1e-12).fit(
             fixture()
         )
     args = (
@@ -243,7 +243,7 @@ def test_operator_cache_equivalence():
 
 def test_refit_clears_population_trajectory():
     with pytest.warns(ConvergenceWarning):
-        model = MultimodalSRM(features=1, latent_dt=1, max_iter=1, random_state=0, tol=1e-12).fit(
+        model = MultimodalSRM(n_factors=1, latent_dt=1, max_iter=1, random_state=0, tol=1e-12).fit(
             fixture()
         )
     assert hasattr(model, "population_latents_")
@@ -266,7 +266,7 @@ def test_repeated_value_is_a_constant_feature_despite_rounding(value):
         a[:, 0] = value
         b = latent @ rng.normal(size=(2, 5)) + rng.normal(size=(200, 5))
         data[f"s{subject}"] = {"run": {"a": TimeSeries(a, times), "b": TimeSeries(b, times)}}
-    model = MultimodalSRM(features=2, latent_dt=1.0, max_iter=5, random_state=0).fit(data)
+    model = MultimodalSRM(n_factors=2, latent_dt=1.0, max_iter=5, random_state=0).fit(data)
     for subject in data:
         stats = model.preprocessing_[subject]["a"]
         assert_array_equal(stats["constant_features"], [True] + [False] * 5)

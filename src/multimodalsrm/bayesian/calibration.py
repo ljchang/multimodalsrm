@@ -47,7 +47,7 @@ def prepare(group, data):
         if key[0] != subject:
             continue
         count = sum(s.keys.count(key) for s in joint.systems.values())
-        if count < group.features + 1:
+        if count < group.n_factors + 1:
             raise ValueError(
                 "each calibration feature needs at least features + 1 eligible observations"
             )
@@ -68,7 +68,7 @@ class ParticipantCalibration:
         return dict(
             kind="participant_calibration_MAP",
             participant=self.subject_,
-            features=self._group.features,
+            features=self._group.n_factors,
             reference_id=training_reference_id(self._group),
             reference_configuration=copy.deepcopy(self._group.configuration_),
             original_group_meets_gradient_tolerance=self._group.map_diagnostics_[

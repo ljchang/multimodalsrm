@@ -8,7 +8,7 @@ import pytest
 
 from multimodalsrm import TimeSeries
 from multimodalsrm.bayesian import WhittleEstimator, whittle_estimate
-from multimodalsrm.gp_align import GPAlign, evaluate_pairing, gp_align
+from multimodalsrm.gp_align import GPAlign, evaluate_pairing
 
 from .test_bayesian_whittle import gaussian_design, jnp, simulate, spec
 
@@ -18,7 +18,49 @@ def test_separate_api():
         assert "latent" not in inspect.signature(estimator).parameters
     for option in ("coupling", "surrogates", "bootstrap"):
         with pytest.raises(TypeError, match=option):
-            gp_align({}, **{option: 1})
+            GPAlign(**{option: 1})._compile({})
+
+
+def test_named_responses_default_priors_and_result_views():
+    from multimodalsrm import DilatedDoubleGamma, Identity, Response
+    from multimodalsrm.bayesian import BayesianPriors, Prior, hrf_priors
+
+    from .test_bayesian_whittle import modality
+
+    design = dict(
+        eeg=modality(Identity(), 5, 0.3),
+        fmri=modality(DilatedDoubleGamma(lag=0.5), 4, 0.35, dt=2.0),
+    )
+    data = simulate(design, 3, participants=3, duration=160)
+    named = GPAlign(
+        n_factors=2, responses={"eeg": "identity", "fmri": "hrf"}, noise="white"
+    )._compile(data)
+    responses = {"eeg": Response(Identity(), estimate=False), "fmri": Response.hrf()}
+    priors = BayesianPriors(noise=Prior.lognormal(0.0, 1.0), filters=hrf_priors(responses))
+    spelled = GPAlign(n_factors=2, responses=responses, priors=priors, noise="white")._compile(data)
+    assert named.reference == spelled.reference == "eeg"
+    fit, other = named.fit(data), spelled.fit(data)
+    assert fit.objective == other.objective
+    assert np.array_equal(fit.x, other.x)
+
+    assert list(fit.maps) == list(data) and list(fit.maps["s0"]) == ["eeg", "fmri"]
+    assert fit.maps["s1"]["eeg"].shape == (5, 2) and fit.maps["s1"]["fmri"].shape == (4, 2)
+    rows = [i for i, k in enumerate(fit.keys) if k[:2] == ("s1", "fmri")]
+    assert np.array_equal(fit.maps["s1"]["fmri"], fit.loadings[rows])
+    parts = fit.infer_latent()["run"]
+    assert np.array_equal(fit.times["run"], parts["times"])
+    total = parts["shared"] + parts["idiosyncratic"]["s2"]
+    assert np.array_equal(fit.time_courses["run"]["s2"], total)
+    assert fit.time_courses["run"]["s2"].shape == (len(fit.times["run"]), 2)
+    assert fit.screen is None
+    text = fit.summary()
+    assert "3 participants, 2 factors, idiosyncratic" in text and "fmri response peak" in text
+
+    with pytest.raises(ValueError, match='"identity" or "hrf"'):
+        GPAlign(n_factors=2, responses={"eeg": "identity", "fmri": "gamma"})._compile(data)
+    free = {"eeg": "identity", "fmri": spec(gaussian_design())["responses"]["slow"]}
+    with pytest.raises(ValueError, match="priors are required"):
+        GPAlign(n_factors=2, responses=free)._compile(data)
 
 
 def test_require_complete_simultaneous_runs():
@@ -27,24 +69,24 @@ def test_require_complete_simultaneous_runs():
     views = data["s0"]["run"]
     slow = views.pop("slow")
     with pytest.raises(ValueError, match="every modality"):
-        GPAlign(data, **spec(design))
+        GPAlign(**spec(design))._compile(data)
     views["slow"] = TimeSeries(slow.values, slow.times + 100)
     with pytest.raises(ValueError, match="overlap"):
-        GPAlign(data, **spec(design))
+        GPAlign(**spec(design))._compile(data)
     mask = np.ones_like(slow.values, bool)
     mask[5:20] = False
     views["slow"] = TimeSeries(slow.values, slow.times, mask)
     with pytest.raises(ValueError, match="missing"):
-        GPAlign(data, **spec(design))
+        GPAlign(**spec(design))._compile(data)
     keep = np.r_[0:5, 20 : len(slow.times)]
     views["slow"] = TimeSeries(slow.values[keep], slow.times[keep])
     with pytest.raises(ValueError, match="missing"):
-        GPAlign(data, **spec(design)).fit()
+        GPAlign(**spec(design)).fit(data)
     views["slow"] = slow
     del data["s0"]["run"]
     data["s0"]["other"] = views
     with pytest.raises(ValueError, match="same runs"):
-        GPAlign(data, **spec(design))
+        GPAlign(**spec(design))._compile(data)
 
 
 @pytest.mark.parametrize("latent", ["shared", "idiosyncratic", "partial"])
@@ -63,7 +105,9 @@ def test_recovery_and_reporting(latent):
                 step = y.times[1] - y.times[0]
                 shifted = np.roll(y.values, int(24 * (i + 1) / step), axis=0)
                 person["run"][m] = TimeSeries(y.values + 0.35 * shifted, y.times)
-    result = gp_align(data, latent=latent, noise="white", robust=True, **spec(design, 1))
+    result = GPAlign(latent=latent, noise="white", **spec(design, 1)).fit(
+        data, uncertainty="robust"
+    )
     delay = result.peak_delay["slow"]
     assert delay.status == "untested"
     assert abs(delay.value + 1.5) < 0.6
@@ -96,8 +140,8 @@ def test_recovery_and_reporting(latent):
 def test_joint_posterior_and_rotation():
     design = gaussian_design()
     data = simulate(design, 6, participants=3, duration=80)
-    model = GPAlign(data, latent="partial", noise="white", **spec(design))
-    result = model.fit(hessian=False)
+    model = GPAlign(latent="partial", noise="white", **spec(design))._compile(data)
+    result = model.fit(data, uncertainty="none")
     assert np.isnan(result.peak_delay["slow"].se)
     paths = result.infer_latent()["run"]
     # Condition the shared and individual components together in observation
@@ -150,8 +194,8 @@ def test_joint_posterior_and_rotation():
 def test_reversal_screen_recovers_a_wrong_orientation():
     design = gaussian_design(dt=2.0)
     data = simulate(design, 15, participants=6, factors=1)
-    model = GPAlign(data, latent="shared", noise="white", **spec(design, 1))
-    fit = model.fit(hessian=False)
+    model = GPAlign(latent="shared", noise="white", **spec(design, 1))._compile(data)
+    fit = model.fit(data, uncertainty="none")
     p, lik = model.problem, model.likelihood
     # Start the sign check at a deliberately reversed endpoint.
     x = fit.x.copy()
@@ -230,8 +274,10 @@ def test_conditional_hrf_on_simultaneous_recordings():
     }
     responses = dict(a=Response(Identity(), estimate=False), b=Response.hrf())
     priors = BayesianPriors(noise=Prior.lognormal(0.0, 1.0), filters=hrf_priors(responses))
-    model = GPAlign(data, features=1, responses=responses, priors=priors, latent="idiosyncratic")
-    result = model.fit_conditional()
+    model = GPAlign(
+        n_factors=1, responses=responses, priors=priors, latent="idiosyncratic"
+    )._compile(data)
+    result = model.fit_conditional(data)
     assert result.peak_delay.status == "untested"
     assert result.peak_delay.value == peak_delay(result.kernel)
     assert abs(result.peak_delay.value - peak_delay(truth)) < 0.5
@@ -246,19 +292,19 @@ def test_conditional_hrf_on_simultaneous_recordings():
             Q = np.linalg.qr(rng.normal(size=(p, p)))[0]
             views[name] = TimeSeries(2 * series.values @ Q, series.times)
         rotated[s] = {"run": views}
-    other = model.fit_conditional(rotated, robust=True)
+    other = model.fit_conditional(rotated, uncertainty="robust")
     assert other.peak_delay.value == pytest.approx(result.peak_delay.value)
     assert other.peak_delay.df == 5
     assert 0 < other.peak_delay.se < 1
     assert other.loading_weight == pytest.approx(result.loading_weight)
     series = rotated["1"]["run"]["a"]
     rotated["1"]["run"]["a"] = TimeSeries(series.values, series.times + 0.01)
-    with pytest.raises(ValueError, match="matching participant clocks"):
+    with pytest.raises(ValueError, match="regular grids"):
         model.fit_conditional(rotated)
     with pytest.raises(ValueError, match="idiosyncratic factor"):
-        GPAlign(
-            data, features=1, responses=responses, priors=priors, latent="shared"
-        ).fit_conditional()
+        GPAlign(n_factors=1, responses=responses, priors=priors, latent="shared").fit_conditional(
+            data
+        )
 
     # Concentrate all target energy far above the response passband.
     high = {}
@@ -361,8 +407,7 @@ def test_wide_scan_and_joint_endpoint_selection():
 
     data = _paired_data(0)
     model = GPAlign(
-        data,
-        features=1,
+        n_factors=1,
         noise="white",
         reference="A",
         latent="partial",
@@ -375,27 +420,23 @@ def test_wide_scan_and_joint_endpoint_selection():
             loading_sd=1.0,
             filters={"B": {"lag": Prior.normal(0.0, 8.0), "width": Prior.lognormal(0.0, 0.8)}},
         ),
-    )
-    paired = model.fit(pairing=True, hessian=False)
-    assert paired.pairing["B"].p == 1 / 720
+    )._compile(data)
+    paired = model.fit(data, uncertainty="none")
+    assert model.test_pairing(data)["B"].p == 1 / 720
     template = Gaussian(lag=10, width=1.25)
     designs = {s: {"run-01": {"B": np.arange(128)[:, None]}} for s in data}
-    checked = model.fit(
-        pairing=True, hessian=False, pairing_templates={"B": template}, pairing_designs=designs
-    )
-    assert checked.objective == paired.objective
-    assert checked.pairing["B"] == evaluate_pairing(
-        data, "A", "B", template=template, designs=designs
-    )
-    with pytest.raises(ValueError, match="pairing=True"):
-        model.fit(pairing_designs=designs)
+    checked = model.test_pairing(data, templates={"B": template}, designs=designs)
+    assert checked["B"] == evaluate_pairing(data, "A", "B", template=template, designs=designs)
     with pytest.raises(ValueError, match="per estimated target"):
-        model.fit(pairing=True, pairing_templates={})
+        model.test_pairing(data, templates={})
+    with pytest.raises(TypeError, match="pairing"):
+        model.fit(data, pairing=True)
     assert paired.peak_delay["B"].status == "untested"
     assert paired.idiosyncratic_fraction == 1
     assert paired.search["objectives"]["idiosyncratic_start"] > paired.objective + 100
-    shared = model.fit(_paired_data(1, shared=True), pairing=True, robust=True)
-    assert shared.pairing["B"].p > 0.05
+    together = _paired_data(1, shared=True)
+    shared = model.fit(together, uncertainty="robust")
+    assert model.test_pairing(together)["B"].p > 0.05
     assert shared.peak_delay["B"].status == "untested"
     assert shared.idiosyncratic_fraction == 0
     assert shared.search["objectives"]["shared_start"] > shared.objective + 100
@@ -480,7 +521,7 @@ def test_template_pairing_large_roster():
 def test_default_posthoc_synchrony_and_independent_rotations():
     design = gaussian_design(dt=2.0)
     data = simulate(design, 32, participants=4, duration=128)
-    fit = gp_align(data, noise="white", hessian=False, **spec(design))
+    fit = GPAlign(noise="white", **spec(design)).fit(data, uncertainty="none")
     assert fit.latent == "idiosyncratic"
     assert fit.idiosyncratic_fraction == 1
     assert fit.spectrum["family"] == "single"
@@ -532,8 +573,8 @@ def test_two_matern_covariance_fit_and_reconstruction():
     design = gaussian_design(dt=2.0)
     data = simulate(design, 64, participants=3, factors=1, duration=96)
     options = spec(design, 1)
-    model = GPAlign(data, noise="white", spectrum="two_matern", **options)
-    fit = model.fit(data, robust=True)
+    model = GPAlign(noise="white", spectrum="two_matern", **options)._compile(data)
+    fit = model.fit(data, uncertainty="robust")
     lengths, weights = fit.spectrum["lengths"], fit.spectrum["variances"]
     assert lengths[0] < 3 < lengths[1]
     assert sum(weights) == pytest.approx(1.0)
@@ -552,16 +593,16 @@ def test_two_matern_covariance_fit_and_reconstruction():
     assert np.isfinite(fit.report()["synchrony"]["total_shared"])
     assert np.isfinite(runs["run"][0]).all()
     with pytest.raises(ValueError, match="idiosyncratic"):
-        GPAlign(data, latent="partial", spectrum="two_matern", **options)
+        GPAlign(latent="partial", spectrum="two_matern", **options)._compile(data)
     with pytest.raises(ValueError, match="spectrum"):
-        GPAlign(data, spectrum="other", **options)
+        GPAlign(spectrum="other", **options)._compile(data)
     from multimodalsrm.bayesian import Prior
 
     learned = dict(options, length_scale=Prior.uniform(3.0, 5.0))
     with pytest.raises(ValueError, match="fixed length_scale"):
-        GPAlign(data, spectrum="two_matern", **learned)
+        GPAlign(spectrum="two_matern", **learned)._compile(data)
     with pytest.raises(ValueError, match="single"):
-        model.fit_conditional()
+        model.fit_conditional(data)
 
 
 def test_pooling_integrates_spreads_and_recovers_exact_pooling():
@@ -593,8 +634,8 @@ def test_hierarchical_native_surface_and_reconstruction():
     r = options["responses"]["slow"]
     options["responses"]["slow"] = replace(r, bounds=dict(width=(1.0, 3.0), lag=(-3.0, 1.0)))
     options.update(noise="white", response_delay="partial")
-    model = GPAlign(data, **options)
-    fit = model.fit(robust=True)
+    model = GPAlign(**options)._compile(data)
+    fit = model.fit(data, uncertainty="robust")
     assert set(fit.individual_peak_delay) == set(data)
     assert fit.peak_delay["slow"].df == 4
     assert np.isfinite(fit.peak_delay["slow"].se)
@@ -626,11 +667,11 @@ def test_hierarchical_native_surface_and_reconstruction():
         np.testing.assert_allclose(runs["run"][2][:, :, j], f[:, :, j], atol=1e-10)
     assert np.isfinite(fit.report()["synchrony"]["total_shared"])
     with pytest.raises(ValueError, match="response_delay"):
-        model.fit_conditional()
+        model.fit_conditional(data)
     with pytest.raises(ValueError, match="idiosyncratic"):
-        GPAlign(data, latent="partial", **options)
+        GPAlign(latent="partial", **options)._compile(data)
     with pytest.raises(ValueError, match="response_delay"):
-        GPAlign(data, **dict(options, response_delay="idiosyncratic"))
+        GPAlign(**dict(options, response_delay="idiosyncratic"))._compile(data)
 
 
 @pytest.mark.parametrize("rank", [0, 1, 2])
@@ -654,8 +695,8 @@ def test_phase_selection_with_larger_private_directions(rank):
             y = y @ np.linalg.qr(rng.normal(size=(4, 4)))[0]
             views[name] = TimeSeries(y, np.arange(256))
         data[str(i)] = views
-    model = GPAlign(data, **spec(design, 1))
-    result = model.select_rank()
+    model = GPAlign(**spec(design, 1))._compile(data)
+    result = model.select_rank(data)
     assert result.rank == rank
     if rank:
         assert result.directions[rank] == (1, 1)
@@ -665,7 +706,7 @@ def test_phase_selection_with_larger_private_directions(rank):
     for k in result.scores:
         assert other.scores[k] == pytest.approx(result.scores[k], abs=1e-9)
     with pytest.raises(ValueError, match="idiosyncratic"):
-        GPAlign(data, latent="shared", **spec(design, 1)).select_rank()
+        GPAlign(latent="shared", **spec(design, 1)).select_rank(data)
 
 
 def test_personal_hrfs_with_two_timescales():
@@ -688,15 +729,14 @@ def test_personal_hrfs_with_two_timescales():
         b=Response.hrf(bounds={"lag": (-1, 1), "peak_scale": (0.7, 1.3)}),
     )
     priors = BayesianPriors(noise=Prior.lognormal(0.0, 1.0), filters=hrf_priors(responses))
-    fit = gp_align(
-        data,
-        features=1,
+    fit = GPAlign(
+        n_factors=1,
         responses=responses,
         priors=priors,
         spectrum="two_matern",
         response_delay="partial",
         noise="white",
-    )
+    ).fit(data)
     assert np.isfinite(fit.peak_delay["b"].se)
     assert fit.peak_delay["b"].value == peak_delay(fit.kernels["b"])
     for person in data:
@@ -721,7 +761,7 @@ def test_one_rotating_direction_can_explain_a_pair_of_pcs():
                 pair = np.roll(gaussian_filter1d(pair, 1.65, axis=0), 2, axis=0)
             views[m] = TimeSeries(pair @ np.linalg.qr(rng.normal(size=(2, 2)))[0], np.arange(320))
         data[str(i)] = views
-    result = GPAlign(data, **spec(design, 1)).select_rank()
+    result = GPAlign(**spec(design, 1)).select_rank(data)
     assert result.rank == 1
     assert sum(result.scores["rotated"].values()) > sum(result.scores[2].values())
 
@@ -750,13 +790,12 @@ def _spatial_data(seed, *, coupled=True):
 def test_spatial_maps_reuse_and_empty_rank():
     data = _spatial_data(8)
     model = GPAlign(
-        data,
         **spec(gaussian_design(dt=2.0)),
         noise="white",
         private={"slow": 1},
         cross_modal_coupling="within_subject",
-    )
-    result = model.fit(hessian=False)
+    )._compile(data)
+    result = model.fit(data, uncertainty="none")
     assert result.common_rank == 1
     assert abs(result.peak_delay["slow"].value) < 0.5
     report = result.report()
@@ -772,7 +811,7 @@ def test_spatial_maps_reuse_and_empty_rank():
         np.testing.assert_allclose(private.T @ result.loadings[rows], 0, atol=1e-10)
         np.testing.assert_array_equal(result.loadings[rows, 1], 0)
     # Reusing the estimator must recompute the maps on the new data.
-    null = model.fit(_spatial_data(28, coupled=False), hessian=False)
+    null = model.fit(_spatial_data(28, coupled=False), uncertainty="none")
     assert null.common_rank == 0
     np.testing.assert_array_equal(null.loadings, 0)
     assert null.peak_delay["slow"].status == "no common direction"
@@ -784,7 +823,7 @@ def test_private_likelihood_matches_unrestricted_noise_on_orthogonal_maps():
     from multimodalsrm.bayesian.whittle_likelihood import CoherentWhittle
 
     data = _spatial_data(9)
-    model = GPAlign(data, **spec(gaussian_design(dt=2.0)), private={"slow": 1, "fast": 1})
+    model = GPAlign(**spec(gaussian_design(dt=2.0)), private={"slow": 1, "fast": 1})._compile(data)
     lik = model.likelihood
     d, _, _ = lik.spatial_data(data, lik.data)
     row = d["run"]
@@ -809,15 +848,15 @@ def test_spatial_options():
     opt = spec(gaussian_design(dt=2.0))
     for private in ({"other": 1}, {"fast": 0}, {"slow": True}, {"slow": 1.5}):
         with pytest.raises(ValueError, match="positive integer"):
-            GPAlign(data, private=private, **opt)
+            GPAlign(private=private, **opt)._compile(data)
     for option, message in (
         (dict(noise="lowrank_ou"), "diag_ou"),
         (dict(latent="partial"), "idiosyncratic"),
     ):
         with pytest.raises(ValueError, match=message):
-            GPAlign(data, private={"fast": 1}, **option, **opt)
+            GPAlign(private={"fast": 1}, **option, **opt)._compile(data)
     with pytest.raises(ValueError, match="feature count"):
-        GPAlign(data, private={"slow": 3}, **opt).fit()
+        GPAlign(private={"slow": 3}, **opt).fit(data)
 
 
 def test_individual_block_covariance_matches_dense_solve():
@@ -825,8 +864,8 @@ def test_individual_block_covariance_matches_dense_solve():
 
     design = gaussian_design(dt=2.0)
     data = simulate(design, 36, participants=3, duration=80)
-    model = GPAlign(data, noise="white", **spec(design))
-    fit = model.fit(robust=True)
+    model = GPAlign(noise="white", **spec(design))._compile(data)
+    fit = model.fit(data, uncertainty="robust")
     assert fit.hessian["method"] == "participant blocks"
     d = model.likelihood.data
     dense, _ = _WhittleFit._covariance(model, fit.x, d, robust=True)
@@ -860,9 +899,9 @@ def test_pooled_cross_modal_recovers_buried_pair_and_refuses_independence():
     data = _buried_pair(4)
     options = spec(gaussian_design(dt=2.0))
     model = GPAlign(
-        data, **options, noise="white", private={"slow": 2}, cross_modal_coupling="across_subject"
-    )
-    result = model.fit(hessian=False)
+        **options, noise="white", private={"slow": 2}, cross_modal_coupling="across_subject"
+    )._compile(data)
+    result = model.fit(data, uncertainty="none")
     report = result.report()
     assert report["common_rank"] == 1
     screen = report["spatial_screen"]
@@ -883,7 +922,7 @@ def test_pooled_cross_modal_recovers_buried_pair_and_refuses_independence():
                 private = result.private_loadings[person, view]
                 np.testing.assert_allclose(private.T @ w, 0, atol=1e-10)
 
-    null = model.fit(_buried_pair(4, independent=True), hessian=False)
+    null = model.fit(_buried_pair(4, independent=True), uncertainty="none")
     assert null.report()["spatial_screen"]["p_value"] > 0.01
     assert null.common_rank == 0
     assert "fitted" not in null.report()["spatial_screen"]
@@ -924,8 +963,8 @@ def test_shared_drive_on_pooled_lines():
             z = np.mean(list(latent["idiosyncratic"].values()), 0)[:, 0]
         return abs(np.corrcoef(np.interp(np.arange(128), latent["times"], z), common)[0, 1])
 
-    fit = GPAlign(data, **options, latent="shared", cross_modal_coupling="across_subject").fit(
-        hessian=False
+    fit = GPAlign(**options, latent="shared", cross_modal_coupling="across_subject").fit(
+        data, uncertainty="none"
     )
     assert fit.latent == "shared" and fit.common_rank == 1
     assert fit.peak_delay["slow"].status == "untested"
@@ -943,9 +982,9 @@ def test_shared_drive_on_pooled_lines():
     # stronger unrelated directions. Averaged personal drives are noisier.
     assert track(fit) > 0.95
     assert track(
-        GPAlign(data, **options, cross_modal_coupling="across_subject").fit(hessian=False)
+        GPAlign(**options, cross_modal_coupling="across_subject").fit(data, uncertainty="none")
     ) < track(fit)
-    assert track(GPAlign(data, **options, latent="shared").fit(hessian=False)) < 0.5
+    assert track(GPAlign(**options, latent="shared").fit(data, uncertainty="none")) < 0.5
 
     for unsupported in (
         dict(latent="shared", cross_modal_coupling="within_subject"),
@@ -953,14 +992,14 @@ def test_shared_drive_on_pooled_lines():
         dict(latent="partial", cross_modal_coupling="across_subject"),
     ):
         with pytest.raises(ValueError, match="except"):
-            GPAlign(data, **options, **unsupported)
+            GPAlign(**options, **unsupported)._compile(data)
 
 
 def test_pooled_maps_ignore_time_origin_across_people():
     from multimodalsrm._spatial_factors import _directions, _pooled_directions
 
     data = _buried_pair(4)
-    model = GPAlign(data, **spec(gaussian_design(dt=2.0)))
+    model = GPAlign(**spec(gaussian_design(dt=2.0)))._compile(data)
     args = (model.problem, {}, 2, {"fast": 1, "slow": 1})
     assert _directions(data, *args)[2] == 0
     original, _, first = _pooled_directions(data, *args)
@@ -986,15 +1025,13 @@ def test_pooled_requires_matching_features_and_enough_people():
     options = spec(gaussian_design(dt=2.0))
     for dropped in ("yes", True, "pooled", "anchored", "operator"):
         with pytest.raises(ValueError, match="cross_modal_coupling"):
-            GPAlign(data, **options, cross_modal_coupling=dropped)
+            GPAlign(**options, cross_modal_coupling=dropped)._compile(data)
     with pytest.raises(ValueError, match="eight participants"):
-        GPAlign(
-            dict(list(data.items())[:7]), **options, cross_modal_coupling="across_subject"
-        ).fit()
+        GPAlign(**options, cross_modal_coupling="across_subject").fit(dict(list(data.items())[:7]))
     x = data["1"]["run"]["fast"]
     data["1"]["run"]["fast"] = TimeSeries(x.values[:, :-1], x.times)
     with pytest.raises(ValueError, match="matching feature counts"):
-        GPAlign(data, **options, cross_modal_coupling="across_subject").fit()
+        GPAlign(**options, cross_modal_coupling="across_subject").fit(data)
 
 
 def test_pooled_screen_uses_all_directions_and_predicts_from_other_people():
@@ -1017,18 +1054,19 @@ def test_pooled_fit_warns_if_final_kernel_loses_the_pair(monkeypatch):
     from multimodalsrm import Gaussian
 
     model = GPAlign(
-        _buried_pair(4),
         **spec(gaussian_design(dt=2.0)),
         noise="white",
         cross_modal_coupling="across_subject",
     )
+    data = _buried_pair(4)
+    model._compile(data)
     # Force an incompatible endpoint. The screen and optimizer still use
     # the original data and starting response.
     kernel = model._kernel
     monkeypatch.setattr(
         model, "_kernel", lambda m, x: Gaussian(1, 10) if m == "slow" else kernel(m, x)
     )
-    fit = model.fit(hessian=False)
+    fit = model.fit(data, uncertainty="none")
     screen = fit.report()["spatial_screen"]
     assert screen["rank"] == fit.common_rank == 1
     assert screen["fitted"]["rank"] == 0
@@ -1075,8 +1113,8 @@ def test_pooled_fit_keeps_three_unequal_pairs():
             person["run"][m] = TimeSeries(values, ts.times)
 
     options = spec(gaussian_design(dt=2.0), factors=3)
-    fit = GPAlign(data, **options, noise="white", cross_modal_coupling="across_subject").fit(
-        hessian=False
+    fit = GPAlign(**options, noise="white", cross_modal_coupling="across_subject").fit(
+        data, uncertainty="none"
     )
     screen = fit.report()["spatial_screen"]
     assert screen["extra_threshold"] < screen["singular_values"][2] < screen["threshold"]
@@ -1157,8 +1195,8 @@ def test_pooled_connectivity_in_native_coordinates():
     options = dict(
         **spec(gaussian_design(), 1), noise="white", cross_modal_coupling="across_subject"
     )
-    model = GPAlign(data, **options, within_modality_alignment=align, private={"slow": 1})
-    fit = model.fit(hessian=False)
+    model = GPAlign(**options, within_modality_alignment=align, private={"slow": 1})._compile(data)
+    fit = model.fit(data, uncertainty="none")
     report = fit.report()
     assert fit.common_rank == 1
     info = report["alignment"]
@@ -1180,9 +1218,9 @@ def test_pooled_connectivity_in_native_coordinates():
         np.testing.assert_allclose(w @ fit.private_loadings[person, "slow"], 0, atol=1e-10)
         np.testing.assert_allclose(fit.x[: len(fit.keys)][rows], w)
     # Run the original pipeline on explicitly transformed data.
-    baseline = GPAlign(data, **options, private={"slow": 1})
-    assert baseline.fit(hessian=False).common_rank == 0
-    manual = baseline.fit(registered, hessian=False)
+    baseline = GPAlign(**options, private={"slow": 1})._compile(data)
+    assert baseline.fit(data, uncertainty="none").common_rank == 0
+    manual = baseline.fit(registered, uncertainty="none")
     assert fit.objective == pytest.approx(manual.objective, rel=1e-7)
     a = fit.infer_latent()["run"]["idiosyncratic"]
     b = manual.infer_latent()["run"]["idiosyncratic"]
@@ -1202,7 +1240,7 @@ def test_pooled_connectivity_in_native_coordinates():
         spec_fast = np.fft.rfft(ts.values, axis=0)
         spec_fast[1:-1] *= np.exp(2j * np.pi * rng.random((len(spec_fast) - 2, 1)))
         runs["run"]["fast"] = TimeSeries(np.fft.irfft(spec_fast, axis=0), ts.times)
-    null = model.fit(data, hessian=False)
+    null = model.fit(data, uncertainty="none")
     assert null.common_rank == 0
     assert null.report()["alignment"] == info
     for person in data:
@@ -1215,8 +1253,8 @@ def test_alignment_off_is_the_original_pooled_fit():
         **spec(gaussian_design(dt=2.0)), noise="white", cross_modal_coupling="across_subject"
     )
     data = _buried_pair(4)
-    default = gp_align(data, **options, hessian=False)
-    explicit = gp_align(data, **options, within_modality_alignment=None, hessian=False)
+    default = GPAlign(**options).fit(data, uncertainty="none")
+    explicit = GPAlign(**options, within_modality_alignment=None).fit(data, uncertainty="none")
     assert default.common_rank == explicit.common_rank == 1
     assert default.alignment is explicit.alignment is None
     assert "alignment" not in default.report()
@@ -1233,7 +1271,9 @@ def test_parcel_options_and_shared_labels():
     align = {"slow": labels}
     for mode in ("none", "within_subject"):
         with pytest.raises(ValueError, match="across_subject"):
-            GPAlign(data, **options, within_modality_alignment=align, cross_modal_coupling=mode)
+            GPAlign(**options, within_modality_alignment=align, cross_modal_coupling=mode)._compile(
+                data
+            )
     different = dict.fromkeys(data, labels)
     different["1"] = np.repeat(["x", "y", "z"], [1, 3, 8])
     for change, message in [
@@ -1245,11 +1285,10 @@ def test_parcel_options_and_shared_labels():
     ]:
         with pytest.raises(ValueError, match=message):
             GPAlign(
-                data,
                 **options,
                 within_modality_alignment=change,
                 cross_modal_coupling="across_subject",
-            )
+            )._compile(data)
     result = fit_alignment(data, *parcel_indices(data, align))
     reorder = dict(reversed(data.items()))
     other = fit_alignment(reorder, *parcel_indices(reorder, align))

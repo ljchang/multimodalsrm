@@ -95,7 +95,7 @@ def test_r_fit_learns_bateman_without_finite_difference_fallback(monkeypatch):
         for s in ("a", "b")
     }
     model = MultimodalSRM(
-        features=1,
+        n_factors=1,
         latent_dt=1.0,
         responses={
             "ref": Response(Identity(), estimate=False),

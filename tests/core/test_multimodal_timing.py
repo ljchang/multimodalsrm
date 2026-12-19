@@ -106,7 +106,7 @@ def test_multirun_fit_has_one_lag_per_subject_and_modality():
         for subject, offset in (("s1", -0.25), ("s2", 0.25))
     }
     model = MultimodalSRM(
-        features=1,
+        n_factors=1,
         latent_dt=1.0,
         max_iter=2,
         kernel_max_iter=8,

@@ -50,7 +50,7 @@ def _instantaneous(model, system, times):
     training = model.training_fit_
     config = training["configuration"]
     parameters = dict(zip(model.problem_.names, training["map_parameters"]))
-    k = model.features
+    k = model.n_factors
     rotation = np.asarray(config["factor_orientation"]["rotation"]) if k > 1 else np.eye(1)
     weights = (
         np.array(

@@ -43,7 +43,7 @@ def fit(lag_bounds, width_bounds=(0.2, 2.0), **settings):
         ),
     }
     options = dict(
-        features=1,
+        n_factors=1,
         latent_dt=0.5,
         responses=responses,
         latent_timescale=1.0,

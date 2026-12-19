@@ -34,7 +34,7 @@ def setup(features=1):
         for s, w in (("b", -0.4), ("a", 0.7))
     }
     model = b.BayesianMultimodalSRM(
-        features=features,
+        n_factors=features,
         priors=priors,
         responses=responses,
         inference="map",

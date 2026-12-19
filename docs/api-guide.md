@@ -10,7 +10,7 @@ Start here when you know what you want to estimate but are unsure which argument
 | Question | Setting | Meaning |
 | --- | --- | --- |
 | How is the common response represented? | `MultimodalSRM` or `BayesianMultimodalSRM` | A regularized latent grid, or a continuous latent GP |
-| How many common factors? | `features=K` | Dimension of the shared response, not an inferred count of biological processes |
+| How many common factors? | `n_factors=K` | Dimension of the shared response, not an inferred count of biological processes |
 | What makes the latent response smooth? | R: `latent_timescale`; GP: `length_scale` | The correlation time of a derivative penalty, or the Matérn-3/2 prior timescale |
 | How does a modality respond to that signal? | `responses={name: Response(...)}` | Identity, Gaussian, Gamma, DoubleGamma, DilatedDoubleGamma, BatemanSCR, or a fixed sampled curve where supported |
 | Which response parameters are learned? | `estimate`, `fixed`, `bounds` | Learn unfixed parameters within their bounds, or fix the entire response |
@@ -46,7 +46,7 @@ Import `MultimodalSRM` from `multimodalsrm`. `latent_dt` is required. The estima
 
 | Arguments (defaults) | Choice and interpretation |
 | --- | --- |
-| `features=10`, `latent_dt` required | Positive factor count and positive grid spacing in timestamp units. A finer grid increases resolution and cost; it is not a response width. |
+| `n_factors=10`, `latent_dt` required | Positive factor count and positive grid spacing in timestamp units. A finer grid increases resolution and cost; it is not a response width. |
 | `responses=None` | Defaults to fixed Identity for every observed modality. Otherwise supply a `Response` for every observed modality. |
 | `latent_pooling="shared"` | One identical latent response per run for all participants. `"population"` softly couples participant trajectories to their population mean; `"neighborhood"` softly couples them using a supplied affinity; `"components"` imposes exact sharing within connected components. |
 | `latent_strength=1.0` | Coupling penalty for soft pooling. Does not relax exact equality under `"shared"`. Pass a symmetric nonnegative named graph to `fit(..., affinity=...)` for neighborhood/components. |
@@ -129,7 +129,7 @@ filters = hrf_priors(responses)
 priors = BayesianPriors(noise=Prior.lognormal(0.0, 1.0), filters=filters)
 fit = whittle_estimate(
     data,
-    features=1,
+    n_factors=1,
     responses=responses,
     priors=priors,
     reference="eeg",
@@ -319,7 +319,7 @@ from multimodalsrm.bayesian import whittle_estimate
 
 result = whittle_estimate(
     data,
-    features=2,
+    n_factors=2,
     responses=responses,
     priors=priors,
     noise="diag_ou",
@@ -338,8 +338,8 @@ result.kernels["rating"]
 | `coupling="blocks"` | Request [evidence for each fitted peak delay](#evidence-for-a-fitted-delay). The default is `None`. |
 | `surrogates` | Number of phase-randomized surrogates per modality for the legacy test. Zero skips it. At least 19 are needed to reach `p = 0.05`. Every surrogate repeats the whole search. |
 | `bootstrap` | Number of parametric-bootstrap replicates for standard errors; 0 skips them. |
-| `robust=True` | Replace the response covariance and standard errors by participant-clustered estimates. `Timing.interval(0.95)` uses Student t with `result.participant_df` degrees of freedom (participants minus one). Requires at least two participants, `hessian=True` and `bootstrap=0`. Errors are unavailable if the Hessian drops any direction. |
-| `hessian=True` | Whether to compute the Hessian at the estimate. `False` leaves the inverse-Hessian standard errors and `covariance` as nan and skips the check that the estimate is a minimum; the estimate, the bootstrap and the coupling test are unchanged. On the recordings below the Hessian was 27 s of a 100 s fit. |
+| `uncertainty="robust"` | Replace the response covariance and standard errors by participant-clustered estimates. `Timing.interval(0.95)` uses Student t with `result.participant_df` degrees of freedom (participants minus one). Requires at least two participants and `bootstrap=0`. Errors are unavailable if the Hessian drops any direction. |
+| `uncertainty="none"` | Skip the Hessian at the estimate (the default, `"hessian"`, computes it). This leaves the inverse-Hessian standard errors and `covariance` as nan and skips the check that the estimate is a minimum; the estimate, the bootstrap and the coupling test are unchanged. On the recordings below the Hessian was 27 s of a 100 s fit. |
 | `covariance`, `hessian` | After adjusting for factor rotations, the estimator solves for just the free response columns of the inverse Hessian when a shifted Cholesky factorization puts all eigenvalues safely above the cutoff. The solve uses the unshifted matrix. Otherwise an eigendecomposition discards eigenvalues at or below `1e-9` times the largest. `hessian["dropped"]` counts discarded directions and `hessian["negative"]` counts strictly negative eigenvalues. Any negative eigenvalue makes the Hessian standard errors undefined. |
 | `n_jobs=1` | Worker processes for the surrogate searches and bootstrap refits, which are independent of one another; `-1` uses every core. Results do not depend on it. Each worker builds and compiles its own copy of the model, so it pays off when one search takes longer than a few seconds. Leave it at 1 on a GPU. |
 | `peak_delay`, `relative_width` | A `Timing` per estimated modality. The peak delay is relative to `reference`; the relative width is the signed root of the difference of squared widths. Only these relative quantities are identified. |
@@ -347,10 +347,10 @@ result.kernels["rating"]
 | `at_bounds`, `nonfinite`, `notes` | Parameters resting on a bound, rejected non-finite objective evaluations, and conditions that limit the estimate. |
 | `search` | `stop` records why the optimizer stopped. It is `"converged"` (gradient or objective decrease tolerance), `"budget"` (iterations ran out), `"line search"` (no acceptable step) or `"non-finite"`. `settled` requires a usable endpoint with `gradient`, the largest absolute gradient entry in unconstrained coordinates, at most `max(0.001, 1e-6 * abs(objective))`. With one factor the sign anchor must also be away from zero. A small objective decrease alone can give `"converged"` with `settled=False`. `unsettled` counts scans and releases that did not settle, including discarded attempts. |
 | `coupling` (legacy) | An unsettled main estimate or a finite but unsettled coupling search on the observed data gives a note and `"not converged"` timing. The latter still has a p-value. A failed main search has no standard errors, and a failed coupling search on the data has `p = nan`. The coupling test's `unsettled` count includes the observed data and usable surrogates. An unsettled surrogate alone does not veto timing. |
-| `WhittleEstimator(data, ...).fit(other)` | Compiles once for datasets with identical participants, features and sample times. `exact_map(result)` continues to the exact MAP from the estimate. |
+| `WhittleEstimator(...).fit(data)` | Describes the model once and fits any number of datasets. The model compiles on the first fit and is reused for datasets with identical participants, features and sample times; another layout compiles again. `exact_map(result)` continues to the exact MAP from the estimate. |
 | `WhittleEstimator.infer_latent(result, ...)` | The latent time courses at the estimate, which `fit` does not return because the likelihood integrates the latent out. `participants="all"` (default) gives the group latent, `"each"` one latent per participant conditioned on that participant's data alone, and a list of names conditions on that subset; all are in the same latent space. `modalities=` restricts what is conditioned on. `times=` evaluates anywhere inside a run; the default is each run's grid at its finest sampling interval, and a finer grid interpolates without adding information. `shrink=False` drops the prior and returns the noise-weighted projection of the data through the loadings, the analogue of a shared response model's `W.T @ X`; it is unstable where the selected data barely constrain a factor. The group latent is not the mean of the per-participant ones, which are each shrunk by the prior on their own. Values are conditional on the fitted parameters, `std` is one value per factor, and a run is treated as periodic, so its first and last few length scales also carry information from its other end. |
 
-**Which interval to report.** By default, `result.peak_delay["rating"].interval(0.95)` gives a model-based normal interval. Use `robust=True` to ask how sensitive the estimate is to which participants were sampled. The fit measures the influence of each participant across all modalities and runs without refitting. This interval conditions on the recording. It cannot capture variation shared by everybody, such as a different stimulus or a common artefact. Both intervals can miss badly with weak coupling or a misspecified response. Neither corrects for selecting fits that pass the coupling test.
+**Which interval to report.** By default, `result.peak_delay["rating"].interval(0.95)` gives a model-based normal interval. Use `uncertainty="robust"` to ask how sensitive the estimate is to which participants were sampled. The fit measures the influence of each participant across all modalities and runs without refitting. This interval conditions on the recording. It cannot capture variation shared by everybody, such as a different stimulus or a common artefact. Both intervals can miss badly with weak coupling or a misspecified response. Neither corrects for selecting fits that pass the coupling test.
 
 **Slow sampling.** When even the fastest sampling interval exceeds half the GP length scale, the likelihood uses a finer internal grid. For an estimated length scale this rule uses the lower prior bound. Different frequencies of the latent can look identical at the observed times but be filtered differently. Resolving those frequencies improves the model for relative timing. It costs more as the sampling interval grows relative to the length scale. The default output times stay the same. With `shrink=False`, several frequencies can be indistinguishable and the projection underdetermined. A finer output grid alone cannot recover those frequencies.
 
@@ -426,17 +426,30 @@ interface are experimental.
 ```python
 from multimodalsrm.gp_align import GPAlign
 
-model = GPAlign(data, features=2, responses=responses, priors=priors)
-fit = model.fit(robust=True)
+model = GPAlign(n_factors=2, responses={"eeg": "identity", "fmri": "hrf"})
+fit = model.fit(data, uncertainty="robust")
+print(fit.summary())
+maps = fit.maps["sub-01"]["fmri"]  # features by factors
+latent = fit.time_courses["run-01"]["sub-01"]  # times by factors
+times = fit.times["run-01"]
 timing = fit.peak_delay["fmri"]
 interval = timing.interval(0.95)
 report = fit.report(bands={"slow": (0, 0.05), "faster": (0.05, 0.15)})
-paths = fit.infer_latent()
 ```
 
-The one-call function `gp_align(data, ..., robust=True)` does the same
-fit. To reuse the compiled model with the same participants, feature
-layout and clocks, call `model.fit(other_data)`. Use the Whittle input,
+`"identity"` is a fixed response with no delay and `"hrf"` is
+`Response.hrf()`. Pass `Response` objects for anything else. Without
+`priors`, the noise variance gets a lognormal(0, 1) prior and a free
+haemodynamic response gets `hrf_priors`. Any other free response needs
+explicit priors. The reference is the first fixed modality unless you
+name one. `fit.screen` holds the outcome of the cross-modal screen when
+maps are coupled, and `fit.infer_latent()` separates the shared and
+idiosyncratic parts of the time courses.
+
+The constructor describes the model and `fit(data)` takes the
+recordings, as in scikit-learn. The model compiles on the first fit and
+is reused for later data with the same participants, feature layout
+and clocks; a different layout compiles again. Use the Whittle input,
 kernel and prior conventions above. Provide every modality for each
 participant in every run. Check that recordings actually overlap on a
 common clock. Different rates are fine under the Whittle sampling rules.
@@ -505,8 +518,13 @@ person. Private factors, the partial model and within-subject coupling
 are not available with a shared latent.
 
 ```python
-model = GPAlign(data, features=3, responses=responses, priors=priors,
-                latent="shared", cross_modal_coupling="across_subject")
+model = GPAlign(
+    n_factors=3,
+    responses=responses,
+    priors=priors,
+    latent="shared",
+    cross_modal_coupling="across_subject",
+)
 ```
 
 The screen still uses each person's own two views, so it does not use
@@ -521,14 +539,13 @@ each parcel from that view's connectivity.
 
 ```python
 model = GPAlign(
-    data,
-    features=3,
+    n_factors=3,
     responses=responses,
     priors=priors,
     cross_modal_coupling="across_subject",
     within_modality_alignment={"fmri": labels},
 )
-fit = model.fit(hessian=False)
+fit = model.fit(data, uncertainty="none")
 info = fit.report()["alignment"]
 print(info["reference"], info["iterations"], info["before"], info["after"])
 print(info["parcels"])
@@ -540,7 +557,7 @@ can differ in size. Each label must have the same count in every person
 and the layout must stay fixed across runs. Singletons keep their values.
 The other modality still needs common feature order, units and polarity.
 Leave `align` unset to use the original feature spaces. For large voxel
-sets, `hessian=False` avoids the separate, potentially large parameter
+sets, `uncertainty="none"` avoids the separate, potentially large parameter
 covariance calculation.
 
 For each person the alignment centers features within runs, stacks the
@@ -590,9 +607,9 @@ print(individual.p, individual.peak_lag, shared.p)
   equal feature counts across people within each modality. Choose
   `rank` and `max_lag` before seeing the results. Each run needs at
   least eight samples and must be longer than the full lag window.
-- `model.fit(pairing=True)` or `gp_align(..., pairing=True)` requests
-  that same check against the reference for each estimated target.
-  Find it in `fit.pairing[target]`. It uses `rank=features`, ±15 s and
+- `model.test_pairing(data)` runs
+  that same check against the reference for each estimated target and
+  returns a result per target. It uses `rank=n_factors`, ±15 s and
   seed zero. It does not change the fitted parameters. Each p-value
   covers the lag scan for one pair. Account separately for testing
   several pairs or trying several ranks.
@@ -648,7 +665,7 @@ check = evaluate_pairing(data, "face", "brain", template=template, designs=desig
 print(check.p, check.pc_excess, check.ridge_excess, check.groups)
 
 # Equivalently, for a model with reference "face" and one target "brain"
-fit = model.fit(pairing=True, pairing_templates={"brain": template}, pairing_designs=designs)
+check = model.test_pairing(data, templates={"brain": template}, designs=designs)["brain"]
 ```
 
 Supply every participant and run (`"run-01"` for short-form data).
@@ -713,14 +730,14 @@ change which pairs contribute. In a weak projected signal example it
 changed 179/500 decisions. Never try different groupings for significance.
 
 **Timing remains conditional.** A settled interior timing is `"untested"`.
-Read the separate pairing result in `fit.pairing[target]`. Its p-value
+Read the separate pairing result from `model.test_pairing(data)[target]`. Its p-value
 never changes the peak status. Check convergence and bounds first. A positive check provides evidence of a pairing effect
 of any origin. It cannot validate a kernel peak. Compare the alignment
 profile with the fitted delay and investigate discrepancies, clock errors
-and nuisance signals before interpreting either. `robust=True` measures
+and nuisance signals before interpreting either. `uncertainty="robust"` measures
 roster sensitivity conditional on the recording and selected model.
 It cannot capture all recording-level variation or correct model bias.
-`hessian=False` skips intervals and the curvature check.
+`uncertainty="none"` skips intervals and the curvature check.
 
 
 **Reading the report.**
@@ -805,12 +822,12 @@ signal. Agreement across models does not establish a neural delay.
 
 The likelihood can improve by fitting activity confined to one view.
 For a pair with a fixed reference and at least three people, use
-`model.select_rank()` **before** choosing the number of common factors.
+`model.select_rank(data)` **before** choosing the number of common factors.
 This is an exploratory comparison of zero, one and two directions.
 It takes the same individual-drive model and data as `fit()`. The
-maximum rank screened is independent of the `features` argument.
+maximum rank screened is independent of the `n_factors` argument.
 
-`choice = model.select_rank()` returns the suggested `choice.rank`,
+`choice = model.select_rank(data)` returns the suggested `choice.rank`,
 the predictive log gain over independent relative phase in
 `choice.scores[rank][person]` and the full-roster PC indices in
 `choice.directions[rank]`. Indices start at zero, reference first.
@@ -820,7 +837,7 @@ within an adjacent pair in each view. A zero recommendation means
 there was too little predictive gain to choose a common factor.
 For a positive recommendation, compare fits with that many factors
 and neighboring counts, especially if the proposed directions are
-far down either PC list. The screen does not change `features` or
+far down either PC list. The screen does not change `n_factors` or
 constrain the loading maps.
 
 The score holds out one person at a time, keeping every run intact.
@@ -857,14 +874,13 @@ usual sharing setting. The `response_delay` option belongs to `GPAlign`.
 
 ```python
 model = GPAlign(
-    data,
-    features=1,
+    n_factors=1,
     reference="eeg",
     responses=responses,
     priors=priors,
     response_delay="partial",
 )
-fit = model.fit(robust=True)
+fit = model.fit(data, uncertainty="robust")
 group = fit.peak_delay["fmri"]
 group_interval = group.interval(0.95)
 person = next(iter(data))
@@ -900,7 +916,7 @@ Hessian check. Check the initial search status before using either
 the population or the personal responses.
 
 Group and personal intervals use local propagation of the conditional
-posterior covariance. With `robust=True` the group interval uses the
+posterior covariance. With `uncertainty="robust"` the group interval uses the
 sensitivity of the integrated group center to participant weights and
 a Student t quantile. Personal intervals remain conditional posterior
 approximations. These intervals omit first-fit nuisance uncertainty
@@ -925,8 +941,7 @@ from multimodalsrm.gp_align import GPAlign
 
 responses = {"eeg": Response(Identity(), estimate=False), "fmri": Response.hrf()}
 model = GPAlign(
-    data,
-    features=1,
+    n_factors=1,
     responses=responses,
     reference="eeg",
     priors=BayesianPriors(noise=Prior.lognormal(0, 1), filters=hrf_priors(responses)),
@@ -934,7 +949,7 @@ model = GPAlign(
     noise="diag_ou",
     length_scale=1.5,
 )
-result = model.fit_conditional(robust=True)
+result = model.fit_conditional(data, uncertainty="robust")
 print(result.peak_delay, result.peak_delay.interval(0.95))
 ```
 
@@ -986,7 +1001,7 @@ responses = {
         Gamma(4.0, 2.0, 0.0), fixed={"lag": 0.0}, bounds={"shape": (1, 20), "scale": (0.1, 10)}
     ),
 }
-model = MultimodalSRM(features=3, latent_dt=1.0, responses=responses)
+model = MultimodalSRM(n_factors=3, latent_dt=1.0, responses=responses)
 result = estimate_responses(model, training, noise_bands=4, coupling="blocks")
 print(result.summary())  # inspect the timing and tests before proceeding
 fitted = model.set_params(responses=result.fixed_responses(model.responses)).fit(training)
@@ -1107,7 +1122,7 @@ Import `BayesianMultimodalSRM`, `BayesianPriors`, and `Prior` from `multimodalsr
 | Arguments (defaults) | Choice and interpretation |
 | --- | --- |
 | `priors` required | `BayesianPriors(noise=..., loading_sd=..., offset_sd=..., filters=...)`. Noise is **variance**. Filter priors map modality names to free parameter names. |
-| `features=1` | Number of factors; multifactor posterior fits require explicit training `factor_anchors`. |
+| `n_factors=1` | Number of factors; multifactor posterior fits require explicit training `factor_anchors`. |
 | `responses=None` | Fixed Identity by default. Explicit responses must use `pooling="shared"`; GP priors go in `BayesianPriors`, not `Response.prior` or `lag_prior`. |
 | `length_scale=3.0` | Positive fixed Matérn-3/2 timescale, or a `Prior` with finite positive bounds to learn one common timescale in supported dense/grouped workflows. GP variance stays one. No alternative latent covariance family selector exists. |
 | `inference="map"` | MAP point estimate by default. Choose `"posterior"` explicitly to also draw parameters with NUTS, which is experimental and can take hours on full recordings. Sampling and MAP optimize/use the same physical parameter density, with the latent GP marginalized. |
@@ -1166,7 +1181,7 @@ responses = {
     ),
 }
 model = BayesianMultimodalSRM(
-    features=1,
+    n_factors=1,
     inference="map",
     linear_algebra="grouped",
     responses=responses,

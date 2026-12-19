@@ -73,7 +73,7 @@ def main():
         "slow": Response(Gaussian(1.5, 0.0), bounds={"lag": (-10.0, 10.0), "width": (0.2, 15.0)}),
     }
     for label, coupled in (("coupled", True), ("uncoupled", False)):
-        model = MultimodalSRM(features=2, latent_dt=1.0, responses=responses, random_state=0)
+        model = MultimodalSRM(n_factors=2, latent_dt=1.0, responses=responses, random_state=0)
         data = simulate(1, coupled=coupled)
         result = estimate_responses(model, data, coupling="blocks")
         print(label)

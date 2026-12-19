@@ -59,7 +59,7 @@ def fit(features=1, fixed=("A",), bounds=None, search=None, flat=False):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         return BayesianMultimodalSRM(
-            features=features,
+            n_factors=features,
             responses=responses,
             priors=BayesianPriors(noise=Prior.lognormal(0.0, 1.0), loading_sd=2.0, filters=filters),
             length_scale=2.0,

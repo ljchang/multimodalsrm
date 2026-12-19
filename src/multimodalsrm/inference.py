@@ -67,7 +67,7 @@ def condition(model, data):
         grids,
         model.subjects_,
         model.loadings_,
-        model.features,
+        model.n_factors,
         model.latent_pooling,
         model.latent_strength,
         model.latent_ridge_,

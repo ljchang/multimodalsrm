@@ -120,8 +120,8 @@ def test_hrf_map_and_archive_keep_one_scale(hrf_data, tmp_path):
 
 def test_whittle_hrf_reconstructs_tied_scales(hrf_data):
     data, options = hrf_data
-    estimator = WhittleEstimator(data, features=1, noise="white", **options)
-    fit = estimator.fit(hessian=False)
+    estimator = WhittleEstimator(n_factors=1, noise="white", **options)._compile(data)
+    fit = estimator.fit(data, uncertainty="none")
     assert np.isfinite(fit.objective)
     k = fit.kernels["brain"]
     assert k.peak_scale == k.undershoot_scale
@@ -132,15 +132,14 @@ def test_whittle_hrf_reconstructs_tied_scales(hrf_data):
 def test_whittle_hrf_alignment_is_not_a_peak_claim():
     responses = dict(A=Response(Identity(), estimate=False), B=Response.hrf())
     estimator = WhittleEstimator(
-        hrf_recording(),
-        features=1,
+        n_factors=1,
         responses=responses,
         priors=BayesianPriors(noise=Prior.lognormal(-1.0, 1.0), filters=hrf_priors(responses)),
         length_scale=1.5,
         response_quadrature_order=16,
         noise="white",
     )
-    fit = estimator.fit(coupling="blocks", hessian=False)
+    fit = estimator.fit(hrf_recording(), coupling="blocks", uncertainty="none")
     check = fit.coupling_results["B"]
     assert check.lag_grid[0] == -1 and check.lag_grid[-1] == 11
     assert check.lag_ci[0] <= check.predicted_lag <= check.lag_ci[1]

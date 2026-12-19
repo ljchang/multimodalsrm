@@ -16,15 +16,28 @@ from ._response_pooling import ResponsePool
 from ._spatial_factors import SpatialWhittle
 from .bayesian._backend import runtime
 from .bayesian.fitting import initial_points
-from .bayesian.whittle import Timing, _better, _interior, _WhittleFit
+from .bayesian.priors import BayesianPriors, Prior, hrf_priors
+from .bayesian.whittle import (
+    Timing,
+    _better,
+    _interior,
+    _signature,
+    _uncertainty,
+    _WhittleFit,
+)
 from .bayesian.whittle_likelihood import CoherentWhittle
 from .data import normalize_data
+from .kernels import DilatedDoubleGamma, Identity, Response
 
 
 @dataclass
 class GPAlignResult:
     """Experimental estimates conditional on coupling, with no test of its origin.
 
+    maps[participant][modality] is a feature-by-factor array and
+    time_courses[run][participant] a time-by-factor array on times[run].
+    summary() describes the fit in a few lines and screen holds the outcome
+    of the cross-modal screen. The remaining fields are the details.
     The fitted loadings follow keys in participant, modality, feature order.
     Use peak_delay[modality].interval(0.95) for conditional intervals. The
     idiosyncratic_fraction is a model parameter, fixed at one for idiosyncratic
@@ -32,7 +45,6 @@ class GPAlignResult:
     fitted lengths and their shares of unit latent variance.
     latent identifies the selected model. search["requested"] records the
     requested mode, and search["objectives"] includes the alternatives.
-    pairing holds optional participant pairing tests by estimated modality.
     With response_delay="partial", peak_delay and kernels describe the group.
     individual_peak_delay and individual_kernels are indexed by person,
     then target. spread and zero_probability give posterior mean SDs and
@@ -62,8 +74,6 @@ class GPAlignResult:
     x: np.ndarray
     _problem: object = field(repr=False)
     _noise: str = field(repr=False)
-    pairing: dict[str, PairingResult | ProjectedPairingResult] = field(default_factory=dict)
-
     individual_kernels: dict = field(default_factory=dict)
     individual_peak_delay: dict = field(default_factory=dict)
     spread: dict = field(default_factory=dict)
@@ -100,6 +110,64 @@ class GPAlignResult:
             )
             runs[run] = (*posterior, resolution)
         return lik, runs
+
+    @property
+    def maps(self):
+        """Spatial maps: participant, then modality, to a feature-by-factor array."""
+        out = {}
+        for (person, modality, _), row in zip(self.keys, np.asarray(self.loadings)):
+            out.setdefault(person, {}).setdefault(modality, []).append(row)
+        return {s: {m: np.array(rows) for m, rows in views.items()} for s, views in out.items()}
+
+    @property
+    def time_courses(self):
+        """Latent time courses: run, then participant, to a time-by-factor array.
+
+        Each is the shared plus that participant's idiosyncratic posterior mean.
+        ``times`` gives the matching time axis of each run in seconds.
+        """
+        return {
+            run: {s: parts["shared"] + own for s, own in parts["idiosyncratic"].items()}
+            for run, parts in self.infer_latent().items()
+        }
+
+    @property
+    def times(self):
+        """Run to the time axis of ``time_courses`` in seconds."""
+        return {run: parts["times"] for run, parts in self.infer_latent().items()}
+
+    @property
+    def screen(self):
+        """Outcome of the cross-modal screen, or None when maps are not coupled."""
+        return self.search.get("spatial_screen")
+
+    def summary(self):
+        """A short plain-text description of the fit."""
+        people = list(dict.fromkeys(k[0] for k in self.keys))
+        lines = [
+            f"GPAlign fit: {len(people)} participants, {np.shape(self.loadings)[1]} factors, "
+            f"{self.latent} latent time courses"
+        ]
+        if self.search.get("requested", self.latent) != self.latent:
+            lines[0] += f" (requested {self.search['requested']})"
+        if self.latent == "partial":
+            lines.append(
+                f"idiosyncratic fraction of latent variance: {self.idiosyncratic_fraction:.2f}"
+            )
+        if self.common_rank is not None:
+            lines.append(f"cross-modal directions kept by the screen: {self.common_rank}")
+        for m, timing in self.peak_delay.items():
+            line = f"{m} response peak: {timing.value:.2f} s"
+            if timing.se is not None and np.isfinite(timing.se):
+                lo, hi = timing.interval(0.95)
+                line += f" (95% interval {lo:.2f} to {hi:.2f})"
+            lines.append(f"{line}; {timing.status}")
+        if self.individual_peak_delay:
+            lines.append(
+                "response delays vary by participant: see individual_peak_delay and spread"
+            )
+        lines.append(f"objective {self.objective:.1f} (smaller is better)")
+        return "\n".join(lines)
 
     def infer_latent(self):
         """Return run to times, shared mean and participant to idiosyncratic mean.
@@ -168,9 +236,14 @@ class GPAlignResult:
 class GPAlign(_WhittleFit):
     """Experimental Whittle alignment of simultaneous multimodal data.
 
+    Describe the model here and pass the recordings to fit(data).
     Each run needs all participants and modalities, simultaneous on a common
-    time axis, with complete observations. Data, features, responses,
+    time axis, with complete observations. n_factors, responses,
     priors, noise, length_scale and reference follow WhittleEstimator.
+    A response can also be "identity" (fixed, no delay) or "hrf"
+    (Response.hrf()). Without priors, noise variance is lognormal(0, 1)
+    and a free haemodynamic response uses hrf_priors. The reference
+    defaults to the first fixed modality.
 
     Three choices say what people have in common.
 
@@ -194,7 +267,7 @@ class GPAlign(_WhittleFit):
         Each person's maps come from their own cross-spectrum applied to
         templates estimated on the other people.
       Either coupling fixes the selected directions and fits one amplitude
-      per person and pair, so features is an upper bound. If nothing
+      per person and pair, so n_factors is an upper bound. If nothing
       survives the screen the peak delay is NaN with status
       "no common direction". Two modalities, white or diag_ou noise.
 
@@ -239,11 +312,10 @@ class GPAlign(_WhittleFit):
 
     def __init__(
         self,
-        data,
         *,
-        features,
+        n_factors,
         responses,
-        priors,
+        priors=None,
         latent="idiosyncratic",
         cross_modal_coupling="none",
         response_delay="shared",
@@ -262,27 +334,59 @@ class GPAlign(_WhittleFit):
             )
         if response_delay not in ("shared", "partial"):
             raise ValueError("response_delay must be 'shared' or 'partial'")
+        responses = {m: _response(r) for m, r in responses.items()}
+        if priors is None:
+            priors = _default_priors(responses)
         self.latent = latent
         self.cross_modal_coupling = cross_modal_coupling
         self.response_delay = response_delay
-        self._data = self._validate(data, responses)
-        align = within_modality_alignment
-        if align is not None and cross_modal_coupling != "across_subject":
+        if len(responses) < 2:
+            raise ValueError("need simultaneous recordings of at least two modalities")
+        if within_modality_alignment is not None and cross_modal_coupling != "across_subject":
             raise ValueError(
                 'within_modality_alignment requires cross_modal_coupling="across_subject"'
             )
+        self._options = dict(
+            n_factors=n_factors,
+            responses=responses,
+            priors=priors,
+            noise=noise,
+            length_scale=length_scale,
+            reference=reference,
+            spectrum=spectrum,
+            private={} if private is None else private,
+            within_modality_alignment=within_modality_alignment,
+        )
+
+    def _compile(self, data):
+        """Build the problem and likelihood for these participants, features and clocks."""
+        o = self._options
+        self._signed = _signature(data)
+        # Compiled helpers of an earlier layout no longer apply.
+        for name in ("_endpoints", "_participant_hessian"):
+            self.__dict__.pop(name, None)
+        self._data = self._validate(data, o["responses"])
+        align = o["within_modality_alignment"]
         self._alignment = None if align is None else parcel_indices(self._data, align)
         self._setup(
-            data, features, responses, priors, noise, length_scale, reference, 16, latent, spectrum
+            data,
+            o["n_factors"],
+            o["responses"],
+            o["priors"],
+            o["noise"],
+            o["length_scale"],
+            o["reference"],
+            16,
+            self.latent,
+            o["spectrum"],
         )
-        if private is None:
-            private = {}
-        if self._coupled or private != {}:
+        if self._coupled or o["private"] != {}:
             self.likelihood = SpatialWhittle(
-                self.likelihood, private, cross_modal_coupling, self.reference
+                self.likelihood, o["private"], self.cross_modal_coupling, self.reference
             )
-        self._pool = ResponsePool(self) if response_delay == "partial" else None
+        self._pool = ResponsePool(self) if self.response_delay == "partial" else None
         self.scans = self._scan_grid(2.5, 4)
+        return self
 
     @property
     def _coupled(self):
@@ -310,22 +414,18 @@ class GPAlign(_WhittleFit):
                     )
         return data
 
-    def select_rank(self, data=None) -> CommonRank:
+    def select_rank(self, data) -> CommonRank:
         """Screen for zero, one or two common directions by held-person relative phase.
 
         Requires idiosyncratic latents and two complete views with a fixed
         reference. This exploratory score neither tests pairing nor changes
-        the fitted model. Choose features explicitly when fitting.
+        the fitted model. Choose n_factors explicitly when fitting.
         """
-        if data is None:
-            p = self.problem
-            runs = self.likelihood.struct
-        else:
-            p = self._problem(self._validate(data, self.problem.responses))
-            runs = self.likelihood._runs(p)
+        p, _ = self._ready(data)
+        runs = self.likelihood.struct if p is self.problem else self.likelihood._runs(p)
         return common_rank(self, p, list(runs.values()))
 
-    def fit_conditional(self, data=None, *, robust=False) -> ConditionalTiming:
+    def fit_conditional(self, data, *, uncertainty="hessian") -> ConditionalTiming:
         """Estimate haemodynamic timing conditional on the fast reference.
 
         Experimental alternative for many weak target channels. Requires one
@@ -335,22 +435,18 @@ class GPAlign(_WhittleFit):
         This regression does not estimate synchrony or test coupling.
 
         Return a kernel, peak_delay (a Timing) and loading_weight. With
-        robust=True use participant scores and a t interval. Both intervals
+        uncertainty="robust" use participant scores and a t interval. Both intervals
         condition on the estimated reference and noise model.
         """
+        self._ready(data)
         if isinstance(self.likelihood, SpatialWhittle):
             raise ValueError("conditional timing does not use spatial factors")
         if self._pool is not None:
             raise ValueError('conditional timing requires response_delay="shared"')
         if self.likelihood.spectrum != "single":
             raise ValueError("conditional timing requires the single spectrum")
-        if data is None:
-            data = self._data
-        else:
-            data = self._validate(data, self.problem.responses)
-            if data.keys() != self._data.keys():
-                raise ValueError("expected the original participants")
-        return _conditional_timing(self, data, robust)
+        data = self._validated(data)
+        return _conditional_timing(self, data, _uncertainty(uncertainty, ("hessian", "robust"))[1])
 
     def _rotations(self, v):
         # Paired columns have a fixed orientation in observation space.
@@ -433,15 +529,14 @@ class GPAlign(_WhittleFit):
         # Compile once per mode, also when fit() is reused with new observations.
         return [
             GPAlign(
-                self._data,
                 latent=mode,
                 noise=self.noise,
                 reference=self.reference,
-                features=self._spec["features"],
+                n_factors=self._spec["n_factors"],
                 responses=self._spec["responses"],
                 priors=self._spec["priors"],
                 length_scale=self._spec["length_scale"],
-            )
+            )._compile(self._data)
             for mode in ("shared", "idiosyncratic")
         ]
 
@@ -497,61 +592,58 @@ class GPAlign(_WhittleFit):
                 selected, best = model, endpoint
         return selected, best
 
-    def fit(
-        self,
-        data=None,
-        *,
-        robust=False,
-        hessian=True,
-        pairing=False,
-        pairing_templates=None,
-        pairing_designs=None,
-    ):
-        """Fit once or reuse the compiled estimator on a matching roster and clocks.
+    def test_pairing(
+        self, data, *, templates=None, designs=None
+    ) -> dict[str, PairingResult | ProjectedPairingResult]:
+        """Test participant identity against the reference for each estimated target.
 
-        Shared-response fits use the inverse Hessian. Partial response delays use
-        conditional posterior SDs. With idiosyncratic latents the Hessian solve exploits
-        the participant blocks. The original dense checks remain the fallback
-        at singular fits and can be expensive. For very large exploratory
-        fits use hessian=False to skip uncertainty. Robust errors use
-        participant influences and t quantiles, conditional on the recording.
-        With pairing=True test participant identity against the reference
-        for each estimated target. The default lag scan (±15 s) requires
-        coincident complete clocks. After participant-specific regression
-        use pairing_templates (a fixed kernel per target) and pairing_designs
-        as in evaluate_pairing. These affect only the tests, never the fit.
+        Separate from the fit: it reads only the recordings and never changes
+        an estimate. The default lag scan (±15 s) requires coincident complete
+        clocks. After participant-specific regression use templates (a fixed
+        kernel per target) and designs as in evaluate_pairing.
         """
-        lik = self.likelihood
-        if data is None:
-            p, d = self.problem, lik.data
-            data = self._data
-        else:
-            data = self._validate(data, self.problem.responses)
-            p = self._problem(data)
-            d = lik.data_for(p)
-        if lik.missing:
-            raise ValueError("GPAlign requires regular clocks without missing samples")
-        if robust and (not hessian or lik.people < 2):
-            raise ValueError("robust errors require hessian=True and two or more people")
+        self._ready(data)
+        data = self._validated(data)
         targets = [m for m in self.estimated if m != self.reference]
-        if not pairing and (pairing_templates is not None or pairing_designs is not None):
-            raise ValueError("pairing templates and designs require pairing=True")
-        if pairing_templates is not None and (
-            set(pairing_templates) != set(targets)
-            or any(t is None for t in pairing_templates.values())
+        if templates is not None and (
+            set(templates) != set(targets) or any(t is None for t in templates.values())
         ):
             raise ValueError("provide one pairing template per estimated target")
-        evidence = {}
-        if pairing:
-            for m in targets:
-                options = (
-                    dict(rank=lik.K)
-                    if pairing_templates is None
-                    else dict(template=pairing_templates[m])
-                )
-                evidence[m] = evaluate_pairing(
-                    data, self.reference, m, designs=pairing_designs, **options
-                )
+        out = {}
+        for m in targets:
+            options = (
+                dict(rank=self.likelihood.K) if templates is None else dict(template=templates[m])
+            )
+            out[m] = evaluate_pairing(data, self.reference, m, designs=designs, **options)
+        return out
+
+    def _validated(self, data):
+        """The checked form of data that the compiled model accepts."""
+        return self._data if self._same else self._validate(data, self.problem.responses)
+
+    def fit(self, data, *, uncertainty="hessian"):
+        """Fit the recordings.
+
+        data maps participant to run to modality to TimeSeries. The model is
+        compiled on the first call and reused for later data with the same
+        participants, features and clocks. A different layout compiles again.
+
+        uncertainty="hessian" uses the inverse Hessian for shared-response
+        fits and conditional posterior SDs for partial response delays. With
+        idiosyncratic latents the Hessian solve exploits the participant
+        blocks. The original dense checks remain the fallback at singular fits
+        and can be expensive. "robust" uses participant influences and t
+        quantiles, conditional on the recording, and needs two or more people.
+        "none" skips uncertainty, for very large exploratory fits.
+        """
+        hessian, robust = _uncertainty(uncertainty)
+        p, d = self._ready(data)
+        lik = self.likelihood
+        data = self._validated(data)
+        if lik.missing:
+            raise ValueError("GPAlign requires regular clocks without missing samples")
+        if robust and lik.people < 2:
+            raise ValueError('uncertainty="robust" requires two or more people')
         runs, objectives = [], {}
         alignment = None if self._alignment is None else fit_alignment(data, *self._alignment)
         axes, spatial = None, {}
@@ -570,7 +662,7 @@ class GPAlign(_WhittleFit):
             relative_updates=best.get("relative_updates", []),
         )
         search.update(spatial)
-        result = model._result(p, d, best, search, evidence, hessian, robust)
+        result = model._result(p, d, best, search, hessian, robust)
         result.alignment = alignment
         if "spatial_screen" in spatial and result.common_rank:
             screen = result.search["spatial_screen"]
@@ -585,7 +677,7 @@ class GPAlign(_WhittleFit):
                     timing.status += f" ({warning})"
         return result
 
-    def _result(self, p, d, best, search, evidence, hessian, robust):
+    def _result(self, p, d, best, search, hessian, robust):
         lik = self.likelihood
         v = lik.physical(best["u"])
         x = v[: lik.n]
@@ -655,7 +747,6 @@ class GPAlign(_WhittleFit):
             keys=list(p.keys),
             objective=best["objective"],
             search=dict(search, bounds=hits),
-            pairing=evidence,
             hessian=info,
             covariance=cov,
             x=v,
@@ -690,21 +781,20 @@ class GPAlign(_WhittleFit):
         )
 
 
-def gp_align(
-    data,
-    *,
-    robust=False,
-    hessian=True,
-    pairing=False,
-    pairing_templates=None,
-    pairing_designs=None,
-    **options,
-):
-    """Experimental one-call fit. See GPAlign for the model options."""
-    return GPAlign(data, **options).fit(
-        robust=robust,
-        hessian=hessian,
-        pairing=pairing,
-        pairing_templates=pairing_templates,
-        pairing_designs=pairing_designs,
-    )
+def _response(response):
+    """A Response, or the name of a common one."""
+    if isinstance(response, Response):
+        return response
+    if response == "identity":
+        return Response(Identity(), estimate=False)
+    if response == "hrf":
+        return Response.hrf()
+    raise ValueError('each response must be a Response, "identity" or "hrf"')
+
+
+def _default_priors(responses):
+    """Unit-scale noise prior and the provisional haemodynamic response priors."""
+    for m, r in responses.items():
+        if r.free_parameters and type(r.kernel) is not DilatedDoubleGamma:
+            raise ValueError(f"priors are required: no default for the free response of {m!r}")
+    return BayesianPriors(noise=Prior.lognormal(0.0, 1.0), filters=hrf_priors(responses))

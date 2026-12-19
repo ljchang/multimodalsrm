@@ -66,7 +66,7 @@ def gaussian_responses(lag=0.0, **settings):
 
 
 def fit(data, **settings):
-    options = dict(features=2, latent_dt=0.5, max_iter=300, random_state=0)
+    options = dict(n_factors=2, latent_dt=0.5, max_iter=300, random_state=0)
     options.update(settings)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -237,7 +237,7 @@ def test_supplied_scans_are_applied_only_when_reliable():
     unreliable = LagScan(delays, {}, 0.0, 15.0, 0.25, 2, ("made up",))
     with pytest.warns(UserWarning, match="no reliable relative delays.*made up"):
         model = MultimodalSRM(
-            features=2,
+            n_factors=2,
             latent_dt=0.5,
             responses=gaussian_responses(),
             lag_init=unreliable,

@@ -247,9 +247,9 @@ def test_multifactor_conditional_moments_match_separate_solve(key):
 @pytest.mark.parametrize(
     "options, message",
     [
-        ({"features": 0}, "features"),
-        ({"features": True}, "features"),
-        ({"features": 1.5}, "features"),
+        ({"n_factors": 0}, "n_factors"),
+        ({"n_factors": True}, "n_factors"),
+        ({"n_factors": 1.5}, "n_factors"),
         ({"inference": "posterior", "factor_anchors": None}, "factor_anchors"),
         ({"inference": "posterior", "linear_algebra": "state_space"}, "MAP"),
         ({"inference": "posterior", "linear_algebra": "spectral"}, "dense/grouped"),
@@ -271,7 +271,7 @@ def test_multifactor_unsupported_combinations_fail_before_search(options, messag
     monkeypatch.setattr(module, "search", forbidden)
     p, _, data = fixture()
     config = dict(
-        features=2,
+        n_factors=2,
         inference="map",
         priors=p.priors,
         responses=p.responses,
@@ -288,7 +288,7 @@ def fitted():
     b = api()
     p, _, data = fixture(gaussian=False)
     model = b.BayesianMultimodalSRM(
-        features=2,
+        n_factors=2,
         priors=p.priors,
         responses=p.responses,
         anchor=p.anchor,
@@ -315,7 +315,7 @@ def test_multifactor_independent_transform_freezes_parameters_and_orientation(
     from multimodalsrm.bayesian.workflow import load_results, save_results
 
     model, data = fitted
-    assert clone(model).features == 2
+    assert clone(model).n_factors == 2
     assert model.configuration_["features"] == 2
     assert model.configuration_["reference_convention"]["positive_loading_anchor"] is None
     assert model.configuration_["linear_system_sizes"]["train"]["factor_functionals"] > 1

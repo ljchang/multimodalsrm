@@ -411,7 +411,7 @@ def _validate(model, standardizer, *, rebuild=True, updated=False):
     else:
         _original_fit(model)
     _diagnostics(model)
-    if model.features > 1:
+    if model.n_factors > 1:
         keys = tuple(validate_anchors(model.problem_, model.factor_anchors))
         if getattr(model, "_factor_anchor_keys_", None) != keys:
             raise ValueError("posterior fitted factor anchors differ")
@@ -565,7 +565,7 @@ def restore(saved, *, updated=False):
         model.configuration_ = _copy_readonly(fit["configuration"])
         model.training_fit_ = _copy_readonly(saved["original_training_fit"])
         model.phase_seconds_ = _copy_readonly(saved["phase_seconds"])
-        if model.features > 1:
+        if model.n_factors > 1:
             model._factor_anchor_keys_ = saved["factor_anchor_keys"]
             model.factor_orientation_ = _copy_readonly(model.configuration_["factor_orientation"])
         elif saved["factor_anchor_keys"] is not None:

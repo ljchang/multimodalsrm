@@ -62,7 +62,7 @@ def multiple():
     train, test, _ = synthetic(seed=872, duration=16, aux_hz=2)
     scaler = workflow.TrainingStandardizer.fit(train)
     model = BayesianMultimodalSRM(
-        features=2,
+        n_factors=2,
         anchor=("s1", "brain", 0),
         factor_anchors=(("s1", "brain", 0), ("s1", "brain", 1)),
         priors=BayesianPriors(
