@@ -27,21 +27,21 @@ class GPAlignResult:
 
     The fitted loadings follow keys in participant, modality, feature order.
     Use peak_delay[modality].interval(0.95) for conditional intervals. The
-    individual_fraction is a model parameter, fixed at one for individual
-    drives. Use report() for measured synchrony. The spectrum records
+    idiosyncratic_fraction is a model parameter, fixed at one for idiosyncratic
+    latents. Use report() for measured synchrony. The spectrum records
     fitted lengths and their shares of unit latent variance.
     latent identifies the selected model. search["requested"] records the
     requested mode, and search["objectives"] includes the alternatives.
     pairing holds optional participant pairing tests by estimated modality.
-    With hierarchical pooling, peak_delay and kernels describe the group.
+    With response_delay="partial", peak_delay and kernels describe the group.
     individual_peak_delay and individual_kernels are indexed by person,
     then target. spread and zero_probability give posterior mean SDs and
-    probabilities of exact pooling by target and coordinate. The search,
-    objective and x describe the initial common fit in this case.
+    probabilities of an exactly shared response by target and coordinate. The
+    search, objective and x describe the initial shared-response fit in this case.
     With spatial restrictions, loadings contains only the effective common
     maps. private_loadings maps (person, modality) to a feature-by-private
-    matrix. common_rank records the retained paired rank when cross_modal
-    is enabled. Columns beyond that rank are inactive.
+    matrix. common_rank records the retained paired rank when
+    cross_modal_coupling is not "none". Columns beyond that rank are inactive.
     With parcel alignment, alignment.transforms[person][label] stores
     the native-to-aligned block for row vectors. alignment.indices gives
     its native indices. Both common and private loadings, x and posterior
@@ -49,7 +49,7 @@ class GPAlignResult:
     """
 
     latent: str
-    individual_fraction: float
+    idiosyncratic_fraction: float
     spectrum: dict
     peak_delay: dict
     kernels: dict
@@ -94,19 +94,19 @@ class GPAlignResult:
                         responses[i, self._problem.indices["filter", m, q]] = getattr(k, q)
         runs = {}
         for run in lik.struct:
-            resolution = {} if self.latent == "individual" else None
+            resolution = {} if self.latent == "idiosyncratic" else None
             posterior = lik.drive_posterior(
-                self.x, run, self.individual_fraction, resolution=resolution, responses=responses
+                self.x, run, self.idiosyncratic_fraction, resolution=resolution, responses=responses
             )
             runs[run] = (*posterior, resolution)
         return lik, runs
 
     def infer_latent(self):
-        """Return run to times, shared mean and participant to individual mean.
+        """Return run to times, shared mean and participant to idiosyncratic mean.
 
         Arrays contain the common factors only, time by factor on the
         internal fine grid in fitted loading coordinates. Add the shared
-        and individual means to get a total drive.
+        and idiosyncratic means to get a total latent.
         Interpolation above an observation's Nyquist frequency relies on the GP.
         """
         lik, runs = self._posterior
@@ -118,7 +118,7 @@ class GPAlignResult:
             out[run] = dict(
                 times=st.origin + st.dt0 * np.arange(st.N),
                 shared=means[:, 0],
-                individual={name: means[:, j + 1] for j, name in enumerate(names)},
+                idiosyncratic={name: means[:, j + 1] for j, name in enumerate(names)},
             )
         return out
 
@@ -127,23 +127,20 @@ class GPAlignResult:
 
         bands maps names to half-open frequency intervals in Hz. The default
         splits at .05 and .15 Hz. Synchrony uses positive frequencies within
-        all observed clocks. The individual model estimates it after fitting
+        all observed clocks. The idiosyncratic model estimates it after fitting
         with a correction for reconstruction loss and aliasing. Estimates
         can fall outside [0, 1]. Empty bands have undefined ratios. Each band gives
         power per factor and modality shares. See the API guide for the
         rotation conventions and interpretation. For spatial fits, private
         lists separate one-view maps and their Matérn lengths in seconds.
         They contribute to neither common-factor shares nor synchrony.
-        For named cross_modal modes, spatial_screen gives initial templates,
-        threshold, rank and a global randomization p-value, including when
-        no pair survives. Pooled fits give singular_values. Anchored and
-        operator fits give scores and retained zero-based candidate indices.
-        When a pair survives, fitted repeats the diagnostic at the final
-        group response without a p-value. A lower rank triggers a warning
-        in both spatial_screen and the peak status. These modes preserve
-        the screen orientation. Operator fits have no common sign, so
-        synchrony fractions are NaN and power remains available.
-        With align, alignment gives the reference participant, iteration
+        With cross_modal_coupling="across_subject", spatial_screen gives the
+        initial templates, singular_values, threshold, rank and a global
+        randomization p-value, including when no pair survives. When a pair
+        survives, fitted repeats the diagnostic at the final group response
+        without a p-value. A lower rank triggers a warning in both
+        spatial_screen and the peak status. The screen orientation is kept.
+        With within_modality_alignment, alignment gives the reference participant, iteration
         count and mean pairwise profile cosines before and after rotation,
         by parcel and as a size-weighted average across defined parcels.
         min_rank is the smallest numerical rank across participants of
@@ -172,121 +169,72 @@ class GPAlign(_WhittleFit):
     """Experimental Whittle alignment of simultaneous multimodal data.
 
     Each run needs all participants and modalities, simultaneous on a common
-    time axis. The default independent drives link participants only through
-    parameters. Explicit time-locked references are "shared" for complete
-    synchronization and "joint" for an estimated mixture. The mixture
-    shares filters, maps and spectra, with a Normal(0, 3) logit prior.
-    A joint search also considers both pure models with no logit penalty,
-    returning the best penalized objective and its actual latent mode.
-    Data, features, responses, priors, noise, length_scale and reference use
-    the WhittleEstimator conventions. Supply all modalities explicitly.
-    With individual drives, spectrum="two_matern" learns shorter and longer
-    length scales on either side of length_scale and their variance shares.
-    The default "single" uses the Whittle length_scale setting.
-    pooling="common" fits one response per modality. With individual
-    drives and one Gaussian or dilated HRF target, pooling="hierarchical"
-    integrates personal lag and log scale deviations and their spreads,
-    conditional on the common fit's loadings, noise and latent spectrum.
+    time axis, with complete observations. Data, features, responses,
+    priors, noise, length_scale and reference follow WhittleEstimator.
 
-    With two views and individual drives, private={"fmri": 1} reserves
-    one residual principal direction per person for an independent Matérn
-    process on the fMRI clock. Each requested modality has its own fitted
-    length and each line its own loading amplitude. Common maps cannot
-    use that axis. Extra private structure can still attract common maps.
+    Three choices say what people have in common.
 
-    Private alone and cross_modal=True estimate pairs using spectral CCA
-    on leading PCs filtered by the other view's initial response. They
-    retain directions whose average correlation exceeds the largest mean
-    leading correlation in 99 phase rotations. Private lines are estimated
-    in the remaining space. With cross_modal=True the common maps must
-    follow those pairs, with relative gains set by projected RMS and
-    initial filter gain. Only one multiplier per pair and person is fitted.
-    features is then an upper bound. If no pair survives the peak is NaN.
+    latent: the hidden time courses.
+      "idiosyncratic" (default): each person has their own. People are
+        linked only through the model parameters.
+      "shared": one time course for everyone. Needs time-locked recordings.
+      "partial": a shared and an idiosyncratic part with an estimated split
+        (Normal(0, 3) logit prior). The search also considers both pure
+        models and returns the best penalized objective and its mode.
 
-    Set cross_modal="pooled" for matching feature spaces across people
-    (same order, units and polarity after any alignment). It needs eight
-    or more independent people. It pools ridge-regularized cross-spectra
-    over all features. Each person's axes use that person's cross-spectrum
-    applied to opposite-view templates estimated on the other people.
-    Only spatial maps are pooled. The initial responses set the filters.
-    Both views use the inverse covariance with a ridge equal to the trace
-    divided by the total slow samples. Normalize each cross-map to unit
-    Frobenius norm so each person has equal weight. As with True, keep
-    the resulting directions fixed while fitting the Whittle amplitudes.
-    Reusing the same data can pull timing toward the starting template.
-    The fitted-response check only compares ranks. It neither reselects
-    maps nor validates their identities, the lag or the width.
+    cross_modal_coupling: how the spatial maps tie the modalities together.
+      "none" (default): every map is fitted freely.
+      "within_subject": within each person, keep pairs of directions (one per
+        modality) whose time courses move together more than in 99 phase
+        rotations, by spectral CCA on leading PCs filtered by the other
+        view's initial response. Features need not match across people.
+      "across_subject": keep directions whose cross-modal map repeats across
+        people. Needs the same features in the same order, units and
+        polarity in everyone, in both modalities, and eight or more people.
+        Each person's maps come from their own cross-spectrum applied to
+        templates estimated on the other people.
+      Either coupling fixes the selected directions and fits one amplitude
+      per person and pair, so features is an upper bound. If nothing
+      survives the screen the peak delay is NaN with status
+      "no common direction". Two modalities, white or diag_ou noise.
 
-    To align one view before both pooled screens, supply
-    align={"view": "fmri", "method": "connectivity", "parcels": labels}.
-    Use a vector of labels in feature order or a participant-to-vector
-    mapping. Parcel sizes may vary by label but must match across people.
-    Four orthogonal Procrustes steps align voxel profiles against each
-    person's own standardized parcel means. Start with the first person
-    sorted by repr, then use averages of the other aligned profiles.
-    Singletons stay fixed. This needs recurring connectivity and assumes
-    that the coupled direction follows the same transformation. Specify
-    this choice before testing. The other view must already correspond.
+    response_delay: the response of each estimated modality.
+      "shared" (default): one response for the group.
+      "partial": each person's lag and log scale deviate from the group
+        response, with the spread across people estimated. Needs
+        latent="idiosyncratic" and one Gaussian or dilated HRF target. It is
+        conditional on the shared fit's loadings, noise and latent spectrum.
 
-    Require the first singular value to exceed the largest of 99
-    participant sign-flip maxima. The global screen assumes independent,
-    sign-symmetric maps under the null. Its p-value concerns consistent
-    spatial association. With nine or more people, screen further values
-    against the largest leading value of 99 balanced participant contrasts
-    (extra_threshold). For odd counts each contrast omits one person and
-    rescales to equal energy. This estimates the noise floor assuming
-    exchangeable fluctuations about a common mean map. It is a rank
-    heuristic with no per-direction p-values. With eight people use the
-    global threshold throughout.
-    Screening does not test participant identity or validate a peak. Temporally
-    synchronized participants can violate its independence assumption.
-    A shared nuisance may also produce consistent maps. Use the
-    separate pairing test for identity. Loading t statistics after fitting
-    are descriptive because rank and spatial orientation are selected.
+    The allowed combinations: latent="shared" or "partial" with
+    cross_modal_coupling="none"; latent="idiosyncratic" with any coupling;
+    and latent="shared" with "across_subject" (shared time and shared
+    space: one signed amplitude per person and pair on a single drive).
 
-    With cross_modal="anchored" only the reference features must match.
-    For each person, learn up to features ordered directions from the
-    other people's mean filtered reference power matrix. Each matrix
-    uses ridge-regularized spectra and has trace one. Orient the largest
-    entry of each axis positively. Predict a personal target map from
-    the cross-spectrum along each axis. Compare its squared norm with
-    99 independent phase rotations of the reference, shared across its
-    channels at each frequency. Average the energy relative to each
-    person's randomization mean and keep scores above every null maximum.
-    Recurring reference-only structure can exhaust the candidate axes.
+    within_modality_alignment={"fmri": labels} functionally aligns one
+    modality before the across-subject screen, for features that do not
+    correspond across people (voxels). labels is a vector of parcel labels
+    in feature order, or a participant-to-vector mapping. Parcel sizes may
+    vary by label but must match across people. Four orthogonal Procrustes
+    steps align voxel profiles against each person's own standardized parcel
+    means (connectivity alignment). The other modality must already
+    correspond. Choose this before testing.
 
-    With cross_modal="operator" neither view needs registered features.
-    Within each person use the SVD of the real ridge cross-spectrum after
-    filtering. Compare ordered singular values with those after a quarter
-    cycle shift at every positive frequency. Normalize differences by
-    the sum of each pair, then divide each order's group sum by its
-    across-person Euclidean norm. Keep a leading sequence above all null
-    maxima from swapping the two spectra independently by person (all
-    assignments through ten people, otherwise 999 random assignments).
-    This tests a common response phase. Similar singular values can mix
-    sources, and their order does not establish factor correspondence.
+    private={"fmri": 1} reserves one residual principal direction per person
+    for an independent Matérn process on that modality's clock, with
+    latent="idiosyncratic". Common maps cannot use that axis.
 
-    latent="shared" with cross_modal="pooled" is the one spatial option
-    with a drive common to everyone. It assumes time-locked recordings and
-    registered features in both views. The screen and lines are those of
-    the pooled option. The fit then estimates one signed amplitude per
-    person and pair for a single shared drive. Private factors and the
-    joint model are not available with it.
+    spectrum="two_matern" learns a shorter and a longer length scale on
+    either side of length_scale and their variance shares, with
+    idiosyncratic latents. The default "single" uses length_scale.
 
-    Both options require at least eight independent participants and
-    latent="individual". Neither aligns time across people. The nulls
-    assume phase invariance under the stated rotations. Transients or
-    shared nuisance can violate this. The p-value tests global association,
-    not exact rank, participant identity, or the accuracy of timing.
-    Choose the mode and initial kernels before examining the results.
-    Both keep the selected lines fixed and repeat the rank diagnostic
-    at the fitted kernels just as for pooled fits.
-
-    Use equal FFT periods (sample count times sample interval) within each
-    run, white or diag_ou noise and at least features plus private rank
-    channels in each view. A poor filter template or overlapping spatial
-    maps can hide a real association. Intervals condition on the selected
-    axes and ranks. This screen never establishes coupling or timing.
+    The across-subject screen requires the first singular value of the
+    pooled map to exceed the largest of 99 participant sign-flip maxima,
+    and screens further values against 99 balanced participant contrasts
+    when there are nine or more people. Its p-value concerns a consistent
+    spatial association. It does not test participant identity, exact rank
+    or timing, and a nuisance shared across people can also produce
+    consistent maps. Loading t statistics after fitting are descriptive
+    because rank and orientation are selected. See the API guide.
     """
 
     def __init__(
@@ -296,41 +244,49 @@ class GPAlign(_WhittleFit):
         features,
         responses,
         priors,
-        latent="individual",
+        latent="idiosyncratic",
+        cross_modal_coupling="none",
+        response_delay="shared",
+        within_modality_alignment=None,
+        private=None,
         noise="diag_ou",
         length_scale=3.0,
         spectrum="single",
-        pooling="common",
-        private=None,
-        cross_modal=False,
-        align=None,
         reference=None,
     ):
-        if latent not in ("individual", "joint", "shared"):
-            raise ValueError("latent must be 'individual', 'joint' or 'shared'")
+        if latent not in ("shared", "idiosyncratic", "partial"):
+            raise ValueError("latent must be 'shared', 'idiosyncratic' or 'partial'")
+        if cross_modal_coupling not in ("none", "within_subject", "across_subject"):
+            raise ValueError(
+                "cross_modal_coupling must be 'none', 'within_subject' or 'across_subject'"
+            )
+        if response_delay not in ("shared", "partial"):
+            raise ValueError("response_delay must be 'shared' or 'partial'")
         self.latent = latent
+        self.cross_modal_coupling = cross_modal_coupling
+        self.response_delay = response_delay
         self._data = self._validate(data, responses)
-        if align is not None and cross_modal != "pooled":
-            raise ValueError('align requires cross_modal="pooled"')
+        align = within_modality_alignment
+        if align is not None and cross_modal_coupling != "across_subject":
+            raise ValueError(
+                'within_modality_alignment requires cross_modal_coupling="across_subject"'
+            )
         self._alignment = None if align is None else parcel_indices(self._data, align)
         self._setup(
             data, features, responses, priors, noise, length_scale, reference, 16, latent, spectrum
         )
-        if not isinstance(cross_modal, bool) and cross_modal not in (
-            "pooled",
-            "anchored",
-            "operator",
-        ):
-            raise ValueError("cross_modal must be boolean, 'pooled', 'anchored' or 'operator'")
-        self.cross_modal = cross_modal
         if private is None:
             private = {}
-        if cross_modal or private != {}:
-            self.likelihood = SpatialWhittle(self.likelihood, private, cross_modal, self.reference)
-        if pooling not in ("common", "hierarchical"):
-            raise ValueError("pooling must be 'common' or 'hierarchical'")
-        self._pool = ResponsePool(self) if pooling == "hierarchical" else None
+        if self._coupled or private != {}:
+            self.likelihood = SpatialWhittle(
+                self.likelihood, private, cross_modal_coupling, self.reference
+            )
+        self._pool = ResponsePool(self) if response_delay == "partial" else None
         self.scans = self._scan_grid(2.5, 4)
+
+    @property
+    def _coupled(self):
+        return self.cross_modal_coupling != "none"
 
     @staticmethod
     def _validate(data, responses):
@@ -357,7 +313,7 @@ class GPAlign(_WhittleFit):
     def select_rank(self, data=None) -> CommonRank:
         """Screen for zero, one or two common directions by held-person relative phase.
 
-        Requires individual drives and two complete views with a fixed
+        Requires idiosyncratic latents and two complete views with a fixed
         reference. This exploratory score neither tests pairing nor changes
         the fitted model. Choose features explicitly when fitting.
         """
@@ -373,7 +329,7 @@ class GPAlign(_WhittleFit):
         """Estimate haemodynamic timing conditional on the fast reference.
 
         Experimental alternative for many weak target channels. Requires one
-        run, one individual factor, a multichannel Identity reference and
+        run, one idiosyncratic factor, a multichannel Identity reference and
         Response.hrf() with fixed ratio. Uses the filter priors and GP length
         scale, estimates sensor spectra and integrates out the target maps.
         This regression does not estimate synchrony or test coupling.
@@ -385,7 +341,7 @@ class GPAlign(_WhittleFit):
         if isinstance(self.likelihood, SpatialWhittle):
             raise ValueError("conditional timing does not use spatial factors")
         if self._pool is not None:
-            raise ValueError("conditional timing requires common pooling")
+            raise ValueError('conditional timing requires response_delay="shared"')
         if self.likelihood.spectrum != "single":
             raise ValueError("conditional timing requires the single spectrum")
         if data is None:
@@ -398,10 +354,10 @@ class GPAlign(_WhittleFit):
 
     def _rotations(self, v):
         # Paired columns have a fixed orientation in observation space.
-        return None if self.cross_modal else super()._rotations(v)
+        return None if self._coupled else super()._rotations(v)
 
     def _orient(self, lik, d, x0, best, runs, *, screen=False):
-        if self.cross_modal:
+        if self._coupled:
             # A single-view sign reversal is outside the paired model.
             return best
         return super()._orient(lik, d, x0, best, runs, screen=screen)
@@ -412,7 +368,7 @@ class GPAlign(_WhittleFit):
 
     def _covariance(self, v, d, rtol=1e-9, *, robust=False):
         lik = self.likelihood
-        if self.latent != "individual" or self._finite_differences or lik.people == 1:
+        if self.latent != "idiosyncratic" or self._finite_differences or lik.people == 1:
             return super()._covariance(v, d, rtol, robust=robust)
         try:
             columns = self._participant_hessian.solve(v, d, rtol)
@@ -429,7 +385,7 @@ class GPAlign(_WhittleFit):
 
     def _loading_groups(self):
         """Rows whose factors share one rotation."""
-        if self.latent != "individual":
+        if self.latent != "idiosyncratic":
             return [np.arange(self.likelihood.nk)]
         groups = {}
         for i, (person, _, _) in enumerate(self.problem.keys):
@@ -486,14 +442,14 @@ class GPAlign(_WhittleFit):
                 priors=self._spec["priors"],
                 length_scale=self._spec["length_scale"],
             )
-            for mode in ("shared", "individual")
+            for mode in ("shared", "idiosyncratic")
         ]
 
     def _candidates(self, p, d, runs, objectives, axes=None):
         """Compare the original free start with scans or a nested start."""
         lik = self.likelihood
         initial = initial_points(p, 1, 0)[0]
-        if self.cross_modal:
+        if self._coupled:
             x0 = initial.copy()
             x0[: axes.size] = axes.ravel()
         else:
@@ -507,14 +463,14 @@ class GPAlign(_WhittleFit):
 
         best = release(np.r_[p.to_unconstrained(_interior(p, x0)), e])
         objectives[self.latent + "_start"] = best["objective"]
-        if self.cross_modal and not axes.any():
+        if self._coupled and not axes.any():
             objectives[self.latent] = best["objective"]
             return self, best
-        if self.latent != "joint":
+        if self.latent != "partial":
             # Use the Whittle scan unchanged for the shared model. For
             # independent drives start with the person-specific directions.
             # A shared drive on pooled lines also starts from those lines.
-            free_start = self.latent == "shared" and not self.cross_modal
+            free_start = self.latent == "shared" and not self._coupled
             trial, _, scan_runs = self._search(lik, d, initial if free_start else x0)
             runs.extend(scan_runs)
             if _better(trial, best):
@@ -530,11 +486,11 @@ class GPAlign(_WhittleFit):
                 continue
             # The two pure fits may favor different lags. Release each
             # one prior SD into the corresponding tail of the logit prior.
-            logit = 3.0 if model.latent == "individual" else -3.0
+            logit = 3.0 if model.latent == "idiosyncratic" else -3.0
             trial = release(np.r_[endpoint["u"], logit])
             if _better(trial, best):
                 best = trial
-        objectives["joint"] = best["objective"]
+        objectives["partial"] = best["objective"]
         selected = self
         for model, endpoint in ends:
             if _better(endpoint, best):
@@ -553,8 +509,8 @@ class GPAlign(_WhittleFit):
     ):
         """Fit once or reuse the compiled estimator on a matching roster and clocks.
 
-        Common fits use the inverse Hessian. Hierarchical fits use conditional
-        posterior SDs. With independent drives the Hessian solve exploits
+        Shared-response fits use the inverse Hessian. Partial response delays use
+        conditional posterior SDs. With idiosyncratic latents the Hessian solve exploits
         the participant blocks. The original dense checks remain the fallback
         at singular fits and can be expensive. For very large exploratory
         fits use hessian=False to skip uncertainty. Robust errors use
@@ -643,7 +599,7 @@ class GPAlign(_WhittleFit):
                 return "at bound"
             return "untested"
 
-        empty = self.cross_modal and search["paired_rank"] == 0
+        empty = self._coupled and search["paired_rank"] == 0
         personal = {}
         if empty:
             cov = np.full((len(self.free), len(self.free)), np.nan)
@@ -683,11 +639,11 @@ class GPAlign(_WhittleFit):
             personal.update(
                 private_loadings=lik.private_maps(v, row),
                 private_lengths=dict(zip(lik.private, extras.get("spatial_lengths", []))),
-                common_rank=search["paired_rank"] if self.cross_modal else None,
+                common_rank=search["paired_rank"] if self._coupled else None,
             )
         return GPAlignResult(
             latent=self.latent,
-            individual_fraction=float(extras.get("fraction", self.latent == "individual")),
+            idiosyncratic_fraction=float(extras.get("fraction", self.latent == "idiosyncratic")),
             spectrum=dict(
                 family=lik.spectrum,
                 lengths=extras.get("lengths", np.array([p.gp_length_scale(x)])),

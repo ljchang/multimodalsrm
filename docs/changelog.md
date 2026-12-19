@@ -11,13 +11,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Experimental GPAlign options renamed around what people share:
+  `latent="idiosyncratic"` (default), `"shared"` or `"partial"`;
+  `cross_modal_coupling="none"` (default), `"within_subject"` or
+  `"across_subject"`; `response_delay="shared"` (default) or `"partial"`;
+  and `within_modality_alignment={"fmri": labels}`. They replace
+  `latent="individual"`/`"joint"`, `cross_modal`, `pooling` and `align`.
+  `latent="shared"` can be combined with `"across_subject"` coupling. The
+  anchored and operator screens are removed. Result and report keys use
+  `idiosyncratic` in place of `individual`.
+
 - Experimental GPAlign now defaults to independent participant drives.
   It measures synchrony after fitting, accounting for reconstruction
   attenuation and aliasing. Reports include power and modality shares by
   frequency band. Individual fits can use `spectrum="two_matern"` to
-  learn two timescales with one response. Request `latent="joint"`
+  learn two timescales with one response. Request `latent="partial"`
   explicitly to reproduce the previous default. With one Gaussian or
-  dilated HRF target, `pooling="hierarchical"` estimates personal responses
+  dilated HRF target, `response_delay="partial"` estimates personal responses
   and group spreads conditional on the common fit. `select_rank()`
   compares zero, one and two cross-modal directions on held-out people.
   Pairing results are separate from the timing status.

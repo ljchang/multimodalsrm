@@ -77,8 +77,10 @@ class ResponsePool:
 
     def __init__(self, model):
         lik = model.likelihood
-        if model.latent != "individual" or lik.people < 2:
-            raise ValueError("hierarchical pooling needs individual drives and at least two people")
+        if model.latent != "idiosyncratic" or lik.people < 2:
+            raise ValueError(
+                "response_delay='partial' needs idiosyncratic latents and at least two people"
+            )
         m = model.estimated[0]
         kernel = model.problem.responses[m].kernel
         scale = "width" if isinstance(kernel, Gaussian) else "peak_scale"
@@ -89,7 +91,7 @@ class ResponsePool:
             or set(model.free) != set(keys)
         ):
             raise ValueError(
-                "hierarchical pooling needs one Gaussian or dilated HRF target with only lag and scale free"
+                "response_delay='partial' needs one Gaussian or dilated HRF target with only lag and scale free"
             )
         self.order = [keys.index(k) for k in model.free]
         indices = np.array([model.free[k] for k in keys])
@@ -99,7 +101,7 @@ class ResponsePool:
             or not np.isfinite([lag.lower, lag.upper, width.lower, width.upper]).all()
         ):
             raise ValueError(
-                "hierarchical pooling needs finite bounds and a positive minimum scale"
+                "response_delay='partial' needs finite bounds and a positive minimum scale"
             )
 
         jax, jnp, _, _ = runtime()

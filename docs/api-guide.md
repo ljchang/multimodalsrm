@@ -442,21 +442,40 @@ participant in every run. Check that recordings actually overlap on a
 common clock. Different rates are fine under the Whittle sampling rules.
 This version requires complete series, without masks or gaps.
 
-| `latent` | Drive seen by one person |
+Three options say what people have in common. Each has a default that
+assumes the least.
+
+| `latent` | The hidden time courses |
 | --- | --- |
+| `"idiosyncratic"` (default) | Independent time courses for each participant, common to that person's modalities. |
 | `"shared"` | One set of time courses synchronized across participants. |
-| `"individual"` (default) | Independent time courses for each participant, common to that person's modalities. |
-| `"joint"` | A sum of shared and individual drives with the same loadings, spectrum and filters. |
+| `"partial"` | A sum of shared and idiosyncratic time courses with the same loadings, spectrum and filters. |
+
+| `cross_modal_coupling` | How the spatial maps tie the modalities together |
+| --- | --- |
+| `"none"` (default) | Every map is fitted freely. |
+| `"within_subject"` | Within each person, keep pairs of directions (one per modality) that move together more than chance. Features need not match across people. |
+| `"across_subject"` | Keep directions whose cross-modal map repeats across people. Needs the same features in everyone, in both modalities, and eight or more people. |
+
+| `response_delay` | The response of each estimated modality |
+| --- | --- |
+| `"shared"` (default) | One response for the group. |
+| `"partial"` | Each person's lag and scale deviate from the group response, with the spread estimated. |
+
+`latent="shared"` and `"partial"` go with `cross_modal_coupling="none"`.
+`latent="idiosyncratic"` goes with any coupling. The one further
+combination is `latent="shared"` with `"across_subject"`, for shared time
+and shared space together.
 
 The default fit links people through parameters. Each person has their
 own trajectories, even if several people happen to respond in sync.
 The fit uses no temporal alignment between people. The two time-locked
 options are explicit reference models for comparison. By default the
 model fits one response per modality across participants and factors.
-In the joint model, `fit.individual_fraction` estimates one fraction of
+In the partial model, `fit.idiosyncratic_fraction` estimates one fraction of
 latent variance across all factors, runs and frequencies. The logit has
 a Normal(0, 3) prior. In the other models this fraction is fixed at zero
-or one. The joint search includes the two pure models as separate
+or one. The partial search includes the two pure models as separate
 candidates. This matters because the logit penalty grows without limit
 as the fraction approaches either endpoint. The pure fits have no logit
 penalty. `fit.latent` names the selected model and `fit.search["requested"]`
@@ -468,8 +487,8 @@ This comparison is a search rule. The scores are not model probabilities.
 The search keeps the original start from principal directions projected
 through the initial responses. Each pure model also scans the lag grid
 used by `WhittleEstimator` (or a scale grid if lag is fixed), then
-releases the best grid fit. The individual model starts the scan from
-each person's own spatial directions. The joint search also starts
+releases the best grid fit. The idiosyncratic model starts the scan from
+each person's own spatial directions. The partial search also starts
 from each fitted pure model, with the logit one prior standard deviation
 toward that endpoint. This can cost many more optimizations, especially
 with wide lag bounds. Reuse the compiled model for repeated fits. The
@@ -477,25 +496,25 @@ search checks one-factor signs and restarts a collapsed sign anchor.
 Even a lower objective can favor the wrong timing when one view has
 strong internal structure or many weak features.
 
-**A shared drive on pooled maps.** With time-locked recordings and
-registered features in both views, `latent="shared"` can be combined
-with `cross_modal="pooled"`. The spatial screen and the loading lines are
-the pooled ones. The fit then estimates one signed amplitude per person
+**Shared time and shared space.** With time-locked recordings and
+matching features in both views, `latent="shared"` can be combined
+with `cross_modal_coupling="across_subject"`. The spatial screen and the
+loading lines are the across-subject ones. The fit then estimates one signed amplitude per person
 and pair for a single drive common to everyone, instead of one drive per
-person. Private factors, the joint model and the other spatial screens
-are not available with a shared drive.
+person. Private factors, the partial model and within-subject coupling
+are not available with a shared latent.
 
 ```python
 model = GPAlign(data, features=3, responses=responses, priors=priors,
-                latent="shared", cross_modal="pooled")
+                latent="shared", cross_modal_coupling="across_subject")
 ```
 
 The screen still uses each person's own two views, so it does not use
 the time-locking. Anything synchronized across people along the retained
 lines enters the shared drive, including a shared artefact.
 
-**Align voxels within parcels before pooling.** The experimental
-`cross_modal="pooled"` screen looks for spatial associations that recur
+**Align voxels within parcels first.** The experimental
+`cross_modal_coupling="across_subject"` screen looks for spatial associations that recur
 across people. Both feature spaces must correspond. If only the parcel
 boundaries correspond in one view, you can estimate a rotation inside
 each parcel from that view's connectivity.
@@ -506,8 +525,8 @@ model = GPAlign(
     features=3,
     responses=responses,
     priors=priors,
-    cross_modal="pooled",
-    align={"view": "fmri", "method": "connectivity", "parcels": labels},
+    cross_modal_coupling="across_subject",
+    within_modality_alignment={"fmri": labels},
 )
 fit = model.fit(hessian=False)
 info = fit.report()["alignment"]
@@ -712,9 +731,9 @@ It cannot capture all recording-level variation or correct model bias.
   `modality_share` divides each value by its sum across modalities.
   **Share is not coupling.** `total_explained_variance` uses the combined
   fitted signal including cross terms. These are training-fit summaries.
-- `synchrony` gives per-factor `shared` and `individual` fractions and
-  overall `total_shared` and `total_individual`. In individual mode,
-  `fit.individual_fraction` is fixed at one by construction. Use the
+- `synchrony` gives per-factor `shared` and `idiosyncratic` fractions and
+  overall `total_shared` and `total_idiosyncratic`. With idiosyncratic latents,
+  `fit.idiosyncratic_fraction` is fixed at one by construction. Use the
   report to ask how much synchrony the fitted trajectories exhibit.
 - `bands` repeats these summaries and the modality shares for positive
   frequencies below each run's slowest Nyquist. Bands include their
@@ -726,13 +745,13 @@ It cannot capture all recording-level variation or correct model bias.
   common-band power. Band contributions use full observed variance
   as the denominator. Overall fitted contributions also include
   frequencies unique to faster views. Empty bands have undefined ratios.
-- `paths[run]["shared"]` and `paths[run]["individual"][person]` are
-  time-by-factor posterior means. Add them for a person's total drive.
+- `paths[run]["shared"]` and `paths[run]["idiosyncratic"][person]` are
+  time-by-factor posterior means. Add them for a person's total latent.
   An absent component is zero. Use `paths[run]["times"]` for the fine
   grid. Reconstruction uses an untapered periodic window. Treat edges
   and interpolation beyond an observed bandwidth with care.
 
-**How post-fit synchrony works.** In individual mode the report aligns
+**How post-fit synchrony works.** With idiosyncratic latents the report aligns
 signs or orthogonal factor rotations after fitting. For each six-bin
 group it uses the other frequencies, excluding one more bin on each
 side. It projects the leading eigenvectors of the across-person
@@ -753,11 +772,11 @@ Factor identities can change when bins are excluded. Prefer the
 totals in that case. The reference models use a single
 `report["rotation"]` matrix. They report ratios of fitted component
 powers including posterior uncertainty, ignoring the conditional
-cross term. The joint model orders directions by synchrony after
+cross term. The partial model orders directions by synchrony after
 diagonalizing excess shared power. A shared-only fit has shared
 fraction one by definition.
 
-**Sensitivity to the latent spectrum.** With individual drives,
+**Sensitivity to the latent spectrum.** With idiosyncratic latents,
 `spectrum="single"` uses one Matérn-3/2 kernel at the supplied
 `length_scale` in seconds. Try `spectrum="two_matern"` to let the
 drive contain faster and slower activity. Supply a fixed positive
@@ -830,11 +849,11 @@ separate pairing test for a claim about participant identity.
 #### Learning personal responses
 
 For one free Gaussian or `DilatedDoubleGamma` target, use
-`pooling="hierarchical"` with independent drives. Keep the reference
+`response_delay="partial"` with idiosyncratic latents. Keep the reference
 and all other responses fixed. Free only lag and a positive scale
 (Gaussian width or HRF peak scale). Supply finite bounds with a
 strictly positive minimum scale. Leave the `Response` objects at their
-usual sharing setting. The pooling option belongs to `GPAlign`.
+usual sharing setting. The `response_delay` option belongs to `GPAlign`.
 
 ```python
 model = GPAlign(
@@ -843,7 +862,7 @@ model = GPAlign(
     reference="eeg",
     responses=responses,
     priors=priors,
-    pooling="hierarchical",
+    response_delay="partial",
 )
 fit = model.fit(robust=True)
 group = fit.peak_delay["fmri"]
@@ -886,9 +905,9 @@ sensitivity of the integrated group center to participant weights and
 a Student t quantile. Personal intervals remain conditional posterior
 approximations. These intervals omit first-fit nuisance uncertainty
 and can be too narrow. Very sharp or boundary solutions can be
-sensitive to quadrature. Compare with `pooling="common"`, the default,
+sensitive to quadrature. Compare with `response_delay="shared"`, the default,
 especially for width, weak maps or activity specific to one view.
-The conditional parcel regression only supports common pooling.
+The conditional parcel regression only supports `response_delay="shared"`.
 
 
 #### Timing with many weak parcels
@@ -911,7 +930,7 @@ model = GPAlign(
     responses=responses,
     reference="eeg",
     priors=BayesianPriors(noise=Prior.lognormal(0, 1), filters=hrf_priors(responses)),
-    latent="individual",
+    latent="idiosyncratic",
     noise="diag_ou",
     length_scale=1.5,
 )

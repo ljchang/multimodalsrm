@@ -8,11 +8,9 @@ import numpy as np
 
 def parcel_indices(data, align):
     """Validate the partition once. Each voxel stays in its own parcel."""
-    if not isinstance(align, Mapping) or set(align) != {"view", "method", "parcels"}:
-        raise ValueError("align must supply view, method and parcels")
-    if align["method"] != "connectivity":
-        raise ValueError("align method must be 'connectivity'")
-    view, labels = align["view"], align["parcels"]
+    if not isinstance(align, Mapping) or len(align) != 1:
+        raise ValueError("within_modality_alignment must map one modality to its parcel labels")
+    ((view, labels),) = align.items()
     if isinstance(labels, Mapping) and labels.keys() != data.keys():
         raise ValueError("per-person parcels must name every participant")
     indices = {}
@@ -20,7 +18,7 @@ def parcel_indices(data, align):
     for person in sorted(data, key=repr):
         run = next(iter(data[person].values()))
         if view not in run:
-            raise ValueError("align view must name a recorded modality")
+            raise ValueError("within_modality_alignment must name a recorded modality")
         a = np.asarray(labels[person] if isinstance(labels, Mapping) else labels)
         if a.shape != (run[view].values.shape[1],):
             raise ValueError("expected one parcel label per feature of the aligned view")

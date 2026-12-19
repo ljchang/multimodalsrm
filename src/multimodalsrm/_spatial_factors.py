@@ -1,14 +1,34 @@
-"""Conditional spatial factors for GPAlign, for individual drives and pooled shared drives."""
+"""Conditional spatial factors for GPAlign: within-subject pairs and across-subject pooled lines."""
 
 from collections.abc import Mapping
 
 import numpy as np
 from scipy.linalg import solve, svd
 
-from ._operator_alignment import anchored, operators, ridge_spectrum
 from .bayesian._backend import runtime
 from .bayesian.whittle_likelihood import LENGTH_SCALE_PRIOR_SD, CoherentWhittle
 from .spectral import transfer_function
+
+
+def ridge_spectrum(values, filters, samples):
+    """Filter the ridge inverse applied to the observations, using the smaller system."""
+    x = np.concatenate(values)
+    ridge = np.sum(x**2) / samples
+    if ridge <= 0:
+        raise ValueError("spatial factors need varying observations in both views")
+    # (XX' + rI)^-1 X = X (X'X + rI)^-1. Overall gains cancel in the screen.
+    dual = len(x) < x.shape[1]
+    a = x if dual else x.T
+    z = solve(a @ a.T + ridge * np.eye(len(a)), a, assume_a="pos")
+    if not dual:
+        z = z.T
+    spectra = []
+    start = 0
+    for run, h in zip(values, filters):
+        fft = np.fft.rfft(z[start : start + len(run)], axis=0)
+        spectra.append(fft[1 : len(h) + 1] * h[:, None] / np.sqrt(len(run)))
+        start += len(run)
+    return np.concatenate(spectra)
 
 
 def _view(values, filters, capacity):
@@ -228,33 +248,6 @@ def _pooled_directions(data, problem, private, limit, scale, alignment=None):
     return paired, separate, dict(paired_rank=rank, spatial_screen=screen)
 
 
-def _personal_maps(data, problem, kernels, method, reference, limit):
-    """Estimate axes without ever constructing a target feature covariance."""
-    people = sorted(data, key=repr)
-    if len(people) < 8:
-        raise ValueError("spatial alignment needs at least eight participants")
-    runs = next(iter(data.values()))
-    filters = _filters(runs, problem, kernels)
-    samples = sum(min(len(ts.times) for ts in run.values()) for run in runs.values())
-    observations, pairs = [], []
-    for person in people:
-        views = [_centered(data[person], runs, m) for m in problem.modalities]
-        if any(v[0].shape[1] < limit for v in views):
-            raise ValueError("common rank exceeds the feature count")
-        observations.append([np.concatenate(v) for v in views])
-        pairs.append([ridge_spectrum(v, h, samples) for v, h in zip(views, filters)])
-
-    if method == "anchored":
-        reverse = problem.modalities[0] != reference
-        lines, screen = anchored([p[::-1] for p in pairs] if reverse else pairs, limit)
-        if reverse:
-            lines = [(y, x) for x, y in lines]
-    else:
-        lines, screen = operators(pairs, limit)
-    screen["method"] = method
-    return people, observations, lines, screen
-
-
 def _directions(data, problem, private, limit, scale):
     """Estimate paired spatial lines first, then residual private eigenvectors."""
     names = problem.modalities
@@ -319,19 +312,17 @@ class SpatialWhittle(CoherentWhittle):
     and quadratic corrections add exactly, even when the clocks differ.
     """
 
-    def __init__(self, base, private, cross_modal, reference):
+    def __init__(self, base, private, coupling, reference):
         # A drive shared across people can use the pooled lines, whose
         # orientation is common to everyone. Private lines and the screens
         # with a free sign per person remain specific to individual drives.
-        shared = base.latent == "shared" and cross_modal == "pooled" and not private
+        shared = base.latent == "shared" and coupling == "across_subject" and not private
         if base.M != 2 or base.noise == "lowrank_ou":
+            raise ValueError("spatial factors require two views and white or diag_ou noise")
+        if base.latent != "idiosyncratic" and not shared:
             raise ValueError(
-                "spatial factors require individual drives, two views and white or diag_ou noise"
-            )
-        if base.latent != "individual" and not shared:
-            raise ValueError(
-                "spatial factors require individual drives, except "
-                'latent="shared" with cross_modal="pooled" and no private factors'
+                'spatial factors require latent="idiosyncratic", except latent="shared" '
+                'with cross_modal_coupling="across_subject" and no private factors'
             )
         super().__init__(
             base.problem, base.noise, taper=base.taper, latent=base.latent, spectrum=base.spectrum
@@ -345,7 +336,7 @@ class SpatialWhittle(CoherentWhittle):
         ):
             raise ValueError("private must map modality names to positive integer ranks")
         self.private = dict(private)
-        self.cross_modal = cross_modal
+        self.coupling = coupling
         self.reference = reference
         group = {key: i for i, key in enumerate(self.problem.groups)}
         self.row_group = np.array([group[k[:2]] for k in self.problem.keys])
@@ -371,33 +362,18 @@ class SpatialWhittle(CoherentWhittle):
 
     def fitted_screen(self, data, kernels, alignment=None):
         """Repeat the rank diagnostic without treating the fitted filters as prespecified."""
-        if self.cross_modal == "pooled":
-            _, _, maps = _pooled_moments(data, self.problem, kernels, alignment)
-            screen = _pooled_rank(maps, self.K)
-        else:
-            _, _, _, screen = _personal_maps(
-                data, self.problem, kernels, self.cross_modal, self.reference, self.K
-            )
+        _, _, maps = _pooled_moments(data, self.problem, kernels, alignment)
+        screen = _pooled_rank(maps, self.K)
         del screen["p_value"]
         screen["templates"] = {m: k.metadata for m, k in kernels.items()}
         return screen
 
     def spatial_data(self, data, d, alignment=None):
         p = self.problem
-        if self.cross_modal == "pooled":
+        if self.coupling == "across_subject":
             paired, private, diagnostics = _pooled_directions(
                 data, p, self.private, self.K, self.scale, alignment
             )
-        elif self.cross_modal in ("anchored", "operator"):
-            kernels = {m: p.responses[m].initial_kernel() for m in p.modalities}
-            people, raw, lines, screen = _personal_maps(
-                data, p, kernels, self.cross_modal, self.reference, self.K
-            )
-            paired, private = _assemble(
-                p.modalities, people, raw, lines, self.private, self.K, self.scale, raw=True
-            )
-            screen["templates"] = {m: k.metadata for m, k in kernels.items()}
-            diagnostics = dict(paired_rank=screen["rank"], spatial_screen=screen)
         else:
             paired, private, rank = _directions(data, p, self.private, self.K, self.scale)
             diagnostics = dict(paired_rank=rank)
@@ -429,10 +405,10 @@ class SpatialWhittle(CoherentWhittle):
         _, jnp, _, _ = runtime()
         n = self.nk * self.K
         w = x[:n].reshape(self.nk, self.K)
-        if self.cross_modal:
+        if self.coupling != "none":
             lines = jnp.asarray(data["lines"])
             coeff = jnp.zeros((self.people, self.K)).at[self.row_owner].add(w * lines)
-            if orient and isinstance(self.cross_modal, str) and self.latent == "individual":
+            if orient and self.coupling == "across_subject" and self.latent == "idiosyncratic":
                 # The likelihood is invariant to each personal column sign.
                 # Keep the spatial screen's orientation in the result. With
                 # a shared drive the sign of a person's amplitude is fitted.

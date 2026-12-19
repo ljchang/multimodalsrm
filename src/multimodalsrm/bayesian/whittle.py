@@ -36,6 +36,7 @@ difference of squared widths.
 import time
 import uuid
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -486,12 +487,28 @@ class _WhittleFit:
         p = self.problem
         runs, profiles, best = [], {}, None
         start = np.concatenate([p.to_unconstrained(_interior(p, x0)), lik.start_extras()])
+        _, jnp, _, _ = runtime()
         if not self.scans:
             best = self._solve(lik, d, start)
             runs.append(best)
         for (m, q), grid in self.scans.items():
             index = self.free[m, q]
-            pinned = [self._solve(lik, d, start, pin=([index], [value])) for value in grid]
+
+            # The scan points are independent fits of one compiled function.
+            # Compile it once, then run them in threads that share it: the
+            # compiled evaluations release the interpreter lock. Inside a
+            # worker process the scan stays serial, like any nested request.
+            def pin(value, index=index):
+                return self._solve(lik, d, start, pin=([index], [value]))
+
+            workers = worker_count(-1, len(grid))
+            if workers > 1:
+                first = jnp.asarray(np.asarray([grid[0]], float))
+                lik.pinned_value_gradient([index])(jnp.asarray(start), first, d)
+                with ThreadPoolExecutor(workers) as pool:
+                    pinned = list(pool.map(pin, grid))
+            else:
+                pinned = [pin(value) for value in grid]
             # A failed scan point has no objective to compare.
             k = int(np.argmin([np.inf if r["failed"] else r["objective"] for r in pinned]))
             u = np.array(pinned[k]["u"])

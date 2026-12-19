@@ -320,8 +320,8 @@ class CoherentWhittle:
             raise ValueError("spectrum must be 'single' or 'two_matern'")
         self.minimum_length = None
         if spectrum == "two_matern":
-            if latent != "individual":
-                raise ValueError("two_matern requires individual drives")
+            if latent != "idiosyncratic":
+                raise ValueError("two_matern requires idiosyncratic latents")
             if problem.length_scale_prior is not None:
                 raise ValueError("two_matern needs a fixed length_scale to separate the two ranges")
             self.minimum_length = problem.length_scale / 2
@@ -332,22 +332,22 @@ class CoherentWhittle:
                         raise ValueError("increase length_scale for stable two_matern quadrature")
         self.struct = self._runs(problem)
         self.latent = latent
-        if latent not in ("shared", "individual", "joint"):
-            raise ValueError("latent must be 'shared', 'individual' or 'joint'")
+        if latent not in ("shared", "idiosyncratic", "partial"):
+            raise ValueError("latent must be 'shared', 'idiosyncratic' or 'partial'")
         people = {}
         self.owner = np.array([people.setdefault(s, len(people)) for s, _ in problem.groups])
         self.people = len(people)
         self.first = np.unique(self.owner, return_index=True)[1]
         if latent != "shared":
             if not coherent:
-                raise ValueError("individual latents require the coherent likelihood")
+                raise ValueError("idiosyncratic latents require the coherent likelihood")
             if self.M < 2 or any(
                 len(np.unique(st.key_group)) != self.people * self.M for st in self.struct.values()
             ):
                 raise ValueError(
-                    "individual latents require all participants and at least two modalities in every run"
+                    "idiosyncratic latents require all participants and at least two modalities in every run"
                 )
-            if latent == "joint" and self.people < 2:
+            if latent == "partial" and self.people < 2:
                 raise ValueError("joint latents require at least two participants")
         self.data = self._data(self.struct)
         runs = list(self.struct.values())
@@ -362,7 +362,7 @@ class CoherentWhittle:
                     "within each run"
                 )
             sizes.update(V=self.nk, private_ell=self.M)
-        if latent == "joint":
+        if latent == "partial":
             sizes["fraction"] = 1
         if spectrum == "two_matern":
             sizes["spectrum"] = 3
@@ -690,7 +690,7 @@ class CoherentWhittle:
             factor = jnp.linalg.cholesky(jnp.eye(size) + q * A)
             z = self._whiten(factor, b)
             terms = w @ self._cost(factor, z, q)
-            if self.latent == "joint":
+            if self.latent == "partial":
                 # (I + q A)^-1 A = A - q A (I + q A)^-1 A.
                 V = self._whiten(factor, A)
                 adjoint = jnp.conj(V.swapaxes(-1, -2))
@@ -756,7 +756,7 @@ class CoherentWhittle:
             slow = (h[..., None, None] * u).sum(2)
             z = (u - q * (v @ (M @ slow)[:, :, None]))[..., 0]
             terms = weights @ (ld.sum(-1) + update - q * (b.conj() * z).sum((-1, -2)).real)
-            if self.latent == "joint":
+            if self.latent == "partial":
                 size = 2 * a.shape[-1]
                 diag = jnp.einsum("p,psqij->sqij", weights, df @ T)
                 common = jnp.einsum(
@@ -781,7 +781,7 @@ class CoherentWhittle:
         z = t * b - q * r[..., None] * v * (v.conj() * b).sum(-1, keepdims=True)
         ld = jnp.log1p(q * d).sum(-1) + jnp.log1p(ratio)
         terms = weights @ (ld - q * (b.conj() * z).sum(-1).real)
-        if self.latent == "joint":
+        if self.latent == "partial":
             diag = jnp.einsum("p,psq->sq", weights, d * t)
             common = jnp.einsum("p,ps,psq,psr->sqr", weights, r, v, v.conj())
             common += diag[..., None] * jnp.eye(a.shape[-1])

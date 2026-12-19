@@ -95,7 +95,7 @@ def test_woodbury_matches_dense(taper, dt, missing, coherent):
     assert value == pytest.approx(dense_nll(lik, x, e), rel=1e-12)
 
 
-@pytest.mark.parametrize("latent", ["joint", "individual"])
+@pytest.mark.parametrize("latent", ["partial", "idiosyncratic"])
 @pytest.mark.parametrize("factors, missing", [(1, False), (2, False), (2, True)])
 def test_participant_systems_match_dense(latent, factors, missing):
     design = gaussian_design(dt=2.0)
@@ -111,14 +111,14 @@ def test_participant_systems_match_dense(latent, factors, missing):
     value = float(lik.nll_physical(x, e, lik.data))
     assert value == pytest.approx(dense_nll(lik, x, e), rel=1e-12)
     if factors == 2:
-        assert est._rotations(np.r_[x, e]).shape[1] == (2 if latent == "individual" else 1)
+        assert est._rotations(np.r_[x, e]).shape[1] == (2 if latent == "idiosyncratic" else 1)
         # Rotate only one participant's factors.
         rows = [i for i, key in enumerate(est.problem.keys) if key[0] == "s0"]
         rotated = np.array(x)
         w = rotated[: lik.nk * 2].reshape(-1, 2)
         w[rows] = w[rows] @ [[0, 1], [-1, 0]]
         after = float(lik.nll_physical(jnp.asarray(rotated), e, lik.data))
-        assert (after == pytest.approx(value, rel=1e-12)) == (latent == "individual")
+        assert (after == pytest.approx(value, rel=1e-12)) == (latent == "idiosyncratic")
 
 
 def test_zero_private_loadings_give_diag_ou():

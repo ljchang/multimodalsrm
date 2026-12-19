@@ -123,9 +123,9 @@ def common_rank(model, p, runs):
     people = {}
     owner = np.array([people.setdefault(s, len(people)) for s, _ in p.groups])
     n = len(people)
-    if model.latent != "individual" or n < 3 or lik.M != 2 or model.reference in model.estimated:
+    if model.latent != "idiosyncratic" or n < 3 or lik.M != 2 or model.reference in model.estimated:
         raise ValueError(
-            "common rank needs individual drives, three or more people and two views with a fixed reference"
+            "common rank needs idiosyncratic latents, three or more people and two views with a fixed reference"
         )
     if any(st.missing or min(st.n) < 4 for st in runs):
         raise ValueError("common rank needs complete recordings with positive frequencies")

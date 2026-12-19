@@ -107,7 +107,7 @@ def _contributions(fit, lik, runs, axes, interval):
 def alignment_report(fit, lik, runs, bands):
     frequencies = {run: np.arange(1, (min(st.n) + 1) // 2) for run, st in lik.struct.items()}
     names = list(dict.fromkeys(s for s, _ in fit._problem.groups))
-    if fit.latent == "individual":
+    if fit.latent == "idiosyncratic":
         energy = np.zeros((lik.people, lik.K, lik.K))
         for (s, _, _), w in zip(fit.keys, fit.loadings):
             energy[names.index(s)] += np.outer(w, w)
@@ -119,11 +119,11 @@ def alignment_report(fit, lik, runs, bands):
         moments = {run: runs[run][1][idx] for run, idx in frequencies.items()}
         pooled = sum(lik.struct[key].dt0 * a.sum(0) for key, a in moments.items())
         shared, private = pooled
-        matrix = shared - (1 - fit.individual_fraction) * (shared + private)
+        matrix = shared - (1 - fit.idiosyncratic_fraction) * (shared + private)
         if fit.latent == "shared":
             matrix = fit.loadings.T @ fit.loadings
         rotation = np.linalg.eigh(matrix)[1][:, ::-1]
-        if fit.latent == "joint":
+        if fit.latent == "partial":
             ratio = np.diag(rotation.T @ shared @ rotation) / np.diag(
                 rotation.T @ (shared + private) @ rotation
             )
@@ -149,15 +149,11 @@ def alignment_report(fit, lik, runs, bands):
         with np.errstate(invalid="ignore", divide="ignore"):
             fraction = shared / total
             pooled = shared.sum() / total.sum()
-        if fit.search.get("spatial_screen", {}).get("method") == "operator":
-            # Independent SVD signs cannot define cross-person synchrony.
-            fraction[:] = np.nan
-            pooled = np.nan
         return dict(
             shared=fraction,
-            individual=1 - fraction,
+            idiosyncratic=1 - fraction,
             total_shared=pooled,
-            total_individual=1 - pooled,
+            total_idiosyncratic=1 - pooled,
             power=2 * total / duration,
             total_power=2 * total.sum() / duration,
         )

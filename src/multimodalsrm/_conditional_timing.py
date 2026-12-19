@@ -108,8 +108,8 @@ def _conditional_timing(model, data, robust):
     """Fit the conditional model on the configured two-view design."""
     problem = model.problem
     ref = model.reference
-    if model.latent != "individual" or problem.features != 1 or model.noise != "diag_ou":
-        raise ValueError("conditional timing requires one individual factor and diag_ou noise")
+    if model.latent != "idiosyncratic" or problem.features != 1 or model.noise != "diag_ou":
+        raise ValueError("conditional timing requires one idiosyncratic factor and diag_ou noise")
     if len(problem.modalities) != 2 or len(problem.systems) != 1:
         raise ValueError("conditional timing requires two modalities and one run")
     other = next(m for m in problem.modalities if m != ref)
