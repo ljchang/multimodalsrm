@@ -143,7 +143,7 @@ def validate(data, model, problem, result, save, orders):
         result["validation"][name]["response_derivatives"] = checks
     save()
     for order in orders:
-        grouped_model = comparison_model(data, features=model.features, algebra="grouped")
+        grouped_model = comparison_model(data, features=model.n_factors, algebra="grouped")
         grouped_model.set_params(response_quadrature_order=order)
         _, grouped = _prepare(grouped_model, data)
         assert grouped.names == problem.names

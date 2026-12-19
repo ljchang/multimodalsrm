@@ -50,7 +50,7 @@ def configuration(case, seed):
             mask = rng.uniform(size=values.shape) > 0.03
             data[subject]["train"][modality] = TimeSeries(values, times, mask)
     return data, dict(
-        features=factors,
+        n_factors=factors,
         anchor=("a", "reference", 0),
         responses=responses,
         priors=BayesianPriors(
