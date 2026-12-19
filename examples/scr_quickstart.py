@@ -58,7 +58,7 @@ def gp_fit(algebra, response_config, train, donors):
     from multimodalsrm.bayesian.workflow import load_model, save_model
 
     model = BayesianMultimodalSRM(
-        features=1,
+        n_factors=1,
         responses=response_config,
         reference_modality="reference",
         anchor=("a", "reference", 0),
@@ -110,7 +110,7 @@ def main():
     response_config = responses()
     train, donors = recording(31, "train"), recording(32, "new")
     model = MultimodalSRM(
-        features=1,
+        n_factors=1,
         latent_dt=0.5,
         responses=response_config,
         init="hybrid",

@@ -30,7 +30,7 @@ def posterior(request):
     if request.param == "multifactor":
         model.sampler = replace(model.sampler, mass_matrix="dense")
     if request.param == "scalar":
-        model.features, model.factor_anchors = 1, None
+        model.n_factors, model.factor_anchors = 1, None
     if request.param == "conditional":
         model.sample_blocks = ("noise",)
     with warnings.catch_warnings(record=True):
@@ -93,7 +93,7 @@ def test_roundtrip_preserves_raw_arrays_mixtures_and_failed_diagnostics(
         restored.infer_latent(times=[10.0, 16.0, 22.0], max_draws=None)["train"], latent
     )
     # Frozen fitted anchors still govern reporting if constructor options change.
-    if model.features > 1:
+    if model.n_factors > 1:
         restored.factor_anchors = (("missing", "brain", 0),) * 2
         assert_array_equal(restored.reported_parameter_draws(), reported)
     assert_array_equal(model.parameter_draws_, raw)
@@ -159,7 +159,7 @@ def test_save_rejects_changed_posterior_state_without_creating_path(posterior, t
     elif damage == "conditioned":
         model.targets_ = {"a": ["brain"]}
     elif damage == "anchor":
-        if model.features == 1:
+        if model.n_factors == 1:
             model.anchor = ("b", "brain", 0)
         else:
             model._factor_anchor_keys_ = (("a", "brain", 0), ("b", "brain", 0))

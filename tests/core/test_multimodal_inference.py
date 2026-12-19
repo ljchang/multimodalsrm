@@ -13,7 +13,7 @@ def fixture(pooling="population", strength=1.0):
         for s in ["a", "b"]
     }
     model = MultimodalSRM(
-        features=1,
+        n_factors=1,
         latent_dt=1,
         latent_pooling=pooling,
         latent_strength=strength,

@@ -34,7 +34,7 @@ class MAPFitError(RuntimeError):
 class BayesianMultimodalSRM(BaseEstimator):
     """Experimental Bayesian SRM with a shared GP timescale.
 
-    ``features>1`` supports MAP with dense/grouped/state_space algebra. Optional
+    ``n_factors>1`` supports MAP with dense/grouped/state_space algebra. Optional
     ``factor_anchors`` select a training QR reporting rotation; without them,
     the fitted optimizer coordinates are retained. Explicit anchors must name
     one observed training feature per factor, starting with ``anchor`` when
@@ -138,7 +138,7 @@ class BayesianMultimodalSRM(BaseEstimator):
         *,
         priors,
         anchor=None,
-        features=1,
+        n_factors=1,
         factor_anchors=None,
         reference_modality=None,
         responses=None,
@@ -160,7 +160,7 @@ class BayesianMultimodalSRM(BaseEstimator):
     ):
         self.priors = priors
         self.anchor = anchor
-        self.features = features
+        self.n_factors = n_factors
         self.factor_anchors = factor_anchors
         self.reference_modality = reference_modality
         self.responses = responses
@@ -216,12 +216,12 @@ class BayesianMultimodalSRM(BaseEstimator):
             validate_posterior_responses(self.responses, self.response_quadrature_order)
 
         if (
-            isinstance(self.features, (bool, np.bool_))
-            or not isinstance(self.features, (int, np.integer))
-            or self.features < 1
+            isinstance(self.n_factors, (bool, np.bool_))
+            or not isinstance(self.n_factors, (int, np.integer))
+            or self.n_factors < 1
         ):
-            raise ValueError("features must be a positive integer")
-        if self.features > 1:
+            raise ValueError("n_factors must be a positive integer")
+        if self.n_factors > 1:
             if self.inference == "posterior" and self.factor_anchors is None:
                 raise ValueError("multifactor posterior requires explicit factor_anchors")
             if self.linear_algebra not in ("dense", "grouped", "state_space"):
@@ -284,8 +284,8 @@ class BayesianMultimodalSRM(BaseEstimator):
                 priors=asdict(self.priors),
                 anchor=self.anchor,
                 **(
-                    {"features": self.features, "factor_anchors": self.factor_anchors}
-                    if self.features > 1
+                    {"features": self.n_factors, "factor_anchors": self.factor_anchors}
+                    if self.n_factors > 1
                     else {}
                 ),
                 reference_modality=self.reference_modality,
@@ -362,7 +362,7 @@ class BayesianMultimodalSRM(BaseEstimator):
 
         length_scale, length_scale_prior = length_scale_settings(self.length_scale)
         adapter = BayesianObservationAdapter(
-            features=self.features,
+            features=self.n_factors,
             latent_dt=1.0,
             responses=self.responses,
             length_scale=length_scale,
@@ -392,7 +392,7 @@ class BayesianMultimodalSRM(BaseEstimator):
             state_space_gaussian=self.state_space_gaussian,
             length_scale_prior=length_scale_prior,
         )
-        if self.features > 1:
+        if self.n_factors > 1:
             from .multifactor import validate_anchors
 
             keys = validate_anchors(self.problem_, self.factor_anchors)
@@ -467,7 +467,7 @@ class BayesianMultimodalSRM(BaseEstimator):
         self.objective_ = best["objective"]
         self.sampling_diagnostics_ = None
         self.sample_stats_ = {}
-        if self.features > 1:
+        if self.n_factors > 1:
             from .multifactor import orientation
             from .posterior_coordinates import metadata
 
@@ -523,7 +523,7 @@ class BayesianMultimodalSRM(BaseEstimator):
     def _set_configuration(self):
         """Describe the current observation problem and retained inference."""
         self.configuration_ = dict(
-            features=self.features,
+            features=self.n_factors,
             latent_pooling="shared",
             length_scale=float(self.problem_.gp_length_scale(self.map_parameters_)),
             latent_variance=1.0,
@@ -589,16 +589,16 @@ class BayesianMultimodalSRM(BaseEstimator):
             )
         if self.linear_algebra == "state_space":
             self.configuration_["state_space"] = self.problem_.response_state_space.metadata(
-                self.features
+                self.n_factors
             )
-        if self.features > 1:
+        if self.n_factors > 1:
             self.configuration_["factor_orientation"] = copy.deepcopy(self.factor_orientation_)
             self.configuration_["reference_convention"]["factor_orientation"] = copy.deepcopy(
                 self.factor_orientation_
             )
             for run, detail in self.configuration_["linear_system_sizes"].items():
                 detail["factor_functionals"] = (
-                    len(self.problem_.grouped_systems[run].times) * self.features
+                    len(self.problem_.grouped_systems[run].times) * self.n_factors
                     if self.linear_algebra == "grouped"
                     else None
                 )
@@ -749,7 +749,7 @@ class BayesianMultimodalSRM(BaseEstimator):
         self.sampling_diagnostics_ = None
         self.sample_stats_ = {}
         self.phase_seconds_ = {}
-        if self.features > 1:
+        if self.n_factors > 1:
             self.factor_orientation_ = copy.deepcopy(
                 training["configuration"]["factor_orientation"]
             )

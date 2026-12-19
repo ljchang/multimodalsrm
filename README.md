@@ -64,7 +64,7 @@ from multimodalsrm.bayesian import BayesianMultimodalSRM, BayesianPriors
 # data = {participant: {run: {modality: TimeSeries(values, times, mask)}}}
 ```
 
-Use consistent timestamp units across streams. Separate runs have separate latent responses; participants viewing the same run share one response. `features=K` chooses the latent dimensionality rather than estimating K. The [runnable tutorials](docs/tutorials.md) demonstrate fitting, explicit target exclusion, independent new runs and GP archive replay on small synthetic data.
+Use consistent timestamp units across streams. Separate runs have separate latent responses; participants viewing the same run share one response. `n_factors=K` chooses the latent dimensionality rather than estimating K. The [runnable tutorials](docs/tutorials.md) demonstrate fitting, explicit target exclusion, independent new runs and GP archive replay on small synthetic data.
 
 ## Documentation and development
 

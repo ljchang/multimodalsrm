@@ -11,7 +11,7 @@ R-MSRM and GP-MSRM have different inference and prediction contracts. Start with
 
 ```python
 MultimodalSRM(
-    features=10,
+    n_factors=10,
     *,
     latent_dt,
     responses=None,
@@ -217,7 +217,7 @@ BayesianMultimodalSRM(
     *,
     priors,
     anchor=None,
-    features=1,
+    n_factors=1,
     factor_anchors=None,
     reference_modality=None,
     responses=None,
@@ -241,7 +241,7 @@ BayesianMultimodalSRM(
 
 Experimental Bayesian SRM with a shared GP timescale.
 
-`features>1` supports MAP with dense/grouped/state_space algebra. Optional
+`n_factors>1` supports MAP with dense/grouped/state_space algebra. Optional
 `factor_anchors` select a training QR reporting rotation; without them,
 the fitted optimizer coordinates are retained. Explicit anchors must name
 one observed training feature per factor, starting with `anchor` when
@@ -596,13 +596,13 @@ target. Existing MAP `transform` remains a fixed-parameter operation.
 
 ## whittle_estimate
 
-`from multimodalsrm.bayesian import whittle_estimate` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L1406)
+`from multimodalsrm.bayesian import whittle_estimate` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L1529)
 
 ```python
 whittle_estimate(
     data,
     *,
-    features,
+    n_factors,
     responses,
     priors,
     noise="diag_ou",
@@ -614,8 +614,7 @@ whittle_estimate(
     alpha=0.05,
     random_state=0,
     n_jobs=1,
-    hessian=True,
-    robust=False,
+    uncertainty="hessian",
     **options,
 )
 ```
@@ -625,20 +624,19 @@ Estimate shared response timing of the GP model in the frequency domain.
 A fast alternative to the exact MAP fit of `BayesianMultimodalSRM` for
 shared responses on regularly sampled data. See `WhittleEstimator` for the
 arguments, `WhittleEstimator.fit` for `coupling`, `surrogates`, `bootstrap`,
-`alpha`, `robust` and `hessian`, and `WhittleResult` for what is returned.
+`alpha` and `uncertainty`, and `WhittleResult` for what is returned.
 
 What it does not provide: absolute lags or widths, intervals with guaranteed
 coverage, reliable widths or standard errors when a block of samples is
 missing, or evidence of no coupling from a test that does not reject.
 ## WhittleEstimator
 
-`from multimodalsrm.bayesian import WhittleEstimator` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L397)
+`from multimodalsrm.bayesian import WhittleEstimator` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/whittle.py#L820)
 
 ```python
 WhittleEstimator(
-    data,
     *,
-    features,
+    n_factors,
     responses,
     priors,
     noise="diag_ou",
@@ -650,18 +648,16 @@ WhittleEstimator(
 )
 ```
 
-Compiled estimator for datasets that share `data`'s structure.
+Frequency-domain estimator of shared response timing.
 
-Build once and call `fit` for each dataset with the same participants,
-modalities, features and sample times; `whittle_estimate` does both for one
-dataset. See the module documentation for the procedure.
+Describe the model here and pass the recordings to `fit`. Fits of
+datasets with the same participants, modalities, features and sample times
+reuse one compiled model; `whittle_estimate` builds and fits in one call.
+See the module documentation for the procedure.
 
 Parameters
 ----------
-data : nested mapping
-    Participant to run to modality to `TimeSeries`. Each modality's samples
-    must lie on a regular grid within a run; missing samples are simply absent.
-features, responses, priors, length_scale
+n_factors, responses, priors, length_scale
     As for `BayesianMultimodalSRM`. Responses with free parameters are
     estimated; a response that has none stays fixed.
 noise : {"diag_ou", "white", "lowrank_ou"}
@@ -696,7 +692,7 @@ Samples masked in `data` are masked in the result.
 
 ```python
 WhittleEstimator.fit(
-    data=None,
+    data,
     *,
     coupling=None,
     surrogates=0,
@@ -704,18 +700,24 @@ WhittleEstimator.fit(
     alpha=0.05,
     random_state=0,
     n_jobs=1,
-    hessian=True,
-    robust=False,
+    uncertainty="hessian",
 )
 ```
 
-Estimate one dataset; `data` defaults to the data the estimator was built with.
+Estimate one dataset.
+
+The model is compiled on the first call and reused for every later
+dataset with the same participants, modalities, features and sample
+times. A different layout compiles again.
 
 Parameters
 ----------
+data : nested mapping
+    Participant to run to modality to `TimeSeries`. Each modality's samples
+    must lie on a regular grid within a run; missing samples are simply absent.
 coupling : {None, "blocks"}
     Request `"blocks"` to run `evaluate_coupling` on the observations
-    against the reference, with times in seconds, rank `min(3, features)`
+    against the reference, with times in seconds, rank `min(3, n_factors)`
     and seed 0. For Gaussian or identity responses an interior, settled
     peak delay needs p <= 0.05, a positive held-out effect interval,
     within-modality support and agreement with the diagnostic's delay
@@ -732,11 +734,6 @@ surrogates : int
     Each surrogate repeats the whole search.
 bootstrap : int
     Parametric-bootstrap replicates for standard errors; 0 skips them.
-robust : bool
-    Use a participant sandwich covariance and t intervals with one fewer
-    degree of freedom than participants. This measures roster variation
-    conditional on the shared recording. It cannot capture variation
-    across recordings. Requires the Hessian and no bootstrap.
 alpha : float
     Level for the legacy test. The block test always uses 0.05.
 random_state : int
@@ -747,12 +744,16 @@ n_jobs : int
     compiles its own copy of the model, so it pays off when a search takes
     longer than that. Leave it at 1 on a GPU: the workers would compete for
     the device's memory, and a search there is fast already.
-hessian : bool
-    Whether to compute the Hessian at the estimate. Without it the
-    inverse-Hessian standard errors and `covariance` are nan, and nothing
+uncertainty : {"hessian", "robust", "none"}
+    `"hessian"` gives inverse-Hessian standard errors. `"robust"` uses
+    a participant sandwich covariance and t intervals with one fewer
+    degree of freedom than participants. This measures roster variation
+    conditional on the shared recording. It cannot capture variation
+    across recordings, and it excludes the bootstrap. `"none"` skips the
+    Hessian: the standard errors and `covariance` are nan, and nothing
     checks that the estimate is a minimum; the estimate, the bootstrap and
-    the coupling test are the same. Its cost grows with the square of the
-    number of parameters.
+    the coupling test are the same. The Hessian's cost grows with the
+    square of the number of parameters.
 
 ### WhittleEstimator.infer_latent
 

@@ -36,7 +36,7 @@ def native_data(n_runs=3):
 
 def estimator(**updates):
     params = dict(
-        features=1,
+        n_factors=1,
         latent_dt=0.7,
         latent_pooling="population",
         latent_strength=0.2,
@@ -213,7 +213,7 @@ def test_outer_target_poisoning_changes_score_but_not_inner_selection_or_refit()
 def test_failed_candidates_keep_complete_denominators_and_inspectable_errors():
     # Break caught: dropping failed fits or allowing favorable partial scores.
     result = api("select_model")(
-        {"invalid": estimator(features=0), "valid": estimator()},
+        {"invalid": estimator(n_factors=0), "valid": estimator()},
         native_data(),
         targets={"a": ["brain"]},
         refit=False,
@@ -228,7 +228,7 @@ def test_failed_candidates_keep_complete_denominators_and_inspectable_errors():
     failed = [row for row in result.scores if row["candidate"] == "invalid"]
     assert len(failed) == 3 and all(np.isnan(row["r2"]) for row in failed)
     diagnostics = [row for row in result.folds if row["candidate"] == "invalid"]
-    assert all(row["status"] == "fit_failed" and "features" in row["error"] for row in diagnostics)
+    assert all(row["status"] == "fit_failed" and "n_factors" in row["error"] for row in diagnostics)
 
 
 def test_prediction_failure_invalidates_all_sources_for_that_model():
@@ -255,7 +255,7 @@ def test_prediction_failure_invalidates_all_sources_for_that_model():
 
 
 def test_all_invalid_candidates_and_outer_folds_remain_explicit():
-    candidates = {"bad": estimator(features=0)}
+    candidates = {"bad": estimator(n_factors=0)}
     targets = {"a": ["brain"]}
     selected = api("select_model")(candidates, native_data(), targets=targets)
     assert selected.status == "no_eligible_candidate"

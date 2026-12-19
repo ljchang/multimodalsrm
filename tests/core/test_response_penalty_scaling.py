@@ -51,7 +51,7 @@ def responses(sd=None, pooling="shared", strength=1.0):
 
 
 def fit(data, **settings):
-    options = dict(features=1, latent_dt=0.5, max_iter=300, random_state=0)
+    options = dict(n_factors=1, latent_dt=0.5, max_iter=300, random_state=0)
     options.update(settings)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")

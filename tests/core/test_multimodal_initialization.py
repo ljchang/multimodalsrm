@@ -87,7 +87,7 @@ def test_numerical_rank_fallback_is_explicit():
 def test_invalid_policy_and_paired_random_restarts():
     t = np.arange(16.0)
     data = {"a": {"train": {"x": TimeSeries(np.column_stack([np.sin(t), np.cos(t)]), t)}}}
-    kwargs = dict(features=2, latent_dt=1, n_init=3, max_iter=2, random_state=42)
+    kwargs = dict(n_factors=2, latent_dt=1, n_init=3, max_iter=2, random_state=42)
     with pytest.raises(ValueError, match="init"):
         MultimodalSRM(**kwargs, init="bad").fit(data)
     with warnings.catch_warnings():
@@ -121,12 +121,12 @@ def test_rank_fallback_preserves_random_fit_exactly_and_spectral_repeats():
     t = np.arange(16.0)
     x = np.sin(t)[:, None]
     data = {"a": {"train": {"x": TimeSeries(x, t)}}}
-    kwargs = dict(features=2, latent_dt=1, n_init=2, max_iter=3, random_state=4)
+    kwargs = dict(n_factors=2, latent_dt=1, n_init=2, max_iter=3, random_state=4)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         random = MultimodalSRM(**kwargs).fit(data)
         fallback = MultimodalSRM(**kwargs, init="spectral").fit(data)
-        spectral = MultimodalSRM(**(kwargs | dict(features=1)), init="spectral").fit(data)
+        spectral = MultimodalSRM(**(kwargs | dict(n_factors=1)), init="spectral").fit(data)
     for a, b in zip(random.restart_diagnostics_, fallback.restart_diagnostics_):
         assert a["seed"] == b["seed"]
         assert a["objective"] == b["objective"]

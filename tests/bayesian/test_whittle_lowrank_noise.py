@@ -10,6 +10,7 @@ from multimodalsrm import TimeSeries
 from multimodalsrm.bayesian import WhittleEstimator
 from multimodalsrm.bayesian.whittle import _matern32
 from multimodalsrm.bayesian.whittle_likelihood import CoherentWhittle
+from multimodalsrm.gp_align import GPAlign
 
 from .test_bayesian_whittle import (
     agreement,
@@ -59,6 +60,9 @@ def dense_nll(lik, x, e):
                 values.extend(r.conj() if st.set_sgn[s, i] < 0 else r)
                 blocks.append(noise[g, j])
         signal = moments[s][np.ix_(elements, elements)] * (w[indices] @ w[indices].T)
+        if lik.latent != "shared":
+            people = [lik.problem.groups[g][0] for g in st.key_group[indices]]
+            signal *= 1 - extras.get("fraction", 1) * np.not_equal.outer(people, people)
         covariance = signal + block_diag(*blocks)
         quadratic = np.vdot(values, np.linalg.solve(covariance, values)).real
         total += weight * (np.linalg.slogdet(covariance)[1] + quadratic)
@@ -82,7 +86,7 @@ def masked_data(design, *, split=False):
 def test_woodbury_matches_dense(taper, dt, missing, coherent):
     design = gaussian_design(dt=dt)
     data = masked_data(design) if missing else simulate(design, 3, participants=2, duration=40.0)
-    problem = WhittleEstimator(data, **spec(design)).problem
+    problem = WhittleEstimator(**spec(design))._compile(data).problem
     lik = CoherentWhittle(problem, "lowrank_ou", taper=taper, coherent=coherent)
     rng = np.random.default_rng(4)
     x = jnp.asarray(problem.initial + 0.05 * rng.normal(size=lik.n))
@@ -91,9 +95,35 @@ def test_woodbury_matches_dense(taper, dt, missing, coherent):
     assert value == pytest.approx(dense_nll(lik, x, e), rel=1e-12)
 
 
+@pytest.mark.parametrize("latent", ["partial", "idiosyncratic"])
+@pytest.mark.parametrize("factors, missing", [(1, False), (2, False), (2, True)])
+def test_participant_systems_match_dense(latent, factors, missing):
+    design = gaussian_design(dt=2.0)
+    data = simulate(design, 3, participants=2, duration=40)
+    est = GPAlign(latent=latent, noise="lowrank_ou", **spec(design, factors))._compile(data)
+    lik = est.likelihood
+    if missing:
+        # The general likelihood also handles masks. GPAlign requires complete runs.
+        lik = CoherentWhittle(est._problem(masked_data(design)), "lowrank_ou", latent=latent)
+    rng = np.random.default_rng(51)
+    x = jnp.asarray(est.problem.initial + 0.1 * rng.normal(size=lik.n))
+    e = jnp.asarray(lik.start_extras() + 0.5 * rng.normal(size=lik.n_extra))
+    value = float(lik.nll_physical(x, e, lik.data))
+    assert value == pytest.approx(dense_nll(lik, x, e), rel=1e-12)
+    if factors == 2:
+        assert est._rotations(np.r_[x, e]).shape[1] == (2 if latent == "idiosyncratic" else 1)
+        # Rotate only one participant's factors.
+        rows = [i for i, key in enumerate(est.problem.keys) if key[0] == "s0"]
+        rotated = np.array(x)
+        w = rotated[: lik.nk * 2].reshape(-1, 2)
+        w[rows] = w[rows] @ [[0, 1], [-1, 0]]
+        after = float(lik.nll_physical(jnp.asarray(rotated), e, lik.data))
+        assert (after == pytest.approx(value, rel=1e-12)) == (latent == "idiosyncratic")
+
+
 def test_zero_private_loadings_give_diag_ou():
     design = gaussian_design(dt=2.0)
-    est = WhittleEstimator(masked_data(design), noise="lowrank_ou", **spec(design))
+    est = WhittleEstimator(noise="lowrank_ou", **spec(design))._compile(masked_data(design))
     lik = est.likelihood
     diag = CoherentWhittle(est.problem, "diag_ou")
     x = jnp.asarray(est.problem.initial)
@@ -110,14 +140,16 @@ def test_zero_private_loadings_give_diag_ou():
 def test_split_group_is_rejected():
     design = gaussian_design()
     with pytest.raises(ValueError, match="one missing-sample pattern per participant and modality"):
-        WhittleEstimator(masked_data(design, split=True), noise="lowrank_ou", **spec(design))
+        WhittleEstimator(noise="lowrank_ou", **spec(design))._compile(
+            masked_data(design, split=True)
+        )
 
 
 def test_private_prior_and_length_scale_start():
     design = gaussian_design(dt=2.0)
     args = spec(design)
     args["priors"] = replace(args["priors"], loading_sd=0.4)
-    lik = WhittleEstimator(masked_data(design), noise="lowrank_ou", **args).likelihood
+    lik = WhittleEstimator(noise="lowrank_ou", **args)._compile(masked_data(design)).likelihood
     e = lik.start_extras()
     extras = lik.extras(e)
     assert np.allclose(extras["private_ell"], np.sqrt([20, 40]))
@@ -148,10 +180,10 @@ def private_data():
 def fits(private_data):
     design = gaussian_design()
     data = simulate(design, 11)
-    est = WhittleEstimator(data, noise="lowrank_ou", scan_step=7, **spec(design))
-    plain = est.fit()
+    est = WhittleEstimator(noise="lowrank_ou", scan_step=7, **spec(design))._compile(data)
+    plain = est.fit(data)
     private = est.fit(private_data, bootstrap=2)
-    diag = WhittleEstimator(data, noise="diag_ou", scan_step=7, **spec(design)).fit()
+    diag = WhittleEstimator(noise="diag_ou", scan_step=7, **spec(design)).fit(data)
     return est, private, plain, diag
 
 

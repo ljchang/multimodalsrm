@@ -26,7 +26,7 @@ def posterior():
         }
     }
     model = b.BayesianMultimodalSRM(
-        features=2,
+        n_factors=2,
         factor_anchors=ANCHORS,
         inference="posterior",
         linear_algebra="grouped",
@@ -58,7 +58,7 @@ def test_public_grouped_posterior_retains_raw_draws_and_failed_diagnostics(poste
     assert not np.shares_memory(reported, model.parameter_draws_)
     changed = copy.deepcopy(model)
     changed.factor_anchors = (("missing", "brain", 0),) * 2
-    changed.features, changed.inference = 5, "map"
+    changed.n_factors, changed.inference = 5, "map"
     assert_array_equal(changed.reported_parameter_draws(), reported)
     assert changed.infer_latent(times=[1.0, 2.0])["train"].values.shape == (2, 2)
 
@@ -67,7 +67,7 @@ def physical_model(algebra):
     """Use independent physical draws, with known equivalent rotated loadings."""
     p, x, _ = fixture(algebra=algebra)
     b = api()
-    model = b.BayesianMultimodalSRM(priors=p.priors, features=2, factor_anchors=ANCHORS)
+    model = b.BayesianMultimodalSRM(priors=p.priors, n_factors=2, factor_anchors=ANCHORS)
     model.problem_, model.adapter_ = p, p.adapter
     model.prediction_runs_ = dict(p.adapter.domains_)
     model.targets_, model.sampling_diagnostics_ = None, {"passes": False}
@@ -151,7 +151,7 @@ def test_reporting_matches_full_gaussian_with_cross_factor_covariance(algebra):
         assert_allclose(m[:, 0], expected_observed_mean, atol=1e-8)
         assert_allclose(v[:, 0], expected_observed_variance, atol=1e-8)
     # Fitted dimension, inference and anchors govern queries even after edits.
-    model.features, model.factor_anchors, model.inference = (
+    model.n_factors, model.factor_anchors, model.inference = (
         3,
         (("bad", "key", 0),),
         "map",
@@ -227,7 +227,7 @@ def test_reported_map_draws_keep_established_coordinates(features):
     from multimodalsrm.bayesian.multifactor import orientation
 
     p, x, _ = fixture(features=features)
-    model = api().BayesianMultimodalSRM(priors=p.priors, features=features)
+    model = api().BayesianMultimodalSRM(priors=p.priors, n_factors=features)
     model.problem_, model.parameter_draws_ = p, x[None, None]
     model.configuration_ = {"inference": "map"}
     expected = x.copy()

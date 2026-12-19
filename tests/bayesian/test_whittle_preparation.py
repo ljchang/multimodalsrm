@@ -17,7 +17,7 @@ def test_only_exact_map_prepares_covariance_pairs():
     data = simulate(design, 11, participants=2, duration=48.0)
     other = simulate(design, 12, participants=2, duration=48.0)
     with patch.object(CovariancePairs, "prepare", wraps=CovariancePairs.prepare) as prepare:
-        estimator = WhittleEstimator(data, noise="white", **spec(design))
+        estimator = WhittleEstimator(noise="white", **spec(design))._compile(data)
         result = estimator.fit(other, bootstrap=2)
         prepare.assert_not_called()
 

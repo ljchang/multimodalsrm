@@ -84,7 +84,7 @@ def test_cross_validate_clones_and_freezes_fold_training_statistics():
                 "rating": TimeSeries(latent[:, None], times),
             }
     estimator = MultimodalSRM(
-        features=1,
+        n_factors=1,
         latent_dt=1.0,
         latent_pooling="shared",
         responses={m: Response(Identity(), estimate=False) for m in ("brain", "rating")},

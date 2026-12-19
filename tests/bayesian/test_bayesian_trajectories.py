@@ -197,7 +197,7 @@ def test_seed_support_subsampling_and_fitted_orientation_are_preserved():
     assert np.isfinite(result.samples[:, :, result.valid]).all()
     assert result.metadata["parameter_draw_indices"] == [[0, 0], [1, 0]]
     assert_array_equal(model.sample_latent(**args)["train"].samples, result.samples)
-    model.features, model.factor_anchors, model.inference, model.linear_algebra = (
+    model.n_factors, model.factor_anchors, model.inference, model.linear_algebra = (
         1,
         (("bad", "key", 0),),
         "map",

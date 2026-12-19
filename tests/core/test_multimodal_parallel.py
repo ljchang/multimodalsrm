@@ -38,7 +38,7 @@ def data():
 
 def model(**kwargs):
     return MultimodalSRM(
-        features=2,
+        n_factors=2,
         latent_dt=2.0,
         max_iter=3,
         kernel_max_iter=2,

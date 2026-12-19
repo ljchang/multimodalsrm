@@ -31,7 +31,7 @@ def fixture(algebra="state_space", features=1, order=48, two_runs=False):
         priors=b.BayesianPriors(noise=b.Prior.lognormal(-1.0, 0.5)),
         anchor=("a", "ref", 0),
         reference_modality="ref",
-        features=features,
+        n_factors=features,
         factor_anchors=(("a", "ref", 0), ("a", "brain", 0)) if features == 2 else None,
         responses=responses,
         inference="map",

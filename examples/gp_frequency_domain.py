@@ -80,7 +80,7 @@ def main():
     )
     result = whittle_estimate(
         simulate(1),
-        features=2,
+        n_factors=2,
         responses=responses,
         priors=priors,
         length_scale=LENGTH_SCALE,

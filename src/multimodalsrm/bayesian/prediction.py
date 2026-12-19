@@ -355,7 +355,7 @@ def result_metadata(model, run, times, draws, keys, *, include_noise, draw_indic
         model.problem_.linear_algebra == "state_space"
         and not model.problem_.response_state_space.identity_only
     ):
-        approximation = model.problem_.response_state_space.metadata(model.features)
+        approximation = model.problem_.response_state_space.metadata(model.n_factors)
     if run in model.problem_.spectral_bases:
         basis = model.problem_.spectral_bases[run]
         approximation = basis.metadata()

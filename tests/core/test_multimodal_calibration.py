@@ -56,7 +56,7 @@ def test_training_reference_and_missing_modality_zero_weight():
         }
     }
     model = MultimodalSRM(
-        features=1,
+        n_factors=1,
         latent_dt=1,
         responses={m: Response(Identity(), estimate=False) for m in ["x", "y"]},
         modality_weights={"x": 1.0, "y": 0.0},
@@ -179,7 +179,7 @@ def test_kernel_calibration_preserves_existing_and_group(pooling):
         for s in ["a", "b"]
     }
     model = MultimodalSRM(
-        features=1,
+        n_factors=1,
         latent_dt=0.5,
         responses={
             "x": Response(

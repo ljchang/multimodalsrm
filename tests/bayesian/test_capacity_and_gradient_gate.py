@@ -68,16 +68,16 @@ def test_node_backends_admit_many_scalars_on_few_nodes(algebra):
 
 def test_grouped_guard_counts_nodes_times_factors():
     data = recording()
-    _prepare(model("grouped", features=2, max_observations=180), data)
+    _prepare(model("grouped", n_factors=2, max_observations=180), data)
     with pytest.raises(ValueError, match=r"180 grouped functionals.*max_observations=179"):
-        _prepare(model("grouped", features=2, max_observations=179), data)
+        _prepare(model("grouped", n_factors=2, max_observations=179), data)
 
 
 def test_state_space_guard_counts_nodes_once_across_participants_and_factors():
     data = recording()
-    _prepare(model("state_space", features=2, max_observations=90), data)
+    _prepare(model("state_space", n_factors=2, max_observations=90), data)
     with pytest.raises(ValueError, match=r"90 modality/time nodes.*max_observations=89"):
-        _prepare(model("state_space", features=2, max_observations=89), data)
+        _prepare(model("state_space", n_factors=2, max_observations=89), data)
 
 
 def test_masked_rows_and_distinct_clocks_define_nodes():
