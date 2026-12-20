@@ -72,7 +72,8 @@
     element("text", { x: (m.l + W - m.r) / 2, y: H - 4, class: "gpa-label", "text-anchor": "middle" }, svg, spec.xlabel);
     for (const mark of spec.marks || []) {
       element("line", { x1: px(mark.x), x2: px(mark.x), y1: m.t, y2: H - m.b, class: "gpa-mark" }, svg);
-      if (mark.text) element("text", { x: px(mark.x) + 4, y: m.t + 10, class: "gpa-tick" }, svg, mark.text);
+      // At the foot of the line: the curve peaks at its head.
+      if (mark.text) element("text", { x: px(mark.x) + 4, y: H - m.b - 6, class: "gpa-tick" }, svg, mark.text);
     }
     const clip = (v) => Math.max(m.t - 2, Math.min(H - m.b + 2, v));
     for (const line of spec.lines) {
