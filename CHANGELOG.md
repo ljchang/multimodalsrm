@@ -138,6 +138,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Guidance on shared nuisance signals.** The guide now describes what to
+  check before attributing a cross-modal delay to a physiological response.
+  A slow signal common to all participants can pass the block test and bias
+  the fitted peak.
+
 - **Faster timing scans in large Whittle and GPAlign fits.** From 10,000
   parameters, the pinned scan fits of a CPU fit run in separate processes.
   In threads of one process their optimizers waited on the interpreter lock.
