@@ -2,7 +2,7 @@
 
 `GPAlign` estimates how one modality's response is delayed and shaped relative to another when both are recorded at the same time, for example EEG and fMRI. It does not require different people to have anything in sync. This page builds the idea in steps: a hidden time course, its description by frequency, what a response does to it, what a slower clock does to it, how modalities align within a person, and what people can share.
 
-Every figure is a synthetic illustration made from the package's kernels and random numbers. None is a fit, and none shows that the method recovers anything. For settings and code, see [experimental GP alignment](api-guide.md#experimental-gp-alignment-of-simultaneous-recordings). `GPAlign` and its options are experimental.
+Every figure is a synthetic illustration made from the package's kernels and random numbers, and so are the three panels with sliders. None is a fit, and none shows that the method recovers anything. For settings and code, see [experimental GP alignment](api-guide.md#experimental-gp-alignment-of-simultaneous-recordings). `GPAlign` and its options are experimental.
 
 ## 1. A hidden time course
 
@@ -17,6 +17,12 @@ $$
 [![Prior draws at two length scales, their covariance against time difference, and their spectra.](assets/figures/gp-align-gaussian-process.svg)](assets/figures/gp-align-gaussian-process.svg)
 
 **Three views of one assumption.** The top panel shows one draw at each length scale. Bottom left is the covariance: with a 6 s length scale, moments 5 s apart are still alike. Bottom right is the **spectrum**, the variance the process has at each frequency. A long length scale puts the variance at low frequencies. The covariance and the spectrum carry the same information; each is the Fourier transform of the other.
+
+**Try it.** Move the length scale and watch all three views change together.
+
+<div class="gpa" data-gp-align="length-scale">This interactive panel needs JavaScript. The figure above shows the same idea.</div>
+
+The draw in this panel is a sum of 300 cosines with fixed random phases, which approximates a Gaussian process.
 
 ## 2. One frequency at a time
 
@@ -48,6 +54,12 @@ This is where timing information comes from. Two modalities driven by the same l
 - **Only relative timing is identified.** Shifting the latent and every response by the same amount changes nothing observable. Delays are reported relative to a reference modality.
 - **The band matters.** A delay can only be read at frequencies where both modalities have gain and the latent has variance. For an asymmetric response the package reports the time of the fitted response's peak, which is a property of the fitted shape and not a single delay shared by all frequencies.
 
+**Try it.** Give a Gaussian response a lag and a width. The lag moves the second series and the peak of the correlation. The width smooths the series and flattens the peak, which is why a broad response carries less timing information.
+
+<div class="gpa" data-gp-align="response">This interactive panel needs JavaScript. The figure above shows the same idea.</div>
+
+The response in this panel has unit area, so that both series share a scale; the package normalizes responses to unit energy.
+
 ## 4. Two clocks
 
 Modalities are usually sampled at different rates. A slow clock cannot tell a fast wave from a slower one that passes through the same samples.
@@ -55,6 +67,10 @@ Modalities are usually sampled at different rates. A slow clock cannot tell a fa
 [![Two waves that agree at samples taken every 2 s, and the frequency each signal frequency appears at on a 1 s and a 2 s clock.](assets/figures/gp-align-two-clocks.svg)](assets/figures/gp-align-two-clocks.svg)
 
 **Left:** sampled every 2 s, a 0.40 Hz wave and a 0.10 Hz wave give identical values. **Right:** on a 1 s clock every frequency up to 0.5 Hz appears where it is. On a 2 s clock, frequencies above 0.25 Hz fold back, so 0.40 Hz appears at 0.10 Hz.
+
+**Try it.** Choose a signal frequency and a sampling interval, and see which slower wave the samples are mistaken for.
+
+<div class="gpa" data-gp-align="aliasing">This interactive panel needs JavaScript. The figure above shows the same idea.</div>
 
 The model does not discard or pre-filter the fast modality to match the slow one. It groups the frequencies that the slow clock confuses into an **alias set** and models each set jointly, with the fast modality's coefficients at every member and the slow modality's single coefficient. This requires the slowest sampling interval to be a whole multiple of every other interval.
 

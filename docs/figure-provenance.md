@@ -28,4 +28,6 @@ python scripts/build_gp_align_figures.py
 
 Response curves call the public kernel evaluators and their Fourier transforms use trapezoidal quadrature on 6,001 nodes. Matérn paths use fixed seeds (42, 7, 11 and 3) and a Cholesky factor with diagonal jitter of $10^{-10}$. The within-person panel simulates three independent latents for 900 s on a 0.5 s grid, observes each directly every 1 s and through the default haemodynamic response every 2 s, and adds white noise with standard deviation 0.7 to unit-variance signals. The script fits no model and imports neither JAX nor research data. They are synthetic teaching illustrations, not recovery demonstrations.
 
+The three panels with sliders on that page are drawn in the browser by `docs/javascripts/gp-align.js`, styled by `docs/stylesheets/gp-align.css`, with no external library. Each signal is a sum of 300 cosines between 0 and 1 Hz with fixed pseudo-random phases (seed 42) and amplitudes from the Matérn-3/2 spectrum, normalized to unit variance. The response panel uses a unit-area Gaussian response and the exact correlation implied by those components.
+
 All figures include explanatory captions and image descriptions in their reader-facing pages. Mathematical notation is also presented as text/equations around the diagrams.
