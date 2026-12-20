@@ -34,11 +34,14 @@ difference of squared widths.
 """
 
 import hashlib
+import secrets
+import threading
 import time
 import uuid
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from multiprocessing.connection import Client, Listener, wait
 
 import numpy as np
 from scipy.linalg import cho_factor, cho_solve
@@ -65,9 +68,12 @@ TAPER = 0.2
 SCALE_LIKE = ("scale", "peak_scale", "decay", "width")
 # Iteration budget of each pinned scan fit. None uses the optimizer's own.
 SCAN_MAXITER = None
-# From this many parameters, the pinned scan fits of a plain likelihood on the
-# CPU run in separate processes. In threads of one process their optimizers
-# wait on the interpreter lock. A smaller fit does not repay starting workers.
+# From this many parameters, the pinned scan fits run their optimizers in
+# separate processes. In threads of one process the optimizers wait on the
+# interpreter lock. A smaller fit does not repay starting workers. On the CPU
+# each worker evaluates its own copy of a plain likelihood. On an accelerator
+# the parent evaluates every scan point in one batched call, which costs about
+# as much there as one point, and the workers only run the optimizers.
 SCAN_PROCESSES = 10_000
 OPTIMIZER = dict(maxiter=3000, ftol=1e-12, gtol=1e-6, maxcor=50, maxls=40)
 BOUND_TOLERANCE = 1e-3
@@ -158,6 +164,26 @@ def _scan_task(token, spec, kind, tapered, d, start, index, value, maxiter):
     lik = estimator.likelihood if tapered else estimator._untapered()
     pin = ([index], [value])
     return _plain(estimator._solve(lik, _device(d), np.asarray(start), pin=pin, maxiter=maxiter))
+
+
+def _remote_scan_task(address, authkey, slot, start, anchor, maxiter):
+    """One pinned scan fit in a worker process. The parent evaluates the objective."""
+    with Client(address, authkey=authkey) as link:
+        link.send(slot)
+        if link.recv() != "go":
+            raise RuntimeError("the batched scan was abandoned")
+
+        def value_gradient(u):
+            link.send(np.asarray(u, float))
+            return link.recv()
+
+        return _plain(_minimize(value_gradient, np.asarray(start), anchor, maxiter))
+
+
+def _accelerated():
+    """Whether JAX evaluates on an accelerator."""
+    jax, _, _, _ = runtime()
+    return jax.default_backend() != "cpu"
 
 
 def _host(tree):
@@ -589,7 +615,11 @@ class _WhittleFit:
                 return self._solve(lik, d, start, pin=([index], [value]))
 
             workers = worker_count(-1, len(grid))
-            if workers > 1 and self._scan_in_processes(lik, start):
+            if workers > 1 and len(start) >= SCAN_PROCESSES and _accelerated():
+                # One optimizer per scan point, also on a host with fewer
+                # cores: they must all be waiting for the same batch.
+                pinned = self._scan_batched(lik, d, start, index, grid)
+            elif workers > 1 and self._scan_in_processes(lik, start):
                 # Large fits: each optimizer in its own process, so that they
                 # do not take turns on the interpreter lock.
                 shared = (self._token, self._init, type(self), lik is self.likelihood, _host(d))
@@ -622,14 +652,96 @@ class _WhittleFit:
 
     def _scan_in_processes(self, lik, start):
         """Whether the pinned scan fits are large and plain enough for worker processes."""
-        jax, _, _, _ = runtime()
         known = lik is self.likelihood or lik is getattr(self, "_test_likelihood", None)
         return (
             len(start) >= SCAN_PROCESSES
             and type(lik) is CoherentWhittle
             and known
-            and jax.default_backend() == "cpu"
+            and not _accelerated()
         )
+
+    def _scan_batched(self, lik, d, start, index, grid):
+        """The pinned scan fits with one batched evaluation per step.
+
+        Each fit's optimizer runs in a worker process and asks this process
+        for values and gradients. This process waits until every unfinished
+        fit has asked, then evaluates all of them in one call. A finished
+        fit's row is evaluated again at its last point, so that the batch
+        keeps one shape.
+        """
+        jax, jnp, _, _ = runtime()
+        p = self.problem
+        function = lik.pinned_batch_value_gradient([index])
+        values = jnp.asarray(np.asarray(grid, float)[:, None])
+        points = np.tile(np.asarray(start, float), (len(grid), 1))
+        jax.block_until_ready(function(jnp.asarray(points), values, d))
+        anchor = p.indices["loading", *p.anchor] if lik.K == 1 else None
+        authkey = secrets.token_bytes(32)
+        state = dict(stop=False, error=None)
+
+        def serve(listener):
+            links = {}
+            try:
+                while len(links) < len(grid):
+                    link = listener.accept()
+                    if state["stop"]:
+                        link.close()
+                        return
+                    links[link.recv()] = link
+                for link in links.values():
+                    link.send("go")
+                active, asked = set(links), set()
+                while active and not state["stop"]:
+                    for link in wait([links[i] for i in active - asked], timeout=1.0):
+                        i = next(k for k in active if links[k] is link)
+                        try:
+                            points[i] = link.recv()
+                            asked.add(i)
+                        except (EOFError, OSError):  # the fit ended and its worker hung up
+                            active.discard(i)
+                    if active and asked == active:
+                        value, gradient = function(jnp.asarray(points), values, d)
+                        value, gradient = np.asarray(value), np.asarray(gradient)
+                        for i in asked:
+                            links[i].send((value[i], gradient[i]))
+                        asked = set()
+            except Exception as error:  # reported by the caller, after the workers
+                state["error"] = error
+            finally:
+                # A worker still waiting for an answer fails on the closed link.
+                for link in links.values():
+                    link.close()
+
+        with Listener(authkey=authkey) as listener:
+            server = threading.Thread(target=serve, args=(listener,), daemon=True)
+            server.start()
+            tasks = [
+                (listener.address, authkey, slot, np.asarray(start), anchor, SCAN_MAXITER)
+                for slot in range(len(grid))
+            ]
+            try:
+                pinned = ordered_tasks(_remote_scan_task, tasks, len(grid))
+            except Exception:
+                if state["error"] is not None:
+                    raise state["error"] from None
+                raise
+            finally:
+                state["stop"] = True
+                if server.is_alive():
+                    # A server still waiting for a worker to connect wakes on
+                    # this connection. One past that point never accepts it,
+                    # and the attempt ends when the listener closes.
+                    def wake():
+                        try:
+                            Client(listener.address, authkey=authkey).close()
+                        except Exception:
+                            pass
+
+                    threading.Thread(target=wake, daemon=True).start()
+                    server.join()
+        if state["error"] is not None:
+            raise state["error"]
+        return pinned
 
     def _solve(self, lik, d, u0, pin=None, maxiter=None):
         _, jnp, _, _ = runtime()

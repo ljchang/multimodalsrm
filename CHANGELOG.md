@@ -143,7 +143,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   In threads of one process their optimizers waited on the interpreter lock.
   On a public simultaneous EEG-fMRI recording (22 people, 54,915 parameters,
   Apple M5) a GPAlign fit went from 260 to 183 s with the same objective and
-  response peak. Smaller fits and GPU fits keep the threaded scan.
+  response peak. Smaller fits keep the threaded scan.
+
+- **Batched timing scans on a GPU.** From 10,000 parameters, a fit on an
+  accelerator evaluates every pinned scan point in one batched call, which
+  costs about as much there as one point. The optimizers run in worker
+  processes that ask the fitting process for values and gradients. The same
+  GPAlign fit on an RTX 3090 went from 941 s with the scan one point at a
+  time to 455 s, against 762 s on that workstation's CPU (1181 s before
+  these two changes), with the same objective and response peak.
 
 - **Faster R-MSRM fits with different gaps per participant.** The latent
   solver combines loading Grams by observation row when participants share
