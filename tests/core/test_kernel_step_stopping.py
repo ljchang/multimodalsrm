@@ -50,7 +50,7 @@ def responses():
 
 def fit(**settings):
     options = dict(
-        features=1,
+        n_factors=1,
         latent_dt=0.5,
         responses=responses(),
         latent_timescale=1.0,

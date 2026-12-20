@@ -46,7 +46,7 @@ def recording(seed=0, duration=40.0, run="train"):
 
 def model(edge, algebra="grouped", **settings):
     options = dict(
-        features=1,
+        n_factors=1,
         anchor=("a", "reference", 0),
         responses={
             "reference": Response(Identity(), estimate=False, pooling="shared"),

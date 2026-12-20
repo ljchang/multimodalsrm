@@ -50,7 +50,7 @@ def main():
     for participant, runs in recording(2, participants).items():
         training[participant].update(runs)
     model = MultimodalSRM(
-        features=1,
+        n_factors=1,
         latent_dt=0.5,
         latent_pooling="shared",
         responses={

@@ -26,7 +26,7 @@ def _fit(*, specific=True, mask=False, pooling="shared"):
         observed = rng.uniform(size=a.shape) > 0.1 if mask else np.ones(a.shape, bool)
         data[subject] = {"run": {"a": TimeSeries(a, times, observed), "b": TimeSeries(b, times)}}
     model = MultimodalSRM(
-        features=2,
+        n_factors=2,
         latent_dt=1.0,
         latent_pooling=pooling,
         responses={
@@ -116,7 +116,7 @@ def test_factor_report_requires_a_fit():
     from multimodalsrm import MultimodalSRM
 
     with pytest.raises(NotFittedError):
-        MultimodalSRM(features=1, latent_dt=1.0).factor_report()
+        MultimodalSRM(n_factors=1, latent_dt=1.0).factor_report()
 
 
 def test_specificity_weights_participants_like_modality_share():
@@ -139,7 +139,7 @@ def test_specificity_weights_participants_like_modality_share():
         data[subject] = {"run": {"a": TimeSeries(a, times, keep), "b": TimeSeries(b, times, keep)}}
     responses = {m: Response(Identity(), estimate=False) for m in "ab"}
     model = MultimodalSRM(
-        features=1, latent_dt=1.0, responses=responses, max_iter=60, random_state=0
+        n_factors=1, latent_dt=1.0, responses=responses, max_iter=60, random_state=0
     ).fit(data)
     report = model.factor_report()
     for modality in "ab":

@@ -195,7 +195,7 @@ def test_conditioned_model_round_trip_preserves_solver_and_physical_result(tmp_p
 
     p, _, data = fixture(algebra="grouped")
     model = BayesianMultimodalSRM(
-        features=2,
+        n_factors=2,
         priors=p.priors,
         responses=p.responses,
         inference="map",

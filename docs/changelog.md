@@ -11,10 +11,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Guidance on shared nuisance signals.** The guide now describes what to
-  check before attributing a cross-modal delay to a physiological response.
-  A slow signal common to all participants can pass the block test and bias
-  the fitted peak.
+- Experimental GPAlign options renamed around what people share:
+  `latent="idiosyncratic"` (default), `"shared"` or `"partial"`;
+  `cross_modal_coupling="none"` (default), `"within_subject"` or
+  `"across_subject"`; `response_delay="shared"` (default) or `"partial"`;
+  and `within_modality_alignment={"fmri": labels}`. They replace
+  `latent="individual"`/`"joint"`, `cross_modal`, `pooling` and `align`.
+  `latent="shared"` can be combined with `"across_subject"` coupling. The
+  anchored and operator screens are removed. Result and report keys use
+  `idiosyncratic` in place of `individual`.
+
+- Experimental GPAlign accepts `"identity"` and `"hrf"` as responses and
+  supplies default priors when none are given. Results gain `maps`,
+  `time_courses`, `times`, `screen` and `summary()`. The one-call
+  `gp_align` function is removed; use `GPAlign(...).fit()`.
+
+- The number of latent factors is now `n_factors` in `MultimodalSRM`,
+  `BayesianMultimodalSRM`, `WhittleEstimator`, `whittle_estimate` and
+  `GPAlign`, replacing `features`, and fitted estimators expose
+  `n_factors`. Models pickled with the old attribute do not load.
+
+- `WhittleEstimator.fit`, `whittle_estimate`, `GPAlign.fit` and
+  `GPAlign.fit_conditional` take `uncertainty="hessian"`, `"robust"` or
+  `"none"` in place of `robust` and `hessian`.
+
+- `WhittleEstimator` and `GPAlign` take the recordings in `fit(data)`,
+  not in the constructor, like the other estimators. The model compiles
+  on the first fit and is reused for data with the same participants,
+  features and sample times. `fit_conditional`, `select_rank` and
+  `test_pairing` also take `data`.
+
+- The GPAlign pairing test is the separate method `test_pairing`; `fit`
+  no longer takes pairing arguments and results have no `pairing` field.
+
+- Experimental GPAlign now defaults to independent participant drives.
+  It measures synchrony after fitting, accounting for reconstruction
+  attenuation and aliasing. Reports include power and modality shares by
+  frequency band. Individual fits can use `spectrum="two_matern"` to
+  learn two timescales with one response. Request `latent="partial"`
+  explicitly to reproduce the previous default. With one Gaussian or
+  dilated HRF target, `response_delay="partial"` estimates personal responses
+  and group spreads conditional on the common fit. `select_rank()`
+  compares zero, one and two cross-modal directions on held-out people.
+  Pairing results are separate from the timing status.
+
+- Experimental `GPAlign.fit(pairing=True)` and `evaluate_pairing` in
+  `multimodalsrm.gp_align` test person-specific cross-modal alignment
+  by permuting participant identities on simultaneous, coincident clocks.
+  A fixed prediction template and participant-specific regression designs
+  allow a separate pairing check across sampling rates that preserves
+  preprocessing under reassignment. Neither check establishes a response delay.
+
+- GPAlign scans timing before releasing pure fits. Joint searches keep
+  the better of the mixture and both pure models. Results identify the
+  selected mode and record the candidate objectives.
+
+- Experimental `GPAlign.fit_conditional()` estimates haemodynamic timing
+  from a fast reference and many weak target channels. It integrates over
+  participant-specific target loadings and leaves coupling untested.
+
+- Experimental `GPAlign` and `gp_align` in `multimodalsrm.gp_align` fit
+  simultaneous recordings with shared, individual or joint drives.
+  Results include conditional timing intervals, component time courses,
+  modality shares and synchrony by factor and frequency band.
 
 - **Participant uncertainty for Whittle fits.** Pass `robust=True` for
   participant-clustered standard errors and Student t intervals conditional
@@ -80,6 +139,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and nothing checks that the estimate is a minimum.
 
 ### Changed
+
+- **Guidance on shared nuisance signals.** The guide now describes what to
+  check before attributing a cross-modal delay to a physiological response.
+  A slow signal common to all participants can pass the block test and bias
+  the fitted peak.
+
+- **Faster timing scans in large Whittle and GPAlign fits.** From 10,000
+  parameters, the pinned scan fits of a CPU fit run in separate processes.
+  In threads of one process their optimizers waited on the interpreter lock.
+  On a public simultaneous EEG-fMRI recording (22 people, 54,915 parameters,
+  Apple M5) a GPAlign fit went from 260 to 183 s with the same objective and
+  response peak. Smaller fits keep the threaded scan.
+
+- **Batched timing scans on a GPU.** From 10,000 parameters, a fit on an
+  accelerator evaluates every pinned scan point in one batched call, which
+  costs about as much there as one point. The optimizers run in worker
+  processes that ask the fitting process for values and gradients. The same
+  GPAlign fit on an RTX 3090 went from 941 s with the scan one point at a
+  time to 455 s, against 762 s on that workstation's CPU (1181 s before
+  these two changes), with the same objective and response peak.
 
 - **Faster R-MSRM fits with different gaps per participant.** The latent
   solver combines loading Grams by observation row when participants share

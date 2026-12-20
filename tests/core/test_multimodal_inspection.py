@@ -10,7 +10,7 @@ def _fit(kernel, pooling="shared"):
         subject: {"rating": TimeSeries(np.sin(times / 3)[:, None], times)} for subject in ("a", "b")
     }
     return MultimodalSRM(
-        features=1,
+        n_factors=1,
         latent_dt=1,
         responses={"rating": Response(kernel, pooling=pooling, estimate=False)},
         max_iter=30,

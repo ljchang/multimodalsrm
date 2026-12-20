@@ -20,7 +20,7 @@ def recording(interval=1.0):
 
 
 def fit(**settings):
-    options = dict(features=1, latent_dt=0.5, random_state=0, max_iter=200)
+    options = dict(n_factors=1, latent_dt=0.5, random_state=0, max_iter=200)
     options.update(settings)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -54,7 +54,7 @@ def test_timescale_is_the_square_root_ratio_of_the_two_strengths():
 def test_deprecated_strength_keeps_the_earlier_ridge_default_and_warns():
     with pytest.warns(FutureWarning, match="latent_timescale"):
         model = MultimodalSRM(
-            features=1, latent_dt=0.5, temporal_strength=1e-2, random_state=0, max_iter=200
+            n_factors=1, latent_dt=0.5, temporal_strength=1e-2, random_state=0, max_iter=200
         ).fit(recording())
     assert (model.latent_ridge_, model.temporal_strength_) == (1e-4, 1e-2)
     assert model.configuration_["latent_penalty"]["latent_timescale"] == pytest.approx(10.0)
@@ -104,7 +104,7 @@ def test_timescale_is_in_timestamp_units():
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             return MultimodalSRM(
-                features=1,
+                n_factors=1,
                 latent_dt=0.5 * factor,
                 latent_timescale=timescale,
                 random_state=0,

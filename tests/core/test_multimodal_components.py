@@ -39,7 +39,7 @@ def fit_model():
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ConvergenceWarning)
         return MultimodalSRM(
-            features=2,
+            n_factors=2,
             latent_dt=0.5,
             latent_pooling="components",
             latent_strength=0,
@@ -189,7 +189,7 @@ def test_fixed_group_donors_must_agree():
 def test_components_require_named_valid_affinity_and_transitive_input_order():
     for A in [None, {"a": {}}, {"a": {"b": 1}, "b": {}, "c": {}, "d": {}}]:
         with pytest.raises(ValueError, match="affinity|symmetric"):
-            MultimodalSRM(features=2, latent_dt=0.5, latent_pooling="components").fit(
+            MultimodalSRM(n_factors=2, latent_dt=0.5, latent_pooling="components").fit(
                 data_fixture(), affinity=A
             )
     from multimodalsrm.grouping import latent_groups
@@ -227,7 +227,7 @@ def span_fixture(nonidentity=False):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ConvergenceWarning)
         model = MultimodalSRM(
-            features=1,
+            n_factors=1,
             latent_dt=0.5,
             latent_pooling="components",
             latent_strength=0,

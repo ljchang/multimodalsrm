@@ -67,7 +67,7 @@ def gamma_fixture(
         },
     )
     model = BayesianMultimodalSRM(
-        features=k,
+        n_factors=k,
         responses=responses,
         priors=priors,
         factor_anchors=tuple(("a", "ref", f) for f in range(k)) if k > 1 else None,

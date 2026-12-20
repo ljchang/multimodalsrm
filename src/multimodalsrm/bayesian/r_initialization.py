@@ -120,7 +120,7 @@ def r_initial_point(problem, seed):
                 fixed.append(modality)
         report["fixed_response_modalities"] = fixed
         fitted = MultimodalSRM(
-            features=problem.features,
+            n_factors=problem.features,
             latent_dt=report["latent_dt"],
             responses=responses,
             # Keep the penalty this initializer was measured with.

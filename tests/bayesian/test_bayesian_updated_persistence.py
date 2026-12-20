@@ -227,7 +227,7 @@ def test_full_scalar_update_uses_schema4_and_roundtrips(tmp_path):
     from dataclasses import replace
 
     group = prepared()
-    group.features, group.factor_anchors = 1, None
+    group.n_factors, group.factor_anchors = 1, None
     group.sampler = replace(group.sampler, orientation_refresh="none")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")

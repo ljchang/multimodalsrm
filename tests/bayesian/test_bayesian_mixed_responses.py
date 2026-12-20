@@ -54,7 +54,7 @@ def mixed_fixture(*, algebra="dense", order=64, features=1):
     model = b.BayesianMultimodalSRM(
         priors=priors,
         anchor=("a", "brain", 0),
-        features=features,
+        n_factors=features,
         factor_anchors=(("a", "brain", 0), ("a", "brain", 1)) if features == 2 else None,
         reference_modality="brain",
         responses=responses,

@@ -142,7 +142,7 @@ def identity_model(algebra, features=1):
         priors=dense.priors,
         anchor=dense.anchor,
         responses=dense.responses,
-        features=features,
+        n_factors=features,
         factor_anchors=(dense.anchor, ("b", "signal", 0)) if features == 2 else None,
         inference="map",
         linear_algebra=algebra,

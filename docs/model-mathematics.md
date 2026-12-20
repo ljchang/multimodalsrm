@@ -220,7 +220,7 @@ Private noise is white, or with `noise="diag_ou"` white plus one Ornstein–Uhle
 
 Standard errors come from the inverse Hessian at the estimate with the factor rotations, along which the objective is flat, removed. Peak delay and relative width follow by the delta method. The relative width of modality $m$ is $\operatorname{sign}(\Delta)\sqrt{|\Delta|}$ with $\Delta=s_m^2-s_{\text{ref}}^2$ the difference of squared response spreads; its error is taken from $\Delta$'s and is undefined where the spreads are equal.
 
-With `robust=True`, weight each participant's conditional likelihood by raising it to a power $w_i$ before integrating out the latent. The priors stay fixed. For the resulting negative log posterior $L$, Hessian $H$ and selector $P$ for response parameters, participant influence is $a_i=-P H^{-1}\partial_{w_i}\nabla L$ at all weights one. The covariance is $n/(n-1)\sum_i(a_i-\bar a)(a_i-\bar a)^\mathsf T$. Intervals use Student t with $n-1$ degrees of freedom. This first-order approximation measures participant variation conditional on one recording. It cannot measure variation common to all participants.
+With `uncertainty="robust"`, weight each participant's conditional likelihood by raising it to a power $w_i$ before integrating out the latent. The priors stay fixed. For the resulting negative log posterior $L$, Hessian $H$ and selector $P$ for response parameters, participant influence is $a_i=-P H^{-1}\partial_{w_i}\nabla L$ at all weights one. The covariance is $n/(n-1)\sum_i(a_i-\bar a)(a_i-\bar a)^\mathsf T$. Intervals use Student t with $n-1$ degrees of freedom. This first-order approximation measures participant variation conditional on one recording. It cannot measure variation common to all participants.
 
 ### The coupling test
 
@@ -240,7 +240,7 @@ for $S$ surrogates, so at least 19 are needed to reach $p=0.05$. The GP test ran
 
 | Scientific or computational choice | API setting | What changes |
 | --- | --- | --- |
-| Latent dimension | `features` | Number of columns in $Z$ and $W$ |
+| Latent dimension | `n_factors` | Number of columns in $Z$ and $W$ |
 | R grid resolution | `latent_dt` | Latent interpolation basis and numerical grid |
 | R latent smoothness | `latent_timescale` | Correlation time of the penalty on squared latent derivatives |
 | GP latent timescale | `length_scale` | Prior correlation $c_\ell$ |

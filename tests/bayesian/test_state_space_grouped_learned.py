@@ -18,7 +18,7 @@ from .test_bateman_scr import fixture as bateman_fixture
 
 def fixture(lag_only=False):
     model, _, _, original = bateman_fixture()
-    model.set_params(features=2)
+    model.set_params(n_factors=2)
     if lag_only:
         model.responses = dict(model.responses)
         model.responses["scr"] = Response.lag_only(

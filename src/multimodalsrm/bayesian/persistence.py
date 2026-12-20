@@ -132,7 +132,7 @@ def _prepare(model, training, *, conventions_from=None):
 
     length_scale, length_scale_prior = length_scale_settings(model.length_scale)
     adapter = BayesianObservationAdapter(
-        features=model.features,
+        features=model.n_factors,
         latent_dt=1.0,
         responses=model.responses,
         length_scale=length_scale,
@@ -317,7 +317,7 @@ def _validate_training_model(model, standardizer, *, rebuild=True):
     ):
         raise ValueError("inconsistent MAP draws or posterior state")
     _parameters(model, model.parameter_names_, model.map_parameters_, fit)
-    if model.features > 1:
+    if model.n_factors > 1:
         expected = orientation(model.problem_, model.map_parameters_, model.factor_anchors)
         _orientation(expected, model.factor_orientation_)
         if not _archive.same(model.factor_orientation_, model.configuration_["factor_orientation"]):
@@ -430,7 +430,7 @@ def _restore_model(state):
             ):
                 raise ValueError("invalid MAP log likelihood record")
             model.log_likelihood_draws_ = readonly_array(loglik)
-        if model.features > 1:
+        if model.n_factors > 1:
             expected = orientation(model.problem_, model.map_parameters_, model.factor_anchors)
             _orientation(expected, fit["configuration"]["factor_orientation"])
             model.factor_orientation_ = copy.deepcopy(fit["configuration"]["factor_orientation"])
@@ -443,7 +443,7 @@ def _restore_model(state):
         # Preserve original reporting coordinates, rather than replacing their
         # provenance with the reconstruction used above to validate the archive.
         model.configuration_ = copy.deepcopy(fit["configuration"])
-        if model.features > 1:
+        if model.n_factors > 1:
             model.factor_orientation_ = copy.deepcopy(fit["configuration"]["factor_orientation"])
         model.training_fit_ = copy.deepcopy(fit)
         standardizer = state["standardizer"]

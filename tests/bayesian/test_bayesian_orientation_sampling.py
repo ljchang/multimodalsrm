@@ -50,7 +50,7 @@ def refreshed_posterior():
     }
     model = BayesianMultimodalSRM(
         priors=BayesianPriors(noise=Prior.lognormal(-1.0, 0.5)),
-        features=2,
+        n_factors=2,
         factor_anchors=(("a", "brain", 1), ("a", "brain", 0)),
         inference="posterior",
         linear_algebra="grouped",
@@ -219,7 +219,7 @@ def general_k_posterior(request):
     }
     model = BayesianMultimodalSRM(
         priors=BayesianPriors(noise=Prior.lognormal(-1.0, 0.5)),
-        features=k,
+        n_factors=k,
         factor_anchors=tuple(("a", "brain", j) for j in range(k)),
         inference="posterior",
         linear_algebra="grouped",

@@ -26,7 +26,7 @@ def delay_fixture(seed=43):
 
 def delay_estimator(seed=43, **kwargs):
     return MultimodalSRM(
-        features=1,
+        n_factors=1,
         latent_dt=0.5,
         latent_pooling="shared",
         latent_strength=1,

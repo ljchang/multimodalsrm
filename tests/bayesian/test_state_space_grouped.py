@@ -33,7 +33,7 @@ def prepared(features=2, noise=0.2):
                 values[~mask] = 1e20
                 data[subject][run][modality] = TimeSeries(values, t, mask)
     model = BayesianMultimodalSRM(
-        features=features,
+        n_factors=features,
         priors=BayesianPriors(noise=Prior.lognormal(-1.0, 0.8)),
         anchor=("a", "ref", 0),
         responses={
@@ -182,7 +182,7 @@ def bateman_problem(algebra="state_space", features=2):
 
     model, _, _, data = fixture()
     model.set_params(
-        features=features,
+        n_factors=features,
         responses={
             "ref": Response(Identity(), estimate=False, pooling="shared"),
             "scr": Response(BatemanSCR(0.7, 2.0, 0.1), estimate=False, pooling="shared"),

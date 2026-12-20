@@ -809,7 +809,7 @@ matters when noise is autocorrelated. `lag_starts` is the number of
 starting lags tried across each lag's bounds.
 
 Request `coupling="blocks"` to run `evaluate_coupling` against the
-reference with times in seconds, rank `min(3, model.features)` and seed 0.
+reference with times in seconds, rank `min(3, model.n_factors)` and seed 0.
 For Gaussian or identity responses an interior, settled peak delay needs
 p <= 0.05, a positive held-out effect interval, within-modality support
 and agreement with the diagnostic's delay interval inside ±6 s.

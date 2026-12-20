@@ -61,7 +61,7 @@ def fixture(algebra="state_space", order=64):
         bounds={"rise": (0.4, 1.2), "decay": (1.5, 3.0), "lag": (-0.5, 0.5)},
     )
     model = BayesianMultimodalSRM(
-        features=1,
+        n_factors=1,
         anchor=("a", "ref", 0),
         reference_modality="ref",
         responses={"ref": Response(Identity(), estimate=False, pooling="shared"), "scr": response},

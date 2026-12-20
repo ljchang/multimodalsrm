@@ -49,7 +49,7 @@ def prepare_calibration(model, data, *, search=None, sampler=None, random_state=
             ]
         )
         count = mask.sum(axis=0)
-        if np.any(count < model.features + 1):
+        if np.any(count < model.n_factors + 1):
             raise ValueError(
                 "each calibration feature needs at least features + 1 eligible observations"
             )

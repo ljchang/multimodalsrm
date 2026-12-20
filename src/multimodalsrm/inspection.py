@@ -211,7 +211,7 @@ def factor_report(model):
     """
     check_is_fitted(model, ["loadings_", "observation_blocks_", "_training_latent_arrays_"])
     latents, loadings = model._training_latent_arrays_, model.loadings_
-    features = model.features
+    features = model.n_factors
     modalities = [m for m in model.responses_ if any(m in mods for mods in loadings.values())]
     shared = model.latent_pooling == "shared"
     unwhiten = None

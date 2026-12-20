@@ -125,7 +125,7 @@ def dataset():
 def estimator(arm):
     algebra, metric = arm.split("_")
     return BayesianMultimodalSRM(
-        features=2,
+        n_factors=2,
         factor_anchors=ANCHORS,
         anchor=ANCHORS[0],
         reference_modality="brain",

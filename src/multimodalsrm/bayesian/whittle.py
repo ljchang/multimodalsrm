@@ -20,7 +20,7 @@ Procedure
     4. Standard errors come from the inverse Hessian, with the rotation of
        factors held fixed, and by the delta method for peak delays and widths.
        ``bootstrap`` adds parametric-bootstrap standard errors. Alternatively
-       ``robust=True`` gives participant-robust errors and t intervals.
+       ``uncertainty="robust"`` gives participant-robust errors and t intervals.
     5. ``coupling="blocks"`` checks each estimated modality against the reference
        on the original observations. The legacy alternative, ``surrogates``, tests
        each estimated modality's coupling to the others:
@@ -33,10 +33,15 @@ relative to a reference modality, and widths as the signed root of the
 difference of squared widths.
 """
 
+import hashlib
+import secrets
+import threading
 import time
 import uuid
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from multiprocessing.connection import Client, Listener, wait
 
 import numpy as np
 from scipy.linalg import cho_factor, cho_solve
@@ -53,7 +58,7 @@ from ..coupling import (
     _check_coupling,
     _width_status,
 )
-from ..data import TimeSeries
+from ..data import TimeSeries, normalize_data
 from ..kernels import Gaussian, Identity
 from ..lags import peak_delay
 from ._backend import runtime
@@ -61,6 +66,15 @@ from .whittle_likelihood import NOISE, CoherentWhittle
 
 TAPER = 0.2
 SCALE_LIKE = ("scale", "peak_scale", "decay", "width")
+# Iteration budget of each pinned scan fit. None uses the optimizer's own.
+SCAN_MAXITER = None
+# From this many parameters, the pinned scan fits run their optimizers in
+# separate processes. In threads of one process the optimizers wait on the
+# interpreter lock. A smaller fit does not repay starting workers. On the CPU
+# each worker evaluates its own copy of a plain likelihood. On an accelerator
+# the parent evaluates every scan point in one batched call, which costs about
+# as much there as one point, and the workers only run the optimizers.
+SCAN_PROCESSES = 10_000
 OPTIMIZER = dict(maxiter=3000, ftol=1e-12, gtol=1e-6, maxcor=50, maxls=40)
 BOUND_TOLERANCE = 1e-3
 ANCHOR_TOLERANCE = 1e-4  # fraction of the anchor's starting magnitude
@@ -132,14 +146,63 @@ REJECTED = 1e300
 _WORKER = {}
 
 
-def _worker_estimator(token, spec):
+def _worker_estimator(token, spec, kind=None):
     import jax
 
     jax.config.update("jax_enable_x64", True)
     if token not in _WORKER:
         _WORKER.clear()
-        _WORKER[token] = WhittleEstimator(**spec)
+        spec = dict(spec)
+        data = spec.pop("data")
+        _WORKER[token] = (kind or WhittleEstimator)(**spec)._compile(data)
     return _WORKER[token]
+
+
+def _scan_task(token, spec, kind, tapered, d, start, index, value, maxiter):
+    """One pinned scan fit, in a worker process."""
+    estimator = _worker_estimator(token, spec, kind)
+    lik = estimator.likelihood if tapered else estimator._untapered()
+    pin = ([index], [value])
+    return _plain(estimator._solve(lik, _device(d), np.asarray(start), pin=pin, maxiter=maxiter))
+
+
+def _remote_scan_task(address, authkey, slot, start, anchor, maxiter):
+    """One pinned scan fit in a worker process. The parent evaluates the objective."""
+    with Client(address, authkey=authkey) as link:
+        link.send(slot)
+        if link.recv() != "go":
+            raise RuntimeError("the batched scan was abandoned")
+
+        def value_gradient(u):
+            link.send(np.asarray(u, float))
+            return link.recv()
+
+        return _plain(_minimize(value_gradient, np.asarray(start), anchor, maxiter))
+
+
+def _accelerated():
+    """Whether JAX evaluates on an accelerator."""
+    jax, _, _, _ = runtime()
+    return jax.default_backend() != "cpu"
+
+
+def _host(tree):
+    """Copy the arrays of nested dicts, lists and tuples to NumPy, for another process."""
+    if isinstance(tree, dict):
+        return {key: _host(value) for key, value in tree.items()}
+    if isinstance(tree, (list, tuple)):
+        return type(tree)(_host(value) for value in tree)
+    return np.asarray(tree) if hasattr(tree, "__jax_array__") or hasattr(tree, "dtype") else tree
+
+
+def _device(tree):
+    """The inverse of _host inside the worker."""
+    _, jnp, _, _ = runtime()
+    if isinstance(tree, dict):
+        return {key: _device(value) for key, value in tree.items()}
+    if isinstance(tree, (list, tuple)):
+        return type(tree)(_device(value) for value in tree)
+    return jnp.asarray(tree) if isinstance(tree, np.ndarray) else tree
 
 
 def _surrogate_task(token, spec, coefficients, x0):
@@ -163,7 +226,14 @@ def _plain(fit):
     return {k: np.asarray(v) if k == "u" else v for k, v in fit.items()}
 
 
-def _minimize(value_gradient, u0, anchor=None):
+def _uncertainty(choice, choices=("hessian", "robust", "none")):
+    """Whether to compute the Hessian and whether to use participant-robust errors."""
+    if choice not in choices:
+        raise ValueError("uncertainty must be " + " or ".join(f'"{c}"' for c in choices))
+    return choice != "none", choice == "robust"
+
+
+def _minimize(value_gradient, u0, anchor=None, maxiter=None):
     """One L-BFGS-B run. Reject non-finite evaluations and sign-anchor underflow."""
     count, bad = [0], [0]
 
@@ -181,7 +251,13 @@ def _minimize(value_gradient, u0, anchor=None):
             return REJECTED, np.zeros(len(u))
         return value, gradient
 
-    result = minimize(evaluate, u0, jac=True, method="L-BFGS-B", options=OPTIMIZER)
+    result = minimize(
+        evaluate,
+        u0,
+        jac=True,
+        method="L-BFGS-B",
+        options=dict(OPTIMIZER, maxiter=maxiter or OPTIMIZER["maxiter"]),
+    )
     stop = {0: "converged", 1: "budget"}.get(int(result.status), "line search")
     gradient = float(np.max(np.abs(result.jac)))
     return _ended(result.x, float(result.fun), gradient, stop, count[0], bad[0])
@@ -394,85 +470,70 @@ class WhittleResult:
         return "\n".join(lines)
 
 
-class WhittleEstimator:
-    """Compiled estimator for datasets that share ``data``'s structure.
+def _signature(data):
+    """What a compiled model is tied to, and a digest of the observations.
 
-    Build once and call ``fit`` for each dataset with the same participants,
-    modalities, features and sample times; ``whittle_estimate`` does both for one
-    dataset. See the module documentation for the procedure.
-
-    Parameters
-    ----------
-    data : nested mapping
-        Participant to run to modality to ``TimeSeries``. Each modality's samples
-        must lie on a regular grid within a run; missing samples are simply absent.
-    features, responses, priors, length_scale
-        As for ``BayesianMultimodalSRM``. Responses with free parameters are
-        estimated; a response that has none stays fixed.
-    noise : {"diag_ou", "white", "lowrank_ou"}
-        Private noise. ``"diag_ou"`` adds one Ornstein-Uhlenbeck process per
-        feature to white noise. ``"lowrank_ou"`` also adds a Matern-3/2 latent
-        per participant and modality, with a loading per feature and a length
-        scale per modality. Within each run the group's features must share
-        one missing-sample pattern.
-    reference : str, optional
-        Modality that timing is reported against. Defaults to the first modality
-        with a fixed response, or the first modality.
-    scan_step : float
-        Largest spacing of the lag grid, in timestamp units.
-    scan_points : int
-        Number of grid values for a scale parameter, spaced by ratio.
-    response_quadrature_order : int
-        Quadrature order for response families without a closed form.
+    The layout lists participants, runs, modalities, feature counts and sample
+    times. The digest changes when any value or mask does, including data
+    edited in place.
     """
+    layout, content = [], hashlib.blake2b(digest_size=16)
+    for s, runs in normalize_data(data).items():
+        for run, views in runs.items():
+            for m, y in views.items():
+                layout.append((s, run, m, y.values.shape[1], y.times.tobytes()))
+                content.update(np.ascontiguousarray(y.values).tobytes())
+                content.update(np.ascontiguousarray(y.mask).tobytes())
+    return layout, content.digest()
 
-    def __init__(
+
+class _WhittleFit:
+    """Problem, likelihood, optimization and response uncertainty common to both estimators."""
+
+    _signed = None  # layout and digest of the data the model was compiled with
+    _same = False  # whether the latest data are those observations
+    problem = None
+    likelihood = None
+
+    def _ready(self, data):
+        """Compile for ``data``, or reuse the compiled model when its layout is the same.
+
+        Returns the problem and the likelihood data for ``data``.
+        """
+        if data is None:
+            raise ValueError("data is required")
+        layout, content = _signature(data)
+        if self._signed is None or layout != self._signed[0]:
+            self._compile(data)
+        self._same = content == self._signed[1]
+        if self._same:
+            return self.problem, self.likelihood.data
+        problem = self._problem(data)
+        return problem, self.likelihood.data_for(problem)
+
+    def _setup(
         self,
         data,
-        *,
-        features,
+        n_factors,
         responses,
         priors,
-        noise="diag_ou",
-        length_scale=3.0,
-        reference=None,
-        scan_step=2.5,
-        scan_points=4,
-        response_quadrature_order=16,
+        noise,
+        length_scale,
+        reference,
+        response_quadrature_order,
+        latent,
+        spectrum="single",
     ):
-        if noise not in NOISE:
-            raise ValueError(f"noise must be one of {NOISE}")
-        if not np.isfinite(scan_step) or scan_step <= 0:
-            raise ValueError("scan_step must be positive")
-        if _count(scan_points, "scan_points") < 2:
-            raise ValueError("scan_points must be at least 2")
         self._spec = dict(
-            features=features,
+            n_factors=n_factors,
             responses=responses,
             priors=priors,
             length_scale=length_scale,
-            response_quadrature_order=response_quadrature_order,
-        )
-        self._data = data
-        self._fitted = None
-        # What a worker process needs to rebuild this estimator.
-        self._token = uuid.uuid4().hex
-        self._init = dict(
-            data=data,
-            features=features,
-            responses=responses,
-            priors=priors,
-            noise=noise,
-            length_scale=length_scale,
-            reference=reference,
-            scan_step=scan_step,
-            scan_points=scan_points,
             response_quadrature_order=response_quadrature_order,
         )
         self.problem = p = self._problem(data)
         self.noise = noise
-        self.likelihood = CoherentWhittle(p, noise, taper=TAPER)
-        self._test_likelihood = None
+        self.likelihood = CoherentWhittle(p, noise, taper=TAPER, latent=latent, spectrum=spectrum)
         self._gradient = None
         self.free = {
             (m, q): p.indices["filter", m, q]
@@ -488,22 +549,7 @@ class WhittleEstimator:
         self.reference = reference or (fixed[0] if fixed else p.modalities[0])
         # The Gamma tail quantile has no second derivative in JAX.
         self._finite_differences = any("shape" in q for _, q in self.free)
-        self.scans = {}
-        for m in self.estimated:
-            names = p.responses[m].free_parameters
-            q = "lag" if "lag" in names else next((s for s in SCALE_LIKE if s in names), None)
-            if q is None:
-                continue
-            lo, hi = p.bounds[self.free[m, q]]
-            if q == "lag":
-                count = max(3, int(np.ceil((hi - lo) / scan_step)))
-                grid = lo + (np.arange(count) + 0.5) * (hi - lo) / count
-            else:
-                steps = (np.arange(scan_points) + 0.5) / scan_points
-                grid = np.exp(np.log(lo) + steps * np.log(hi / lo))
-            self.scans[m, q] = grid
 
-    # ---- pieces --------------------------------------------------------------------------
     def _problem(self, data):
         """The package's own problem (parameter vector, priors, transforms) for ``data``."""
         from .model import BayesianMultimodalSRM
@@ -514,7 +560,7 @@ class WhittleEstimator:
             type(r.initial_kernel()) in (Identity, Gaussian) for r in spec["responses"].values()
         )
         model = BayesianMultimodalSRM(
-            features=spec["features"],
+            n_factors=spec["n_factors"],
             anchor=None,
             factor_anchors=None,
             responses=spec["responses"],
@@ -531,12 +577,173 @@ class WhittleEstimator:
             warnings.simplefilter("ignore")
             return _prepare(model, data)[1]
 
-    def _untapered(self):
-        if self._test_likelihood is None:
-            self._test_likelihood = CoherentWhittle(self.problem, self.noise, taper=0.0)
-        return self._test_likelihood
+    def _scan_grid(self, scan_step, scan_points):
+        scans = {}
+        p = self.problem
+        for m in self.estimated:
+            names = p.responses[m].free_parameters
+            q = "lag" if "lag" in names else next((s for s in SCALE_LIKE if s in names), None)
+            if q is None:
+                continue
+            lo, hi = p.bounds[self.free[m, q]]
+            if q == "lag":
+                count = max(3, int(np.ceil((hi - lo) / scan_step)))
+                grid = lo + (np.arange(count) + 0.5) * (hi - lo) / count
+            else:
+                steps = (np.arange(scan_points) + 0.5) / scan_points
+                grid = np.exp(np.log(lo) + steps * np.log(hi / lo))
+            scans[m, q] = grid
+        return scans
 
-    def _solve(self, lik, d, u0, pin=None):
+    def _search(self, lik, d, x0):
+        """Pinned scans and releases. Returns the best released run, the scans and all runs."""
+        p = self.problem
+        runs, profiles, best = [], {}, None
+        start = np.concatenate([p.to_unconstrained(_interior(p, x0)), lik.start_extras()])
+        _, jnp, _, _ = runtime()
+        if not self.scans:
+            best = self._solve(lik, d, start)
+            runs.append(best)
+        for (m, q), grid in self.scans.items():
+            index = self.free[m, q]
+
+            # The scan points are independent fits of one compiled function.
+            # Small fits compile it once and run in threads that share it:
+            # the compiled evaluations release the interpreter lock. Inside a
+            # worker process the scan stays serial, like any nested request.
+            def pin(value, index=index):
+                return self._solve(lik, d, start, pin=([index], [value]))
+
+            workers = worker_count(-1, len(grid))
+            if workers > 1 and len(start) >= SCAN_PROCESSES and _accelerated():
+                # One optimizer per scan point, also on a host with fewer
+                # cores: they must all be waiting for the same batch.
+                pinned = self._scan_batched(lik, d, start, index, grid)
+            elif workers > 1 and self._scan_in_processes(lik, start):
+                # Large fits: each optimizer in its own process, so that they
+                # do not take turns on the interpreter lock.
+                shared = (self._token, self._init, type(self), lik is self.likelihood, _host(d))
+                tasks = [
+                    (*shared, np.asarray(start), int(index), float(value), SCAN_MAXITER)
+                    for value in grid
+                ]
+                pinned = ordered_tasks(_scan_task, tasks, workers)
+            elif workers > 1:
+                first = jnp.asarray(np.asarray([grid[0]], float))
+                lik.pinned_value_gradient([index])(jnp.asarray(start), first, d)
+                with ThreadPoolExecutor(workers) as pool:
+                    pinned = list(pool.map(pin, grid))
+            else:
+                pinned = [pin(value) for value in grid]
+            # A failed scan point has no objective to compare.
+            k = int(np.argmin([np.inf if r["failed"] else r["objective"] for r in pinned]))
+            u = np.array(pinned[k]["u"])
+            v = lik.physical(u)
+            v[index] = grid[k]
+            u[: lik.n] = p.to_unconstrained(_interior(p, v[: lik.n]))
+            released = self._solve(lik, d, u)
+            runs += pinned + [released]
+            profiles[m, q] = dict(grid=grid.tolist(), objective=[r["objective"] for r in pinned])
+            if best is None or _better(released, best):
+                best = released
+            start = best["u"]
+        best = self._orient(lik, d, x0, best, runs)
+        return best, profiles, runs
+
+    def _scan_in_processes(self, lik, start):
+        """Whether the pinned scan fits are large and plain enough for worker processes."""
+        known = lik is self.likelihood or lik is getattr(self, "_test_likelihood", None)
+        return (
+            len(start) >= SCAN_PROCESSES
+            and type(lik) is CoherentWhittle
+            and known
+            and not _accelerated()
+        )
+
+    def _scan_batched(self, lik, d, start, index, grid):
+        """The pinned scan fits with one batched evaluation per step.
+
+        Each fit's optimizer runs in a worker process and asks this process
+        for values and gradients. This process waits until every unfinished
+        fit has asked, then evaluates all of them in one call. A finished
+        fit's row is evaluated again at its last point, so that the batch
+        keeps one shape.
+        """
+        jax, jnp, _, _ = runtime()
+        p = self.problem
+        function = lik.pinned_batch_value_gradient([index])
+        values = jnp.asarray(np.asarray(grid, float)[:, None])
+        points = np.tile(np.asarray(start, float), (len(grid), 1))
+        jax.block_until_ready(function(jnp.asarray(points), values, d))
+        anchor = p.indices["loading", *p.anchor] if lik.K == 1 else None
+        authkey = secrets.token_bytes(32)
+        state = dict(stop=False, error=None)
+
+        def serve(listener):
+            links = {}
+            try:
+                while len(links) < len(grid):
+                    link = listener.accept()
+                    if state["stop"]:
+                        link.close()
+                        return
+                    links[link.recv()] = link
+                for link in links.values():
+                    link.send("go")
+                active, asked = set(links), set()
+                while active and not state["stop"]:
+                    for link in wait([links[i] for i in active - asked], timeout=1.0):
+                        i = next(k for k in active if links[k] is link)
+                        try:
+                            points[i] = link.recv()
+                            asked.add(i)
+                        except (EOFError, OSError):  # the fit ended and its worker hung up
+                            active.discard(i)
+                    if active and asked == active:
+                        value, gradient = function(jnp.asarray(points), values, d)
+                        value, gradient = np.asarray(value), np.asarray(gradient)
+                        for i in asked:
+                            links[i].send((value[i], gradient[i]))
+                        asked = set()
+            except Exception as error:  # reported by the caller, after the workers
+                state["error"] = error
+            finally:
+                # A worker still waiting for an answer fails on the closed link.
+                for link in links.values():
+                    link.close()
+
+        with Listener(authkey=authkey) as listener:
+            server = threading.Thread(target=serve, args=(listener,), daemon=True)
+            server.start()
+            tasks = [
+                (listener.address, authkey, slot, np.asarray(start), anchor, SCAN_MAXITER)
+                for slot in range(len(grid))
+            ]
+            try:
+                pinned = ordered_tasks(_remote_scan_task, tasks, len(grid))
+            except Exception:
+                if state["error"] is not None:
+                    raise state["error"] from None
+                raise
+            finally:
+                state["stop"] = True
+                if server.is_alive():
+                    # A server still waiting for a worker to connect wakes on
+                    # this connection. One past that point never accepts it,
+                    # and the attempt ends when the listener closes.
+                    def wake():
+                        try:
+                            Client(listener.address, authkey=authkey).close()
+                        except Exception:
+                            pass
+
+                    threading.Thread(target=wake, daemon=True).start()
+                    server.join()
+        if state["error"] is not None:
+            raise state["error"]
+        return pinned
+
+    def _solve(self, lik, d, u0, pin=None, maxiter=None):
         _, jnp, _, _ = runtime()
         p = self.problem
         anchor = p.indices["loading", *p.anchor] if lik.K == 1 else None
@@ -544,7 +751,8 @@ class WhittleEstimator:
             return _minimize(lambda u: lik.value_gradient(jnp.asarray(u), d), u0, anchor)
         function = lik.pinned_value_gradient(pin[0])
         values = jnp.asarray(np.asarray(pin[1], float))
-        return _minimize(lambda u: function(jnp.asarray(u), values, d), u0, anchor)
+        budget = maxiter or SCAN_MAXITER
+        return _minimize(lambda u: function(jnp.asarray(u), values, d), u0, anchor, budget)
 
     def _orient_anchor(self, lik, d, x0, best, runs):
         """Retry a one-factor fit whose positive sign anchor collapsed."""
@@ -577,7 +785,7 @@ class WhittleEstimator:
         best["anchor_restarts"] = restarts
         return best
 
-    def _orient(self, lik, d, x0, best, runs):
+    def _orient(self, lik, d, x0, best, runs, *, screen=False):
         """Check the global sign anchor and each distinct single-modality reversal."""
         if lik.K != 1 or best["failed"]:
             return best
@@ -592,7 +800,7 @@ class WhittleEstimator:
                 continue
             flips[m] = [i for i, key in enumerate(p.keys) if (key[1] == m) != (p.anchor[1] == m)]
         filters = list(self.free.values())
-        restarts, updates = 0, []
+        restarts, checks, updates = 0, 0, []
         while flips:
             incumbent = best
             x = lik.physical(incumbent["u"])
@@ -606,7 +814,13 @@ class WhittleEstimator:
                     if reset:
                         start[filters] = p.initial[filters]
                     u = p.to_unconstrained(_interior(p, start))
-                    trial = self._solve(lik, d, np.concatenate([u, x[lik.n :]]))
+                    u = np.concatenate([u, x[lik.n :]])
+                    if screen:
+                        # GPAlign releases only flips already better before optimization.
+                        checks += 1
+                        if not float(lik.value_gradient(u, d)[0]) < incumbent["objective"]:
+                            continue
+                    trial = self._solve(lik, d, u)
                     runs.append(trial)
                     restarts += 1
                     failed |= trial["failed"]
@@ -626,34 +840,10 @@ class WhittleEstimator:
             # A new optimum changes the sign comparisons, including for other modalities.
             best = self._orient_anchor(lik, d, x0, best, runs)
             anchors += best["anchor_restarts"]
+        if screen:
+            best["relative_checks"] = checks
         best.update(anchor_restarts=anchors, relative_restarts=restarts, relative_updates=updates)
         return best
-
-    def _search(self, lik, d, x0):
-        """Pinned scans and releases. Returns the best released run, the scans and all runs."""
-        p = self.problem
-        runs, profiles, best = [], {}, None
-        start = np.concatenate([p.to_unconstrained(_interior(p, x0)), lik.start_extras()])
-        if not self.scans:
-            best = self._solve(lik, d, start)
-            runs.append(best)
-        for (m, q), grid in self.scans.items():
-            index = self.free[m, q]
-            pinned = [self._solve(lik, d, start, pin=([index], [value])) for value in grid]
-            # A failed scan point has no objective to compare.
-            k = int(np.argmin([np.inf if r["failed"] else r["objective"] for r in pinned]))
-            u = np.array(pinned[k]["u"])
-            v = lik.physical(u)
-            v[index] = grid[k]
-            u[: lik.n] = p.to_unconstrained(_interior(p, v[: lik.n]))
-            released = self._solve(lik, d, u)
-            runs += pinned + [released]
-            profiles[m, q] = dict(grid=grid.tolist(), objective=[r["objective"] for r in pinned])
-            if best is None or _better(released, best):
-                best = released
-            start = best["u"]
-        best = self._orient(lik, d, x0, best, runs)
-        return best, profiles, runs
 
     def _hessian(self, v, d):
         lik = self.likelihood
@@ -671,18 +861,21 @@ class WhittleEstimator:
             H[:, i] = (upper - lower) / (2 * h)
         return H, "central differences"
 
+    def _loading_groups(self):
+        return [slice(None)]
+
     def _rotations(self, v):
         """Orthonormal basis of the factor rotations, which leave the objective unchanged."""
         lik = self.likelihood
         K, nk, vectors = lik.K, lik.nk, []
         W = v[: nk * K].reshape(nk, K)
-        for a in range(K):
-            for b in range(a + 1, K):
-                direction = np.zeros(len(v))
-                block = np.zeros((nk, K))
-                block[:, a], block[:, b] = W[:, b], -W[:, a]
-                direction[: nk * K] = block.ravel()
-                vectors.append(direction)
+        for rows in self._loading_groups():
+            for a in range(K):
+                for b in range(a + 1, K):
+                    direction = np.zeros(len(v))
+                    block = direction[: nk * K].reshape(nk, K)
+                    block[rows, a], block[rows, b] = W[rows, b], -W[rows, a]
+                    vectors.append(direction)
         if not vectors:
             return None
         # Only the directions the loadings actually span: a factor with no loadings has none.
@@ -783,6 +976,102 @@ class WhittleEstimator:
                     hits.append(f"{label} length scale[{m}]={length:.3g}")
         return hits, modalities
 
+    def _extras(self, lik, v):
+        _, jnp, _, _ = runtime()
+        return {k: np.asarray(a) for k, a in lik.extras(jnp.asarray(v[lik.n :])).items()}
+
+
+class WhittleEstimator(_WhittleFit):
+    """Frequency-domain estimator of shared response timing.
+
+    Describe the model here and pass the recordings to ``fit``. Fits of
+    datasets with the same participants, modalities, features and sample times
+    reuse one compiled model; ``whittle_estimate`` builds and fits in one call.
+    See the module documentation for the procedure.
+
+    Parameters
+    ----------
+    n_factors, responses, priors, length_scale
+        As for ``BayesianMultimodalSRM``. Responses with free parameters are
+        estimated; a response that has none stays fixed.
+    noise : {"diag_ou", "white", "lowrank_ou"}
+        Private noise. ``"diag_ou"`` adds one Ornstein-Uhlenbeck process per
+        feature to white noise. ``"lowrank_ou"`` also adds a Matern-3/2 latent
+        per participant and modality, with a loading per feature and a length
+        scale per modality. Within each run the group's features must share
+        one missing-sample pattern.
+    reference : str, optional
+        Modality that timing is reported against. Defaults to the first modality
+        with a fixed response, or the first modality.
+    scan_step : float
+        Largest spacing of the lag grid, in timestamp units.
+    scan_points : int
+        Number of grid values for a scale parameter, spaced by ratio.
+    response_quadrature_order : int
+        Quadrature order for response families without a closed form.
+    """
+
+    def __init__(
+        self,
+        *,
+        n_factors,
+        responses,
+        priors,
+        noise="diag_ou",
+        length_scale=3.0,
+        reference=None,
+        scan_step=2.5,
+        scan_points=4,
+        response_quadrature_order=16,
+    ):
+        if noise not in NOISE:
+            raise ValueError(f"noise must be one of {NOISE}")
+        if not np.isfinite(scan_step) or scan_step <= 0:
+            raise ValueError("scan_step must be positive")
+        if _count(scan_points, "scan_points") < 2:
+            raise ValueError("scan_points must be at least 2")
+        self._fitted = None
+        self._options = dict(
+            n_factors=n_factors,
+            responses=responses,
+            priors=priors,
+            noise=noise,
+            length_scale=length_scale,
+            reference=reference,
+            scan_step=scan_step,
+            scan_points=scan_points,
+            response_quadrature_order=response_quadrature_order,
+        )
+
+    def _compile(self, data):
+        """Build the problem and likelihood for these participants, features and clocks."""
+        o = self._options
+        self._data = data
+        self._signed = _signature(data)
+        # What a worker process needs to rebuild this estimator.
+        self._token = uuid.uuid4().hex
+        self._init = dict(o, data=data)
+        self._setup(
+            data,
+            o["n_factors"],
+            o["responses"],
+            o["priors"],
+            o["noise"],
+            o["length_scale"],
+            o["reference"],
+            o["response_quadrature_order"],
+            "shared",
+        )
+        self._test_likelihood = None
+        self.scans = self._scan_grid(o["scan_step"], o["scan_points"])
+        return self
+
+    # ---- pieces --------------------------------------------------------------------------
+    def _untapered(self):
+        if self._test_likelihood is None:
+            self._test_likelihood = CoherentWhittle(self.problem, self.noise, taper=0.0)
+        return self._test_likelihood
+
     def _noise(self, x, extras):
         p = self.problem
         white = np.array([x[p.indices["noise", s, m]] for s, m in p.groups])
@@ -804,10 +1093,6 @@ class WhittleEstimator:
                     private_length_scale=float(extras["private_ell"][j]),
                 )
         return out
-
-    def _extras(self, lik, v):
-        _, jnp, _, _ = runtime()
-        return {k: np.asarray(a) for k, a in lik.extras(jnp.asarray(v[lik.n :])).items()}
 
     def _surrogate(self, lik, d, modality, rng, offsets):
         """Phase-randomise one modality's coefficients about its fitted mean.
@@ -938,7 +1223,7 @@ class WhittleEstimator:
     # ---- the procedure -------------------------------------------------------------------
     def fit(
         self,
-        data=None,
+        data,
         *,
         coupling=None,
         surrogates=0,
@@ -946,16 +1231,22 @@ class WhittleEstimator:
         alpha=0.05,
         random_state=0,
         n_jobs=1,
-        hessian=True,
-        robust=False,
+        uncertainty="hessian",
     ):
-        """Estimate one dataset; ``data`` defaults to the data the estimator was built with.
+        """Estimate one dataset.
+
+        The model is compiled on the first call and reused for every later
+        dataset with the same participants, modalities, features and sample
+        times. A different layout compiles again.
 
         Parameters
         ----------
+        data : nested mapping
+            Participant to run to modality to ``TimeSeries``. Each modality's samples
+            must lie on a regular grid within a run; missing samples are simply absent.
         coupling : {None, "blocks"}
             Request ``"blocks"`` to run ``evaluate_coupling`` on the observations
-            against the reference, with times in seconds, rank ``min(3, features)``
+            against the reference, with times in seconds, rank ``min(3, n_factors)``
             and seed 0. For Gaussian or identity responses an interior, settled
             peak delay needs p <= 0.05, a positive held-out effect interval,
             within-modality support and agreement with the diagnostic's delay
@@ -972,11 +1263,6 @@ class WhittleEstimator:
             Each surrogate repeats the whole search.
         bootstrap : int
             Parametric-bootstrap replicates for standard errors; 0 skips them.
-        robust : bool
-            Use a participant sandwich covariance and t intervals with one fewer
-            degree of freedom than participants. This measures roster variation
-            conditional on the shared recording. It cannot capture variation
-            across recordings. Requires the Hessian and no bootstrap.
         alpha : float
             Level for the legacy test. The block test always uses 0.05.
         random_state : int
@@ -987,12 +1273,16 @@ class WhittleEstimator:
             compiles its own copy of the model, so it pays off when a search takes
             longer than that. Leave it at 1 on a GPU: the workers would compete for
             the device's memory, and a search there is fast already.
-        hessian : bool
-            Whether to compute the Hessian at the estimate. Without it the
-            inverse-Hessian standard errors and ``covariance`` are nan, and nothing
+        uncertainty : {"hessian", "robust", "none"}
+            ``"hessian"`` gives inverse-Hessian standard errors. ``"robust"`` uses
+            a participant sandwich covariance and t intervals with one fewer
+            degree of freedom than participants. This measures roster variation
+            conditional on the shared recording. It cannot capture variation
+            across recordings, and it excludes the bootstrap. ``"none"`` skips the
+            Hessian: the standard errors and ``covariance`` are nan, and nothing
             checks that the estimate is a minimum; the estimate, the bootstrap and
-            the coupling test are the same. Its cost grows with the square of the
-            number of parameters.
+            the coupling test are the same. The Hessian's cost grows with the
+            square of the number of parameters.
         """
         _, jnp, _, _ = runtime()
         from .fitting import initial_points
@@ -1000,23 +1290,20 @@ class WhittleEstimator:
         surrogates = _replicates(surrogates, "surrogates")
         _check_coupling(coupling, surrogates)
         bootstrap = _replicates(bootstrap, "bootstrap")
+        hessian, robust = _uncertainty(uncertainty)
+        problem, d = self._ready(data)
         df = None
         if robust:
-            if bootstrap or not hessian:
-                raise ValueError("robust=True requires hessian=True and bootstrap=0")
+            if bootstrap:
+                raise ValueError('uncertainty="robust" requires bootstrap=0')
             df = len({s for s, _ in self.problem.groups}) - 1
             if df < 1:
-                raise ValueError("robust=True requires at least two participants")
+                raise ValueError('uncertainty="robust" requires at least two participants')
         seed = _count(random_state, "random_state")
         if not 0 < alpha < 1:
             raise ValueError("alpha must lie strictly between 0 and 1")
         started = time.perf_counter()
         lik, p = self.likelihood, self.problem
-        if data is None:
-            data, problem, d = self._data, p, lik.data
-        else:
-            problem = self._problem(data)
-            d = lik.data_for(problem)
         x0 = initial_points(problem, 1, seed)[0]
         best, profiles, runs = self._search(lik, d, x0)
         searched = time.perf_counter()
@@ -1406,7 +1693,7 @@ class WhittleEstimator:
 def whittle_estimate(
     data,
     *,
-    features,
+    n_factors,
     responses,
     priors,
     noise="diag_ou",
@@ -1418,8 +1705,7 @@ def whittle_estimate(
     alpha=0.05,
     random_state=0,
     n_jobs=1,
-    hessian=True,
-    robust=False,
+    uncertainty="hessian",
     **options,
 ):
     """Estimate shared response timing of the GP model in the frequency domain.
@@ -1427,15 +1713,14 @@ def whittle_estimate(
     A fast alternative to the exact MAP fit of ``BayesianMultimodalSRM`` for
     shared responses on regularly sampled data. See ``WhittleEstimator`` for the
     arguments, ``WhittleEstimator.fit`` for ``coupling``, ``surrogates``, ``bootstrap``,
-    ``alpha``, ``robust`` and ``hessian``, and ``WhittleResult`` for what is returned.
+    ``alpha`` and ``uncertainty``, and ``WhittleResult`` for what is returned.
 
     What it does not provide: absolute lags or widths, intervals with guaranteed
     coverage, reliable widths or standard errors when a block of samples is
     missing, or evidence of no coupling from a test that does not reject.
     """
     estimator = WhittleEstimator(
-        data,
-        features=features,
+        n_factors=n_factors,
         responses=responses,
         priors=priors,
         noise=noise,
@@ -1444,12 +1729,12 @@ def whittle_estimate(
         **options,
     )
     return estimator.fit(
+        data,
         coupling=coupling,
         surrogates=surrogates,
         bootstrap=bootstrap,
         alpha=alpha,
         random_state=random_state,
         n_jobs=n_jobs,
-        hessian=hessian,
-        robust=robust,
+        uncertainty=uncertainty,
     )

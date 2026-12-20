@@ -185,7 +185,7 @@ class MultimodalSRM(BaseEstimator):
 
     def __init__(
         self,
-        features=10,
+        n_factors=10,
         *,
         latent_dt,
         responses=None,
@@ -212,7 +212,7 @@ class MultimodalSRM(BaseEstimator):
         edge_observations="include",
         response_penalty_scaling="likelihood",
     ):
-        self.features = features
+        self.n_factors = n_factors
         self.latent_dt = latent_dt
         self.responses = responses
         self.latent_pooling = latent_pooling
@@ -292,7 +292,7 @@ class MultimodalSRM(BaseEstimator):
             or self.kernel_tol <= 0
         ):
             raise ValueError("kernel_tol must be None or positive finite")
-        for name in ["features", "max_iter", "n_init", "kernel_max_iter"]:
+        for name in ["n_factors", "max_iter", "n_init", "kernel_max_iter"]:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
@@ -658,8 +658,8 @@ class MultimodalSRM(BaseEstimator):
         W = {
             s: {
                 m: local_rng.normal(
-                    scale=1 / np.sqrt(self.features),
-                    size=(len(self.preprocessing_[s][m]["mean"]), self.features),
+                    scale=1 / np.sqrt(self.n_factors),
+                    size=(len(self.preprocessing_[s][m]["mean"]), self.n_factors),
                 )
                 for m in mods
             }
@@ -692,7 +692,7 @@ class MultimodalSRM(BaseEstimator):
                     blocks,
                     self.run_grids_,
                     self.subjects_,
-                    self.features,
+                    self.n_factors,
                     self.latent_pooling,
                     self.affinity_,
                 )
@@ -708,7 +708,7 @@ class MultimodalSRM(BaseEstimator):
                 self.run_grids_,
                 self.subjects_,
                 W,
-                self.features,
+                self.n_factors,
                 self.latent_pooling,
                 self.latent_strength,
                 self.latent_ridge_,
@@ -748,7 +748,7 @@ class MultimodalSRM(BaseEstimator):
                     self.run_grids_,
                     self.subjects_,
                     W,
-                    self.features,
+                    self.n_factors,
                     self.latent_pooling,
                     self.latent_strength,
                     self.latent_ridge_,
@@ -796,7 +796,7 @@ class MultimodalSRM(BaseEstimator):
                                 self.run_grids_,
                                 self.subjects_,
                                 W,
-                                self.features,
+                                self.n_factors,
                                 self.latent_pooling,
                                 self.latent_strength,
                                 self.latent_ridge_,

@@ -27,7 +27,7 @@ def prepared(features=3, algebra="grouped"):
     p, x, data = fixture(features, algebra)
     model = BayesianMultimodalSRM(
         priors=p.priors,
-        features=features,
+        n_factors=features,
         responses=p.responses,
         max_observations=p.adapter.max_observations,
         factor_anchors=tuple(p.keys[:features]),

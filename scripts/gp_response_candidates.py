@@ -142,7 +142,7 @@ def candidate_model(
     )
     # Brain lag is fixed at zero; a filtered reference does not require Identity.
     return BayesianMultimodalSRM(
-        features=features,
+        n_factors=features,
         responses=responses,
         priors=priors,
         reference_modality="brain",

@@ -159,7 +159,7 @@ def dataset(args):
             streams[modality] = TimeSeries(values, t, mask)
         data[subject] = {"run": streams}
     model = BayesianMultimodalSRM(
-        features=args.factors,
+        n_factors=args.factors,
         responses=responses,
         priors=BayesianPriors(
             noise=Prior.lognormal(np.log(0.3), 0.7),

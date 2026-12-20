@@ -720,7 +720,7 @@ def estimate_responses(
     starting lags tried across each lag's bounds.
 
     Request ``coupling="blocks"`` to run ``evaluate_coupling`` against the
-    reference with times in seconds, rank ``min(3, model.features)`` and seed 0.
+    reference with times in seconds, rank ``min(3, model.n_factors)`` and seed 0.
     For Gaussian or identity responses an interior, settled peak delay needs
     p <= 0.05, a positive held-out effect interval, within-modality support
     and agreement with the diagnostic's delay interval inside ±6 s.
@@ -894,7 +894,7 @@ def _fit_responses(
     coupling = None
     coupling_results = {}
     if blocks:
-        coupling_results = _block_results(data, reference, estimated, model.features, kernels)
+        coupling_results = _block_results(data, reference, estimated, model.n_factors, kernels)
         status = "tested"
     elif surrogates:
         # Tested on the first round, whose loadings were fitted under the starting responses.

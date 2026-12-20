@@ -15,7 +15,7 @@ from .test_multimodal_fit import fixture
 def fit_default(data=None, **kwargs):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ConvergenceWarning)
-        return MultimodalSRM(features=2, latent_dt=1, max_iter=3, random_state=4, **kwargs).fit(
+        return MultimodalSRM(n_factors=2, latent_dt=1, max_iter=3, random_state=4, **kwargs).fit(
             fixture() if data is None else data
         )
 

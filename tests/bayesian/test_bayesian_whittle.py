@@ -94,7 +94,7 @@ def spec(modalities, factors=2):
     priors = BayesianPriors(
         noise=Prior.lognormal(np.log(0.5), 1.0), loading_sd=1.0, offset_sd=1.0, filters=filters
     )
-    return dict(features=factors, responses=responses, priors=priors, length_scale=LENGTH_SCALE)
+    return dict(n_factors=factors, responses=responses, priors=priors, length_scale=LENGTH_SCALE)
 
 
 def drop(data, name, keep):
@@ -118,8 +118,8 @@ def gaussian_design(**changes):
 def gaussian():
     design = gaussian_design()
     data = simulate(design, 11)
-    estimator = WhittleEstimator(data, noise="white", **spec(design))
-    return design, data, estimator, estimator.fit()
+    estimator = WhittleEstimator(noise="white", **spec(design))._compile(data)
+    return design, data, estimator, estimator.fit(data)
 
 
 def test_tukey_window_has_unit_mean_square_and_tapers_both_ends():
@@ -141,7 +141,9 @@ def test_expected_periodogram_is_the_transformed_time_domain_covariance():
     keep[[5, 6, 13]] = False
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        estimator = WhittleEstimator(drop(data, "slow", keep), noise="white", **spec(design))
+        estimator = WhittleEstimator(noise="white", **spec(design))._compile(
+            drop(data, "slow", keep)
+        )
     problem, likelihood = estimator.problem, estimator.likelihood
     st = likelihood.struct["run"]
     x = jnp.asarray(problem.initial)
@@ -177,7 +179,7 @@ def test_expected_periodogram_is_the_transformed_time_domain_covariance():
 
 
 def moments(data, design, x=None, *, coherent=True, taper=0.0, width=None):
-    problem = WhittleEstimator(data, noise="white", **spec(design)).problem
+    problem = WhittleEstimator(noise="white", **spec(design))._compile(data).problem
     x = np.array(problem.initial)
     x[problem.indices["filter", "b", "lag"]] = 0.0
     if width is not None:
@@ -222,8 +224,8 @@ def test_relative_width_error_is_undefined_where_the_spreads_are_equal():
         a=modality(Gaussian(2.0, 0.0), 2, 0.4),
         b=modality(Gaussian(2.0, 1.0), 2, 0.4, free=GAUSSIAN),
     )
-    estimator = WhittleEstimator(
-        simulate(design, 6, participants=2, duration=40.0), noise="white", **spec(design)
+    estimator = WhittleEstimator(noise="white", **spec(design))._compile(
+        simulate(design, 6, participants=2, duration=40.0)
     )
     problem = estimator.problem
     x = np.array(problem.initial)
@@ -303,8 +305,8 @@ def test_whittle_blocks_use_stored_data_once_even_with_bootstrap():
 def test_whittle_blocks_use_replacement_observations(gaussian):
     design, _, estimator, _ = gaussian
     data = simulate(design, 5)
-    plain = estimator.fit(data, hessian=False)
-    result = estimator.fit(data, coupling="blocks", hessian=False)
+    plain = estimator.fit(data, uncertainty="none")
+    result = estimator.fit(data, coupling="blocks", uncertainty="none")
     assert np.array_equal(plain.x, result.x)
     assert not plain.coupling_results
     assert result.coupling_results == {"slow": evaluate_coupling(data, "fast", "slow", rank=2)}
@@ -312,8 +314,8 @@ def test_whittle_blocks_use_replacement_observations(gaussian):
 
 
 def test_too_few_surrogates_cannot_establish_a_lag(gaussian):
-    _, _, estimator, _ = gaussian
-    result = estimator.fit(surrogates=3, random_state=0)
+    _, data, estimator, _ = gaussian
+    result = estimator.fit(data, surrogates=3, random_state=0)
     test = result.coupling["slow"]
     assert test["p"] == pytest.approx(0.25) and test["surrogates"] == 3
     assert test["z"] < -5 and len(test["lags"]) == 3
@@ -424,8 +426,8 @@ def test_infer_latent_with_mixed_sampling_rates():
         slow=modality(Gaussian(2.2, 1.0), 4, 0.40, free=GAUSSIAN, dt=2.0),
     )
     data = simulate(design, 21, participants=5, duration=240.0)
-    estimator = WhittleEstimator(data, noise="white", **spec(design))
-    result = estimator.fit()
+    estimator = WhittleEstimator(noise="white", **spec(design))._compile(data)
+    result = estimator.fit(data)
     latent = estimator.infer_latent(result)["run"]
     assert np.allclose(np.diff(latent.times), 1.0) and len(latent.times) == 240
     assert (
@@ -490,8 +492,8 @@ def test_bootstrap_replicates_keep_masked_samples():
     data["s0"]["run"]["fast"] = TimeSeries(series.values, series.times, mask)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        estimator = WhittleEstimator(data, noise="white", **spec(design))
-        result = estimator.fit(bootstrap=2)
+        estimator = WhittleEstimator(noise="white", **spec(design))._compile(data)
+        result = estimator.fit(data, bootstrap=2)
     replicate = estimator.simulate(result.x, np.random.default_rng(0))
     assert np.array_equal(replicate["s0"]["run"]["fast"].mask, mask)
     assert replicate["s0"]["run"]["fast"].values.shape == series.values.shape
@@ -557,26 +559,39 @@ def test_covariance_uses_eigen_cutoff_and_counts(
 def test_worker_processes_reproduce_the_serial_surrogates_and_bootstrap():
     design = gaussian_design()
     data = simulate(design, 3, participants=3, duration=80.0)
-    estimator = WhittleEstimator(data, noise="white", **spec(design))
-    serial = estimator.fit(surrogates=3, bootstrap=3)
-    parallel = estimator.fit(surrogates=3, bootstrap=3, n_jobs=2)
+    estimator = WhittleEstimator(noise="white", **spec(design))._compile(data)
+    serial = estimator.fit(data, surrogates=3, bootstrap=3)
+    parallel = estimator.fit(data, surrogates=3, bootstrap=3, n_jobs=2)
     assert serial.coupling["slow"]["objectives"] == parallel.coupling["slow"]["objectives"]
     assert serial.coupling["slow"]["lags"] == parallel.coupling["slow"]["lags"]
     assert serial.bootstrap["se"] == parallel.bootstrap["se"]
     assert serial.peak_delay["slow"].se_bootstrap == parallel.peak_delay["slow"].se_bootstrap
     with pytest.raises(ValueError, match="n_jobs"):
-        estimator.fit(surrogates=3, n_jobs=0)
+        estimator.fit(data, surrogates=3, n_jobs=0)
 
 
-def test_fit_rejects_data_with_another_structure(gaussian):
-    design, data, estimator, _ = gaussian
-    keep = np.ones(200, bool)
-    keep[50] = False
-    with pytest.raises(ValueError, match="structure differs"):
-        estimator.fit(drop(data, "slow", keep))
-    shorter = simulate(design, 11, duration=150.0)
-    with pytest.raises(ValueError, match="structure differs"):
-        estimator.fit(shorter)
+def test_fit_reuses_one_layout_and_compiles_again_for_another():
+    design = gaussian_design()
+    data = simulate(design, 11, participants=2, duration=120.0)
+    estimator = WhittleEstimator(noise="white", **spec(design))
+    assert estimator.problem is None
+    first = estimator.fit(data, uncertainty="none")
+    compiled = estimator.likelihood
+    again = simulate(design, 12, participants=2, duration=120.0)
+    assert estimator.fit(again, uncertainty="none").objective != first.objective
+    assert estimator.likelihood is compiled
+    # Values edited in place are new observations, not the compiled ones.
+    series = data["s0"]["run"]["slow"]
+    data["s0"]["run"]["slow"] = TimeSeries(series.values[::-1].copy(), series.times)
+    assert estimator.fit(data, uncertainty="none").objective != first.objective
+    assert estimator.likelihood is compiled
+    shorter = simulate(design, 11, participants=2, duration=90.0)
+    result = estimator.fit(shorter, uncertainty="none")
+    assert estimator.likelihood is not compiled
+    fresh = whittle_estimate(shorter, noise="white", uncertainty="none", **spec(design))
+    assert result.objective == fresh.objective
+    with pytest.raises(ValueError, match="data is required"):
+        estimator.fit(None)
 
 
 def test_irregular_sample_times_are_rejected():
@@ -587,7 +602,7 @@ def test_irregular_sample_times_are_rejected():
     times[7] += 0.3
     data["s0"]["run"]["slow"] = TimeSeries(np.asarray(series.values), times)
     with pytest.raises(ValueError, match="regular grid"):
-        WhittleEstimator(data, **spec(design))
+        WhittleEstimator(**spec(design))._compile(data)
 
 
 def test_sampling_intervals_must_be_nested():
@@ -597,7 +612,7 @@ def test_sampling_intervals_must_be_nested():
     )
     data = simulate(design, 17, participants=2, duration=60.0)
     with pytest.raises(ValueError, match="whole multiple of every other interval"):
-        WhittleEstimator(data, **spec(design))
+        WhittleEstimator(**spec(design))._compile(data)
 
 
 def test_grid_checks_do_not_loosen_with_large_timestamps():
@@ -618,10 +633,12 @@ def test_grid_checks_do_not_loosen_with_large_timestamps():
 
     data = simulate(design, 18, participants=2, duration=60.0)
     with pytest.raises(ValueError, match="regular grid"):
-        WhittleEstimator(shifted(data, 1e9, "slow", 0.3, sample=7), **spec(design))
-    estimator = WhittleEstimator(shifted(data, 1e9), noise="white", **spec(design))
-    with pytest.raises(ValueError, match="structure differs"):
-        estimator.fit(shifted(data, 1e9, "slow", 100.0))
+        WhittleEstimator(**spec(design))._compile(shifted(data, 1e9, "slow", 0.3, sample=7))
+    from multimodalsrm.bayesian.whittle import _signature
+
+    # A shift of one modality is a different layout even at large timestamps.
+    assert _signature(shifted(data, 1e9))[0] != _signature(shifted(data, 1e9, "slow", 100.0))[0]
+    assert _signature(shifted(data, 1e9))[0] == _signature(shifted(data, 1e9))[0]
 
 
 def test_noise_length_scale_bounds_do_not_depend_on_run_order():
@@ -632,7 +649,7 @@ def test_noise_length_scale_bounds_do_not_depend_on_run_order():
     for order in (("a", "b"), ("b", "a")):
         runs = dict(a=short, b=long)
         data = {s: {name: runs[name][s]["run"] for name in order} for s in short}
-        likelihood = WhittleEstimator(data, **spec(design)).likelihood
+        likelihood = WhittleEstimator(**spec(design))._compile(data).likelihood
         bounds.append((likelihood.ell_lo, likelihood.ell_hi))
     assert np.array_equal(bounds[0][0], bounds[1][0])
     assert np.allclose(np.exp(bounds[0][1]), 60.0) and np.allclose(np.exp(bounds[1][1]), 60.0)
@@ -644,7 +661,7 @@ def test_a_run_without_a_modality_is_rejected_with_a_clear_message():
     for s in data:
         data[s]["other"] = {"fast": data[s]["run"]["fast"]}
     with pytest.raises(ValueError, match="runs that lack a modality are not supported"):
-        WhittleEstimator(data, **spec(design))
+        WhittleEstimator(**spec(design))._compile(data)
 
 
 def test_timing_needs_an_estimated_reference_to_pass_its_own_test():
@@ -653,16 +670,16 @@ def test_timing_needs_an_estimated_reference_to_pass_its_own_test():
         slow=modality(Gaussian(2.2, -1.5), 4, 0.35, free=GAUSSIAN),
     )
     data = simulate(design, 22, participants=3, duration=120.0)
-    estimator = WhittleEstimator(data, noise="white", reference="fast", **spec(design))
-    checked = estimator.fit(coupling="blocks", hessian=False)
+    estimator = WhittleEstimator(noise="white", reference="fast", **spec(design))._compile(data)
+    checked = estimator.fit(data, coupling="blocks", uncertainty="none")
     assert set(checked.coupling_results) == {"slow"}
     assert checked.coupling_results["slow"].reference == "fast"
     assert checked.peak_delay["fast"].status == "unavailable (reference relative to itself)"
     assert checked.peak_delay["slow"].status.startswith("unavailable (")
     with patch.object(estimator, "_bounds", return_value=(["fast.width=0.5"], {"fast"})):
-        bounded = estimator.fit(coupling="blocks", hessian=False)
+        bounded = estimator.fit(data, coupling="blocks", uncertainty="none")
     assert bounded.peak_delay["slow"].status == bounded.relative_width["slow"].status == "at bound"
-    passed = estimator.fit(surrogates=2, alpha=0.5)
+    passed = estimator.fit(data, surrogates=2, alpha=0.5)
     assert [t["p"] for t in passed.coupling.values()] == pytest.approx([1 / 3, 1 / 3])
     assert passed.peak_delay["slow"].established and passed.peak_delay["fast"].value == 0.0
     original = estimator._surrogate
@@ -672,7 +689,7 @@ def test_timing_needs_an_estimated_reference_to_pass_its_own_test():
         return d if modality == "fast" else original(lik, d, modality, rng, offsets)
 
     estimator._surrogate = reference_looks_uncoupled
-    failed = estimator.fit(surrogates=2, alpha=0.5)
+    failed = estimator.fit(data, surrogates=2, alpha=0.5)
     assert failed.coupling["fast"]["p"] == 1.0
     assert failed.coupling["slow"]["p"] == pytest.approx(1 / 3)
     assert failed.peak_delay["slow"].status == "not established (fast coupling test p = 1.00)"
@@ -681,24 +698,24 @@ def test_timing_needs_an_estimated_reference_to_pass_its_own_test():
 def test_arguments_are_validated(gaussian):
     design, data, estimator, _ = gaussian
     with pytest.raises(ValueError, match="noise must be one of"):
-        WhittleEstimator(data, noise="lowrank", **spec(design))
+        WhittleEstimator(noise="lowrank", **spec(design))._compile(data)
     with pytest.raises(ValueError, match="reference must name a modality"):
-        WhittleEstimator(data, reference="absent", **spec(design))
+        WhittleEstimator(reference="absent", **spec(design))._compile(data)
     fixed = dict(design, slow=modality(Gaussian(2.2, -1.5), 4, 0.35))
     with pytest.raises(ValueError, match="no response has free parameters"):
-        WhittleEstimator(data, **spec(fixed))
+        WhittleEstimator(**spec(fixed))._compile(data)
     for arguments in (dict(surrogates=-1), dict(bootstrap=1.5), dict(surrogates=True)):
         with pytest.raises(ValueError, match="non-negative integer"):
-            estimator.fit(**arguments)
+            estimator.fit(data, **arguments)
     for arguments in (dict(surrogates=1), dict(bootstrap=1)):
         with pytest.raises(ValueError, match="must be 0 or at least 2"):
-            estimator.fit(**arguments)
+            estimator.fit(data, **arguments)
     with pytest.raises(ValueError, match="alpha"):
-        estimator.fit(alpha=1.0)
+        estimator.fit(data, alpha=1.0)
     with pytest.raises(ValueError, match="cannot be requested together"):
-        estimator.fit(coupling="blocks", surrogates=19)
+        estimator.fit(data, coupling="blocks", surrogates=19)
     with pytest.raises(ValueError, match="coupling must be"):
-        estimator.fit(coupling="other")
+        estimator.fit(data, coupling="other")
 
 
 def test_search_endpoints_say_how_they_ended(gaussian, monkeypatch):
@@ -738,8 +755,10 @@ def test_anchor_restart_recovers_the_one_factor_orientation(seed, upper):
     # Both releases used to sacrifice the positive loading. Only seed 3 lost its SE.
     design = gaussian_design()
     data = simulate(design, seed, participants=3, duration=100.0, factors=1)
-    estimator = WhittleEstimator(data, noise="white", scan_step=7.0, **spec(design, factors=1))
-    result = estimator.fit(random_state=seed)
+    estimator = WhittleEstimator(noise="white", scan_step=7.0, **spec(design, factors=1))._compile(
+        data
+    )
+    result = estimator.fit(data, random_state=seed)
     anchor = result.keys.index(estimator.problem.anchor)
     assert result.objective < upper
     assert result.loadings[anchor, 0] > 0.01
@@ -753,7 +772,7 @@ def test_anchor_restart_cannot_hide_a_remaining_boundary(monkeypatch):
     design = gaussian_design()
     data = simulate(design, 3, participants=3, duration=100.0, factors=1)
     data = dict(reversed(data.items()))  # The sign anchor need not be the first loading.
-    estimator = WhittleEstimator(data, scan_step=7.0, **spec(design, factors=1))
+    estimator = WhittleEstimator(scan_step=7.0, **spec(design, factors=1))._compile(data)
     p = estimator.problem
     anchor = p.indices["loading", *p.anchor]
     calls = []
@@ -772,7 +791,7 @@ def test_anchor_restart_cannot_hide_a_remaining_boundary(monkeypatch):
         return _ended(u0, 6.0, gradient, "converged", 1, 0)
 
     monkeypatch.setattr(estimator, "_solve", solve)
-    result = estimator.fit(hessian=False)
+    result = estimator.fit(data, uncertainty="none")
     assert result.objective == 5.0 and result.search["anchor_restarts"] == 2
     nk = estimator.likelihood.nk
     other = np.arange(nk) != anchor
@@ -802,7 +821,7 @@ def test_relative_sign_release_recovers_opposite_polarities_between_lag_pins():
     free = {"lag": ((-24.0, 24.0), Prior.normal(0.0, 5.0), 0.0)}
     design = dict(fast=modality(kernel, 1, 0.7), slow=modality(kernel, 1, 0.7, free=free))
     result = whittle_estimate(
-        data, **spec(design, 1), noise="white", scan_step=12.0, random_state=0, hessian=False
+        data, **spec(design, 1), noise="white", scan_step=12.0, random_state=0, uncertainty="none"
     )
     assert abs(result.peak_delay["slow"].value) < 0.1
     for w, (_, m, _) in zip(result.loadings[:, 0], result.keys):
@@ -817,7 +836,7 @@ def test_relative_sign_search_rechecks_other_modalities_and_preserves_the_anchor
     design = gaussian_design()
     design.update(left=design["fast"], right=design["fast"])
     data = simulate(design, 1, participants=2, duration=60.0, factors=1)
-    estimator = WhittleEstimator(data, reference="left", noise="white", **spec(design, 1))
+    estimator = WhittleEstimator(reference="left", noise="white", **spec(design, 1))._compile(data)
     p = estimator.problem
     anchor = p.anchor[1]
     others = set(p.modalities) - {anchor}
@@ -834,7 +853,7 @@ def test_relative_sign_search_rechecks_other_modalities_and_preserves_the_anchor
         return _ended(u0, objective, 0.0, "converged", 1, 0)
 
     monkeypatch.setattr(estimator, "_solve", solve)
-    result = estimator.fit(hessian=False)
+    result = estimator.fit(data, uncertainty="none")
     assert others in seen
     assert result.objective == 0 and result.search["settled"]
     assert len(result.search["relative_updates"]) == 2
@@ -847,7 +866,7 @@ def test_relative_sign_check_on_a_tie_or_failure(monkeypatch, case):
 
     design = gaussian_design()
     data = simulate(design, 1, participants=2, duration=60.0, factors=1)
-    estimator = WhittleEstimator(data, noise="white", **spec(design, 1))
+    estimator = WhittleEstimator(noise="white", **spec(design, 1))._compile(data)
 
     def solve(lik, d, u0, pin=None):
         reversed_sign = np.any(lik.physical(u0)[: lik.nk] < 0)
@@ -858,7 +877,7 @@ def test_relative_sign_check_on_a_tie_or_failure(monkeypatch, case):
         return _ended(u0, objective, gradient, "converged", 1, 0)
 
     monkeypatch.setattr(estimator, "_solve", solve)
-    result = estimator.fit(hessian=False)
+    result = estimator.fit(data, uncertainty="none")
     if case == "settles":
         assert result.objective < 1.0 and result.search["settled"]
         assert result.search["relative_restarts"] == 4
@@ -875,7 +894,7 @@ def test_small_objective_decrease_is_not_stationarity_with_a_tight_prior():
     data = simulate(design, 0, participants=3, duration=100.0, factors=1)
     options = spec(design, factors=1)
     options["priors"].filters["slow"]["width"] = Prior.lognormal(np.log(1.65), 1e-9)
-    result = whittle_estimate(data, noise="white", scan_step=7.0, hessian=False, **options)
+    result = whittle_estimate(data, noise="white", scan_step=7.0, uncertainty="none", **options)
     assert result.search["stop"] == "converged"
     assert result.search["gradient"] > max(1e-3, 1e-6 * abs(result.objective))
     assert not result.search["settled"]
@@ -884,8 +903,8 @@ def test_small_objective_decrease_is_not_stationarity_with_a_tight_prior():
 
 
 def test_ordinary_search_and_timing_stay_settled(gaussian):
-    _, _, estimator, result = gaussian
-    tested = estimator.fit(surrogates=2, alpha=0.5, hessian=False)
+    _, data, estimator, result = gaussian
+    tested = estimator.fit(data, surrogates=2, alpha=0.5, uncertainty="none")
     assert tested.search == result.search
     assert result.search["stop"] == "converged" and result.search["settled"]
     assert result.search["unsettled"] == tested.coupling["slow"]["unsettled"] == 0
@@ -895,7 +914,7 @@ def test_ordinary_search_and_timing_stay_settled(gaussian):
 
 
 def test_unsettled_coupling_search_on_the_data_cannot_establish_timing(gaussian, monkeypatch):
-    _, _, estimator, _ = gaussian
+    _, data, estimator, _ = gaussian
     search = estimator._search
     untapered = estimator._untapered()
     observed = untapered.data_for(estimator.problem)
@@ -908,7 +927,7 @@ def test_unsettled_coupling_search_on_the_data_cannot_establish_timing(gaussian,
         return best, profiles, runs
 
     monkeypatch.setattr(estimator, "_search", unsettled_data)
-    result = estimator.fit(surrogates=2, alpha=0.5, hessian=False)
+    result = estimator.fit(data, surrogates=2, alpha=0.5, uncertainty="none")
     assert result.search["settled"] and result.coupling["slow"]["p"] <= 0.5
     assert result.coupling["slow"]["unsettled"] == 1
     assert result.peak_delay["slow"].status == "not converged"
@@ -926,7 +945,7 @@ def test_an_unsettled_search_is_reported_and_establishes_nothing(monkeypatch):
         warnings.simplefilter("ignore")
         result = whittle_estimate(data, noise="white", surrogates=2, alpha=0.5, **spec(design))
         checked = whittle_estimate(
-            data, noise="white", coupling="blocks", hessian=False, **spec(design)
+            data, noise="white", coupling="blocks", uncertainty="none", **spec(design)
         )
     assert checked.peak_delay["slow"].status == "not converged"
     assert result.search["stop"] == "budget" and not result.search["settled"]
@@ -938,7 +957,7 @@ def test_an_unsettled_search_is_reported_and_establishes_nothing(monkeypatch):
 
 def test_a_failed_search_never_wins_and_cannot_pass_the_coupling_test(gaussian, monkeypatch):
     design, data, _, _ = gaussian
-    estimator = WhittleEstimator(data, noise="white", **spec(design))
+    estimator = WhittleEstimator(noise="white", **spec(design))._compile(data)
     solve = estimator._solve
     lost = dict(objective=np.nan, gradient=np.nan, stop="non-finite", failed=True, settled=False)
 
@@ -948,7 +967,7 @@ def test_a_failed_search_never_wins_and_cannot_pass_the_coupling_test(gaussian, 
         return {**fit, **lost} if pin is not None and pin[1][0] == grid[0] else fit
 
     estimator._solve = first_scan_point_fails
-    scanned = estimator.fit()
+    scanned = estimator.fit(data)
     assert np.isnan(scanned.scan["slow", "lag"]["objective"][0])
     assert scanned.search["settled"] and np.isfinite(scanned.objective)
 
@@ -959,13 +978,13 @@ def test_a_failed_search_never_wins_and_cannot_pass_the_coupling_test(gaussian, 
     untapered = estimator._untapered().data_for(estimator.problem)
     monkeypatch.setattr(estimator._untapered(), "data_for", lambda problem: untapered)
     estimator._solve = data_search_fails
-    tested = estimator.fit(surrogates=2, alpha=0.5)
+    tested = estimator.fit(data, surrogates=2, alpha=0.5)
     assert np.isnan(tested.coupling["slow"]["p"])
     assert any("p-values are undefined" in note for note in tested.notes)
     assert tested.peak_delay["slow"].status.startswith("not established")
 
     estimator._solve = lambda lik, d, u0, pin=None: {**solve(lik, d, u0, pin), **lost}
-    unusable = estimator.fit()
+    unusable = estimator.fit(data)
     assert unusable.hessian["method"] == "none" and np.isnan(unusable.covariance).all()
     assert np.isnan(unusable.peak_delay["slow"].se)
     assert unusable.peak_delay["slow"].status == "not converged"
@@ -985,7 +1004,7 @@ def test_coherent_sets_solved_per_alias_equal_the_system_per_block():
     data["s1"]["run"]["fast"] = TimeSeries(np.asarray(series.values)[keep], series.times[keep])
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        estimator = WhittleEstimator(data, noise="diag_ou", **spec(design))
+        estimator = WhittleEstimator(noise="diag_ou", **spec(design))._compile(data)
     likelihood, problem = estimator.likelihood, estimator.problem
     st = likelihood.struct["run"]
     assert st.E > st.set_fine.shape[1] > 1 and st._r is None
@@ -1003,15 +1022,15 @@ def test_coherent_sets_solved_per_alias_equal_the_system_per_block():
 
 def test_the_hessian_can_be_left_out(gaussian):
     design, data, _, result = gaussian
-    estimator = WhittleEstimator(data, noise="white", **spec(design))
+    estimator = WhittleEstimator(noise="white", **spec(design))._compile(data)
     estimator._hessian = None  # any use of it would fail
-    quick = estimator.fit(hessian=False, bootstrap=2)
+    quick = estimator.fit(data, uncertainty="none", bootstrap=2)
     assert np.array_equal(quick.x, result.x) and quick.objective == result.objective
     assert quick.hessian == dict(method="none", dropped=0, negative=0) and not quick.notes
     assert np.isnan(quick.covariance).all() and np.isnan(quick.parameters["slow", "lag"][1])
     delay = quick.peak_delay["slow"]
     assert np.isnan(delay.se) and delay.se_bootstrap > 0 and np.isfinite(delay.interval()[0])
-    again = whittle_estimate(data, noise="white", hessian=False, **spec(design))
+    again = whittle_estimate(data, noise="white", uncertainty="none", **spec(design))
     assert (
         np.array_equal(again.x, result.x) and again.seconds["hessian"] < result.seconds["hessian"]
     )
@@ -1025,13 +1044,13 @@ def test_slow_clocks_keep_alias_variance_and_observation_grid():
     data = simulate(design, 6, participants=3, duration=258.3, factors=1)
     config = spec(design, 1)
     config["length_scale"] = 1.5
-    estimator = WhittleEstimator(data, noise="white", **config)
+    estimator = WhittleEstimator(noise="white", **config)._compile(data)
     lik = estimator.likelihood
     st = lik.struct["run"]
     times = data["s0"]["run"]["a"].times
     assert st.dt0 <= 0.75
     config["length_scale"] = Prior.uniform(1.5, 8.0)
-    learned = WhittleEstimator(data, noise="white", **config)
+    learned = WhittleEstimator(noise="white", **config)._compile(data)
     assert learned.likelihood.struct["run"].dt0 == st.dt0
     assert st.n.tolist() == [len(times), len(times)]
     x = jnp.asarray(estimator.problem.initial).at[estimator.free["b", "lag"]].set(0.9)
@@ -1043,7 +1062,7 @@ def test_slow_clocks_keep_alias_variance_and_observation_grid():
 
     assert conditional_power(full) > 0.1
     assert conditional_power(projected) == pytest.approx(conditional_power(full), rel=0.15)
-    result = estimator.fit(hessian=False)
+    result = estimator.fit(data, uncertainty="none")
     latent = estimator.infer_latent(result)["run"]
     np.testing.assert_allclose(latent.times, times)
     at = estimator.infer_latent(result, times=times)["run"]
@@ -1059,9 +1078,9 @@ def test_participant_covariance_matches_weight_derivatives_and_t_interval():
     )
     data = simulate(design, 16, participants=4, duration=100.0, factors=1)
     config = spec(design, 1)
-    m = WhittleEstimator(data, noise="white", **config)
-    fit = m.fit()
-    robust = whittle_estimate(data, noise="white", robust=True, **config)
+    m = WhittleEstimator(noise="white", **config)._compile(data)
+    fit = m.fit(data)
+    robust = whittle_estimate(data, noise="white", uncertainty="robust", **config)
     assert fit.participant_df is None and robust.participant_df == 3
     np.testing.assert_allclose(robust.x, fit.x, atol=1.0e-8)
     assert robust.objective == pytest.approx(fit.objective)
@@ -1092,18 +1111,18 @@ def test_participant_covariance_matches_weight_derivatives_and_t_interval():
         np.testing.assert_allclose(
             result.interval(0.95), result.value + result.se * t.ppf([0.025, 0.975], 3)
         )
-    with pytest.raises(ValueError, match="hessian"):
-        m.fit(hessian=False, robust=True)
+    with pytest.raises(ValueError, match='"hessian" or "robust" or "none"'):
+        m.fit(data, uncertainty="sandwich")
     with pytest.raises(ValueError, match="bootstrap"):
-        m.fit(bootstrap=2, robust=True)
+        m.fit(data, bootstrap=2, uncertainty="robust")
 
 
 def test_participant_covariance_handles_rotations_and_repeated_fits(gaussian):
     _, data, estimator, original = gaussian
     assert estimator.likelihood.struct["run"].refinement == 1
-    robust = estimator.fit(data, robust=True)
+    robust = estimator.fit(data, uncertainty="robust")
     assert robust.objective == original.objective
     assert np.all(np.linalg.eigvalsh(robust.covariance) > 0)
     assert robust.peak_delay["slow"].df == len(data) - 1
-    ordinary = estimator.fit()
+    ordinary = estimator.fit(data)
     np.testing.assert_array_equal(ordinary.covariance, original.covariance)
