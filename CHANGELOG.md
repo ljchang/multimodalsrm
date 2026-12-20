@@ -7,75 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-20
+
 ### Added
 
-- Experimental GPAlign options renamed around what people share:
-  `latent="idiosyncratic"` (default), `"shared"` or `"partial"`;
-  `cross_modal_coupling="none"` (default), `"within_subject"` or
-  `"across_subject"`; `response_delay="shared"` (default) or `"partial"`;
-  and `within_modality_alignment={"fmri": labels}`. They replace
-  `latent="individual"`/`"joint"`, `cross_modal`, `pooling` and `align`.
-  `latent="shared"` can be combined with `"across_subject"` coupling. The
-  anchored and operator screens are removed. Result and report keys use
-  `idiosyncratic` in place of `individual`.
+- **Experimental `GPAlign` for simultaneous recordings.**
+  `multimodalsrm.gp_align.GPAlign` fits recordings in which each person's
+  modalities share activity that need not be time-locked across people.
+  The name and options may change.
+  - *What people share.* `latent="idiosyncratic"` (default) gives each
+    person an independent drive, `"shared"` one drive for everyone and
+    `"partial"` both. `cross_modal_coupling` is `"none"` (default),
+    `"within_subject"` or `"across_subject"`. `response_delay="partial"`
+    estimates personal responses and group spreads for one Gaussian or
+    dilated HRF target, conditional on the common fit.
+    `within_modality_alignment={"fmri": labels}` aligns voxel profiles
+    within parcels. `spectrum="two_matern"` learns two timescales with one
+    response.
+  - *Responses.* `"identity"` and `"hrf"` are accepted by name, with
+    default priors when none are given.
+  - *Results.* Conditional timing intervals, `maps`, `time_courses`,
+    `times`, modality shares and `summary()`. Synchrony is measured after
+    fitting, by factor and frequency band, accounting for reconstruction
+    attenuation and aliasing. Fits scan timing before the released fit and
+    record the candidate objectives.
+  - *Further methods.* `fit_conditional()` estimates haemodynamic timing
+    from a fast reference and many weak target channels; it integrates over
+    participant-specific target loadings and leaves coupling untested.
+    `select_rank()` compares zero, one and two cross-modal directions on
+    held-out people. `test_pairing()` and `evaluate_pairing` test
+    person-specific cross-modal alignment by permuting participant
+    identities, on coincident clocks or, with a fixed prediction template
+    and participant-specific regression designs, across sampling rates.
+    Neither pairing check establishes a response delay.
 
-- Experimental GPAlign accepts `"identity"` and `"hrf"` as responses and
-  supplies default priors when none are given. Results gain `maps`,
-  `time_courses`, `times`, `screen` and `summary()`. The one-call
-  `gp_align` function is removed; use `GPAlign(...).fit()`.
-
-- The number of latent factors is now `n_factors` in `MultimodalSRM`,
-  `BayesianMultimodalSRM`, `WhittleEstimator`, `whittle_estimate` and
-  `GPAlign`, replacing `features`, and fitted estimators expose
-  `n_factors`. Models pickled with the old attribute do not load.
-
-- `WhittleEstimator.fit`, `whittle_estimate`, `GPAlign.fit` and
-  `GPAlign.fit_conditional` take `uncertainty="hessian"`, `"robust"` or
-  `"none"` in place of `robust` and `hessian`.
-
-- `WhittleEstimator` and `GPAlign` take the recordings in `fit(data)`,
-  not in the constructor, like the other estimators. The model compiles
-  on the first fit and is reused for data with the same participants,
-  features and sample times. `fit_conditional`, `select_rank` and
-  `test_pairing` also take `data`.
-
-- The GPAlign pairing test is the separate method `test_pairing`; `fit`
-  no longer takes pairing arguments and results have no `pairing` field.
-
-- Experimental GPAlign now defaults to independent participant drives.
-  It measures synchrony after fitting, accounting for reconstruction
-  attenuation and aliasing. Reports include power and modality shares by
-  frequency band. Individual fits can use `spectrum="two_matern"` to
-  learn two timescales with one response. Request `latent="partial"`
-  explicitly to reproduce the previous default. With one Gaussian or
-  dilated HRF target, `response_delay="partial"` estimates personal responses
-  and group spreads conditional on the common fit. `select_rank()`
-  compares zero, one and two cross-modal directions on held-out people.
-  Pairing results are separate from the timing status.
-
-- Experimental `GPAlign.fit(pairing=True)` and `evaluate_pairing` in
-  `multimodalsrm.gp_align` test person-specific cross-modal alignment
-  by permuting participant identities on simultaneous, coincident clocks.
-  A fixed prediction template and participant-specific regression designs
-  allow a separate pairing check across sampling rates that preserves
-  preprocessing under reassignment. Neither check establishes a response delay.
-
-- GPAlign scans timing before releasing pure fits. Joint searches keep
-  the better of the mixture and both pure models. Results identify the
-  selected mode and record the candidate objectives.
-
-- Experimental `GPAlign.fit_conditional()` estimates haemodynamic timing
-  from a fast reference and many weak target channels. It integrates over
-  participant-specific target loadings and leaves coupling untested.
-
-- Experimental `GPAlign` and `gp_align` in `multimodalsrm.gp_align` fit
-  simultaneous recordings with shared, individual or joint drives.
-  Results include conditional timing intervals, component time courses,
-  modality shares and synchrony by factor and frequency band.
-
-- **Participant uncertainty for Whittle fits.** Pass `robust=True` for
+- **`uncertainty` option for Whittle and GPAlign fits.** `"robust"` gives
   participant-clustered standard errors and Student t intervals conditional
-  on the recording. The inverse Hessian remains the default.
+  on the recording. `"none"` skips the Hessian when only the estimate,
+  bootstrap standard errors or the coupling test are wanted; standard errors
+  and `covariance` are then nan, and nothing checks that the estimate is a
+  minimum. The inverse Hessian (`"hessian"`) remains the default.
 
 - **Timing evidence for asymmetric responses.** Both frequency-domain
   estimators can report `"timing compatible"` when the fitted filters
@@ -131,12 +102,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bootstrap are supported; the features of one participant and modality must
   share a missing-sample pattern. `result.noise` reports the private variance and
   length scale. `"white"` and `"diag_ou"` are unchanged.
-- **`hessian=False` for `whittle_estimate` and `WhittleEstimator.fit`.** Skips the
-  Hessian when only the estimate, bootstrap standard errors or the coupling test
-  are wanted. The inverse-Hessian standard errors and `covariance` are then nan,
-  and nothing checks that the estimate is a minimum.
 
 ### Changed
+
+- **Breaking: `features` is now `n_factors`.** The number of latent factors
+  is `n_factors` in `MultimodalSRM`, `BayesianMultimodalSRM`,
+  `WhittleEstimator` and `whittle_estimate`, and fitted estimators expose
+  `n_factors`. Models pickled with the old attribute do not load.
+
+- **Breaking: `WhittleEstimator` takes the recordings in `fit(data)`,** not
+  in the constructor, like the other estimators. The model compiles on the
+  first fit and is reused for data with the same participants, features and
+  sample times.
 
 - **Guidance on shared nuisance signals.** The guide now describes what to
   check before attributing a cross-modal delay to a physiological response.
@@ -779,7 +756,8 @@ Test evidence belongs to the integration record and corresponding CI run; this
 changelog makes no calibration or recovery claim. Learned FIR responses remain
 deferred.
 
-[Unreleased]: https://github.com/ljchang/multimodalsrm/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/ljchang/multimodalsrm/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/ljchang/multimodalsrm/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/ljchang/multimodalsrm/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/ljchang/multimodalsrm/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/ljchang/multimodalsrm/compare/v0.2.0...v0.3.0
