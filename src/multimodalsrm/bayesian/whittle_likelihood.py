@@ -1002,6 +1002,21 @@ class CoherentWhittle:
             self._pinned[key] = jax.jit(jax.value_and_grad(objective))
         return self._pinned[key]
 
+    def pinned_batch_value_gradient(self, indices):
+        """``pinned_value_gradient`` for a stack of points, each with its own pinned values."""
+        jax, jnp, _, _ = runtime()
+        key = ("batch", *(int(i) for i in indices))
+        if key not in self._pinned:
+            index = np.array(key[1:])
+
+            def objective(u, values, data):
+                x = self.problem.from_unconstrained(u[: self.n])[0].at[index].set(values)
+                return self.objective_physical(jnp.concatenate([x, u[self.n :]]), data)
+
+            batched = jax.vmap(jax.value_and_grad(objective), in_axes=(0, 0, None))
+            self._pinned[key] = jax.jit(batched)
+        return self._pinned[key]
+
     def _weighted_nll(self, x, data, weights):
         w = weights[self.owner]
         return sum(

@@ -137,8 +137,9 @@ def test_recovery_and_reporting(latent):
         assert np.linalg.norm(paths["idiosyncratic"]["s1"]) > 0
 
 
+@pytest.mark.parametrize("accelerated", [False, True])
 @pytest.mark.parametrize("estimator", [WhittleEstimator, GPAlign])
-def test_scan_in_processes_matches_threads(estimator, monkeypatch):
+def test_scan_in_processes_matches_threads(estimator, accelerated, monkeypatch):
     from multimodalsrm.bayesian import whittle
 
     design = gaussian_design(dt=2.0)
@@ -154,15 +155,47 @@ def test_scan_in_processes_matches_threads(estimator, monkeypatch):
 
     fits = []
     monkeypatch.setattr(whittle, "ordered_tasks", counted)
+    # An accelerator host evaluates the scan points in one batched call, and
+    # the workers only run the optimizers. The path is the same on a CPU.
+    monkeypatch.setattr(whittle, "_accelerated", lambda: accelerated)
+    monkeypatch.setattr(whittle, "worker_count", lambda n_jobs, tasks: tasks)
+    task = whittle._remote_scan_task if accelerated else whittle._scan_task
     for threshold in (10**9, 0):
         monkeypatch.setattr(whittle, "SCAN_PROCESSES", threshold)
         fits.append(estimator(**options).fit(data, uncertainty="none"))
         if threshold:
             assert not calls
-    assert calls and set(calls) == {whittle._scan_task}
+    assert calls and set(calls) == {task}
     threads, processes = fits
     np.testing.assert_allclose(processes.objective, threads.objective, rtol=1e-10)
     np.testing.assert_allclose(processes.x, threads.x, rtol=1e-5, atol=1e-6)
+
+
+def test_batched_scan_reports_a_failed_evaluation(monkeypatch):
+    from multimodalsrm.bayesian import whittle
+    from multimodalsrm.bayesian.whittle_likelihood import CoherentWhittle
+
+    design = gaussian_design(dt=2.0)
+    data = simulate(design, 15, participants=3, factors=1, duration=120)
+    original = CoherentWhittle.pinned_batch_value_gradient
+
+    def failing(self, indices):
+        function, calls = original(self, indices), [0]
+
+        def evaluate(*arguments):
+            calls[0] += 1
+            if calls[0] > 3:
+                raise FloatingPointError("the batch failed")
+            return function(*arguments)
+
+        return evaluate
+
+    monkeypatch.setattr(CoherentWhittle, "pinned_batch_value_gradient", failing)
+    monkeypatch.setattr(whittle, "SCAN_PROCESSES", 0)
+    monkeypatch.setattr(whittle, "_accelerated", lambda: True)
+    monkeypatch.setattr(whittle, "worker_count", lambda n_jobs, tasks: tasks)
+    with pytest.raises(FloatingPointError, match="the batch failed"):
+        GPAlign(noise="white", **spec(design, 1)).fit(data, uncertainty="none")
 
 
 def test_joint_posterior_and_rotation():
