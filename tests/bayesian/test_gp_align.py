@@ -137,6 +137,34 @@ def test_recovery_and_reporting(latent):
         assert np.linalg.norm(paths["idiosyncratic"]["s1"]) > 0
 
 
+@pytest.mark.parametrize("estimator", [WhittleEstimator, GPAlign])
+def test_scan_in_processes_matches_threads(estimator, monkeypatch):
+    from multimodalsrm.bayesian import whittle
+
+    design = gaussian_design(dt=2.0)
+    data = simulate(design, 15, participants=3, factors=1, duration=120)
+    options = dict(noise="white", **spec(design, 1))
+    calls = []
+
+    run = whittle.ordered_tasks
+
+    def counted(function, tasks, workers):
+        calls.append(function)
+        return run(function, tasks, workers)
+
+    fits = []
+    monkeypatch.setattr(whittle, "ordered_tasks", counted)
+    for threshold in (10**9, 0):
+        monkeypatch.setattr(whittle, "SCAN_PROCESSES", threshold)
+        fits.append(estimator(**options).fit(data, uncertainty="none"))
+        if threshold:
+            assert not calls
+    assert calls and set(calls) == {whittle._scan_task}
+    threads, processes = fits
+    np.testing.assert_allclose(processes.objective, threads.objective, rtol=1e-10)
+    np.testing.assert_allclose(processes.x, threads.x, rtol=1e-5, atol=1e-6)
+
+
 def test_joint_posterior_and_rotation():
     design = gaussian_design()
     data = simulate(design, 6, participants=3, duration=80)

@@ -1,5 +1,6 @@
 """Experimental GP multimodal alignment for simultaneous recordings."""
 
+import uuid
 from dataclasses import dataclass, field
 from functools import cached_property
 
@@ -366,6 +367,15 @@ class GPAlign(_WhittleFit):
         for name in ("_endpoints", "_participant_hessian"):
             self.__dict__.pop(name, None)
         self._data = self._validate(data, o["responses"])
+        # What a worker process needs to rebuild this estimator.
+        self._token = uuid.uuid4().hex
+        self._init = dict(
+            o,
+            latent=self.latent,
+            cross_modal_coupling=self.cross_modal_coupling,
+            response_delay=self.response_delay,
+            data=data,
+        )
         align = o["within_modality_alignment"]
         self._alignment = None if align is None else parcel_indices(self._data, align)
         self._setup(
