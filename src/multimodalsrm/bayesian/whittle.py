@@ -65,6 +65,10 @@ TAPER = 0.2
 SCALE_LIKE = ("scale", "peak_scale", "decay", "width")
 # Iteration budget of each pinned scan fit. None uses the optimizer's own.
 SCAN_MAXITER = None
+# From this many parameters, the pinned scan fits of a plain likelihood on the
+# CPU run in separate processes. In threads of one process their optimizers
+# wait on the interpreter lock. A smaller fit does not repay starting workers.
+SCAN_PROCESSES = 10_000
 OPTIMIZER = dict(maxiter=3000, ftol=1e-12, gtol=1e-6, maxcor=50, maxls=40)
 BOUND_TOLERANCE = 1e-3
 ANCHOR_TOLERANCE = 1e-4  # fraction of the anchor's starting magnitude
@@ -136,7 +140,7 @@ REJECTED = 1e300
 _WORKER = {}
 
 
-def _worker_estimator(token, spec):
+def _worker_estimator(token, spec, kind=None):
     import jax
 
     jax.config.update("jax_enable_x64", True)
@@ -144,8 +148,35 @@ def _worker_estimator(token, spec):
         _WORKER.clear()
         spec = dict(spec)
         data = spec.pop("data")
-        _WORKER[token] = WhittleEstimator(**spec)._compile(data)
+        _WORKER[token] = (kind or WhittleEstimator)(**spec)._compile(data)
     return _WORKER[token]
+
+
+def _scan_task(token, spec, kind, tapered, d, start, index, value, maxiter):
+    """One pinned scan fit, in a worker process."""
+    estimator = _worker_estimator(token, spec, kind)
+    lik = estimator.likelihood if tapered else estimator._untapered()
+    pin = ([index], [value])
+    return _plain(estimator._solve(lik, _device(d), np.asarray(start), pin=pin, maxiter=maxiter))
+
+
+def _host(tree):
+    """Copy the arrays of nested dicts, lists and tuples to NumPy, for another process."""
+    if isinstance(tree, dict):
+        return {key: _host(value) for key, value in tree.items()}
+    if isinstance(tree, (list, tuple)):
+        return type(tree)(_host(value) for value in tree)
+    return np.asarray(tree) if hasattr(tree, "__jax_array__") or hasattr(tree, "dtype") else tree
+
+
+def _device(tree):
+    """The inverse of _host inside the worker."""
+    _, jnp, _, _ = runtime()
+    if isinstance(tree, dict):
+        return {key: _device(value) for key, value in tree.items()}
+    if isinstance(tree, (list, tuple)):
+        return type(tree)(_device(value) for value in tree)
+    return jnp.asarray(tree) if isinstance(tree, np.ndarray) else tree
 
 
 def _surrogate_task(token, spec, coefficients, x0):
@@ -551,14 +582,23 @@ class _WhittleFit:
             index = self.free[m, q]
 
             # The scan points are independent fits of one compiled function.
-            # Compile it once, then run them in threads that share it: the
-            # compiled evaluations release the interpreter lock. Inside a
+            # Small fits compile it once and run in threads that share it:
+            # the compiled evaluations release the interpreter lock. Inside a
             # worker process the scan stays serial, like any nested request.
             def pin(value, index=index):
                 return self._solve(lik, d, start, pin=([index], [value]))
 
             workers = worker_count(-1, len(grid))
-            if workers > 1:
+            if workers > 1 and self._scan_in_processes(lik, start):
+                # Large fits: each optimizer in its own process, so that they
+                # do not take turns on the interpreter lock.
+                shared = (self._token, self._init, type(self), lik is self.likelihood, _host(d))
+                tasks = [
+                    (*shared, np.asarray(start), int(index), float(value), SCAN_MAXITER)
+                    for value in grid
+                ]
+                pinned = ordered_tasks(_scan_task, tasks, workers)
+            elif workers > 1:
                 first = jnp.asarray(np.asarray([grid[0]], float))
                 lik.pinned_value_gradient([index])(jnp.asarray(start), first, d)
                 with ThreadPoolExecutor(workers) as pool:
@@ -580,7 +620,18 @@ class _WhittleFit:
         best = self._orient(lik, d, x0, best, runs)
         return best, profiles, runs
 
-    def _solve(self, lik, d, u0, pin=None):
+    def _scan_in_processes(self, lik, start):
+        """Whether the pinned scan fits are large and plain enough for worker processes."""
+        jax, _, _, _ = runtime()
+        known = lik is self.likelihood or lik is getattr(self, "_test_likelihood", None)
+        return (
+            len(start) >= SCAN_PROCESSES
+            and type(lik) is CoherentWhittle
+            and known
+            and jax.default_backend() == "cpu"
+        )
+
+    def _solve(self, lik, d, u0, pin=None, maxiter=None):
         _, jnp, _, _ = runtime()
         p = self.problem
         anchor = p.indices["loading", *p.anchor] if lik.K == 1 else None
@@ -588,7 +639,8 @@ class _WhittleFit:
             return _minimize(lambda u: lik.value_gradient(jnp.asarray(u), d), u0, anchor)
         function = lik.pinned_value_gradient(pin[0])
         values = jnp.asarray(np.asarray(pin[1], float))
-        return _minimize(lambda u: function(jnp.asarray(u), values, d), u0, anchor, SCAN_MAXITER)
+        budget = maxiter or SCAN_MAXITER
+        return _minimize(lambda u: function(jnp.asarray(u), values, d), u0, anchor, budget)
 
     def _orient_anchor(self, lik, d, x0, best, runs):
         """Retry a one-factor fit whose positive sign anchor collapsed."""

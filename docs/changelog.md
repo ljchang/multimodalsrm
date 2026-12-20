@@ -140,6 +140,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Faster timing scans in large Whittle and GPAlign fits.** From 10,000
+  parameters, the pinned scan fits of a CPU fit run in separate processes.
+  In threads of one process their optimizers waited on the interpreter lock.
+  On a public simultaneous EEG-fMRI recording (22 people, 54,915 parameters,
+  Apple M5) a GPAlign fit went from 260 to 183 s with the same objective and
+  response peak. Smaller fits and GPU fits keep the threaded scan.
+
 - **Faster R-MSRM fits with different gaps per participant.** The latent
   solver combines loading Grams by observation row when participants share
   an operator and latent coordinates. This also handles feature-specific masks.
