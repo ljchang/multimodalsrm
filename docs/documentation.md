@@ -49,6 +49,7 @@ Regenerate the kernel illustrations in an environment with the package and plott
 ```sh
 python -m pip install -e '.[plots]'
 python scripts/build_kernel_figures.py
+python scripts/build_gp_align_figures.py
 ```
 
 Generated SVGs are committed, so ordinary docs builds do not need numerical dependencies. Equations use [Zensical's MathJax integration](https://zensical.org/docs/authoring/math/) with a pinned MathJax browser runtime from a CDN. See [figure provenance](figure-provenance.md) for the reused white-paper diagrams.

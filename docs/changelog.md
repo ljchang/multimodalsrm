@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **"How GPAlign works, visually" in the documentation.** A new page walks
+  from a Gaussian-process latent to its spectrum, the Whittle likelihood,
+  responses as gain and delay, mixed sampling rates, alignment within a
+  person and what people can share, with six synthetic illustrations built
+  by `scripts/build_gp_align_figures.py`.
+
 ## [0.4.0] — 2026-12-20
 
 ### Added

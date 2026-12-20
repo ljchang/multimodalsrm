@@ -20,6 +20,7 @@ nav = [
   { "Models" = [
     { "How the models work" = "concepts.md" },
     { "Temporal kernels, visually" = "temporal-kernels.md" },
+    { "How GPAlign works, visually" = "gp-align-visually.md" },
     { "Model mathematics" = "model-mathematics.md" },
     { "Capabilities and diagnostics" = "capabilities.md" },
     { "Skin-conductance responses" = "scr-responses.md" },
