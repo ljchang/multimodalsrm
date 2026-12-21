@@ -131,10 +131,14 @@ def test_whittle_hrf_reconstructs_tied_scales(hrf_data):
 
 def test_whittle_hrf_alignment_is_not_a_peak_claim():
     responses = dict(A=Response(Identity(), estimate=False), B=Response.hrf())
+    # With a noise prior of lognormal(-1, 1) this fit stopped with its largest
+    # gradient entry between 0.0007 and 0.0015, depending on the processor,
+    # against the 0.001 limit for a settled fit, so the status below was
+    # "not converged" on some machines. The unit-scale prior ends at 0.0003.
     estimator = WhittleEstimator(
         n_factors=1,
         responses=responses,
-        priors=BayesianPriors(noise=Prior.lognormal(-1.0, 1.0), filters=hrf_priors(responses)),
+        priors=BayesianPriors(noise=Prior.lognormal(0.0, 1.0), filters=hrf_priors(responses)),
         length_scale=1.5,
         response_quadrature_order=16,
         noise="white",
@@ -144,6 +148,7 @@ def test_whittle_hrf_alignment_is_not_a_peak_claim():
     assert check.lag_grid[0] == -1 and check.lag_grid[-1] == 11
     assert check.lag_ci[0] <= check.predicted_lag <= check.lag_ci[1]
     assert "predicted alignment" in fit.summary()
+    assert fit.search["settled"] and fit.search["gradient"] < 5e-4
     assert fit.peak_delay["B"].status == "timing compatible"
     assert not fit.peak_delay["B"].established
     assert fit.relative_width["B"].status == "conditional on coupling"
