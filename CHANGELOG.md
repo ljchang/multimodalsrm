@@ -16,6 +16,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   by `scripts/build_gp_align_figures.py` and three panels with sliders for
   the length scale, a response's lag and width, and aliasing.
 
+### Fixed
+
+- **`GPAlign` across-subject delays no longer lean toward the starting
+  response.** With `cross_modal_coupling="across_subject"` the screen
+  filtered each view through the other view's starting response and the
+  delay was then fitted with those directions held fixed. In simulation
+  with a true peak delay of 6.5 s and the default haemodynamic response
+  (peak 5.0 s) the estimate was 0.13 s early and its 95% interval covered
+  the truth about half the time, and a true delay of 3 s came out 0.11 s
+  late. The directions are now recomputed at the fitted responses
+  and the fit repeated until no peak delay moves by more than 1 ms, up to
+  eight passes. In the same simulations the bias is within 0.02 s and
+  fits started at the default and at the true response agree. The screen's rank and p-value are still those of the
+  starting responses. `report()["spatial_screen"]["refinement"]` records
+  the passes and the delay after each. Delays from 0.4.0 with this coupling
+  should be refitted. `latent="shared"` with this coupling is corrected the
+  same way. `"within_subject"` is unchanged.
+
 ## [0.4.0] — 2026-12-20
 
 ### Added

@@ -1393,3 +1393,46 @@ def test_connectivity_wide_multirun_screen_matches_explicit_alignment():
     _, _, actual = _pooled_moments(data, problem, kernels, fit)
     _, _, expected = _pooled_moments(explicit, problem, kernels)
     np.testing.assert_allclose(actual, expected, atol=1e-12)
+
+
+def test_across_subject_delay_does_not_depend_on_the_starting_response():
+    # The screen filters each view through the other view's starting response
+    # and the directions are then held fixed. Without recomputing them at the
+    # fitted response, this delay sat 0.12 s nearer the default response when
+    # the fit started there than when it started at the truth.
+    from multimodalsrm import DilatedDoubleGamma, Response
+    from multimodalsrm.bayesian.whittle import _matern32, _respond
+
+    truth = DilatedDoubleGamma(peak_scale=1.2, lag=0.5)
+    rng = np.random.default_rng(0)
+    grid = np.arange(-40.0, 334.0, 0.05)
+    maps = {m: rng.normal(size=(8, 1)) * np.sqrt(0.3) for m in ("fast", "slow")}
+    data = {}
+    for person in range(12):
+        latent = _matern32(rng, grid, 3.0, 1)
+        runs = {}
+        for m, step in (("fast", 0.1), ("slow", 2.1)):
+            times = np.arange(round(294 / step)) * step
+            signal = latent if m == "fast" else _respond(truth, latent, grid, times)
+            signal = np.interp(times, grid, signal[:, 0])[:, None] if m == "fast" else signal
+            noise = np.sqrt(0.7) * rng.normal(size=(len(times), 8))
+            runs[m] = TimeSeries(signal / signal.std() @ maps[m].T + noise, times)
+        data[f"s{person:02d}"] = {"run": runs}
+
+    fits = [
+        GPAlign(
+            n_factors=1,
+            responses={"fast": "identity", "slow": slow},
+            cross_modal_coupling="across_subject",
+        ).fit(data, uncertainty="none")
+        for slow in ("hrf", replace(Response.hrf(), kernel=truth))
+    ]
+    default, started_at_truth = (f.peak_delay["slow"].value for f in fits)
+    assert abs(default - started_at_truth) < 0.01
+    screen = fits[0].report()["spatial_screen"]
+    trace = screen["refinement"]["peak_delay"]["slow"]
+    assert screen["refinement"]["settled"] and len(trace) == screen["refinement"]["passes"] + 1
+    # The first pass moves the delay away from the default response's 5 s peak.
+    assert trace[1] - trace[0] > 0.05
+    # Rank and p-value are still those of the prespecified starting responses.
+    assert screen["rank"] == 1 and "p_value" in screen and "p_value" not in screen["fitted"]

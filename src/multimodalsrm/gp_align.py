@@ -29,6 +29,12 @@ from .bayesian.whittle import (
 from .bayesian.whittle_likelihood import CoherentWhittle
 from .data import normalize_data
 from .kernels import DilatedDoubleGamma, Identity, Response
+from .lags import peak_delay
+
+# Across-subject directions are recomputed at the fitted responses until no
+# peak delay moves by more than the tolerance (seconds) between passes.
+_RESCREEN_PASSES = 8
+_RESCREEN_TOLERANCE = 1e-3
 
 
 @dataclass
@@ -266,7 +272,10 @@ class GPAlign(_WhittleFit):
         people. Needs the same features in the same order, units and
         polarity in everyone, in both modalities, and eight or more people.
         Each person's maps come from their own cross-spectrum applied to
-        templates estimated on the other people.
+        templates estimated on the other people. The screen uses the
+        starting responses. The directions are then recomputed at the
+        fitted responses and the fit repeated until the peak delays settle,
+        so the delay does not depend on the starting response.
       Either coupling fixes the selected directions and fits one amplitude
       per person and pair, so n_factors is an upper bound. If nothing
       survives the screen the peak delay is NaN with status
@@ -656,10 +665,15 @@ class GPAlign(_WhittleFit):
             raise ValueError('uncertainty="robust" requires two or more people')
         runs, objectives = [], {}
         alignment = None if self._alignment is None else fit_alignment(data, *self._alignment)
-        axes, spatial = None, {}
+        axes, spatial, plain = None, {}, d
         if isinstance(lik, SpatialWhittle):
-            d, axes, spatial = lik.spatial_data(data, d, alignment)
+            d, axes, spatial = lik.spatial_data(data, plain, alignment)
         model, best = self._candidates(p, d, runs, objectives, axes)
+        if spatial.get("spatial_screen", {}).get("rank") and not best["failed"]:
+            d, best = self._rescreen(
+                data, plain, d, alignment, best, runs, spatial["spatial_screen"]
+            )
+            objectives[self.latent] = best["objective"]
         evaluations = sum(r["evaluations"] + r.get("relative_checks", 0) for r in runs)
         search = dict(
             settled=best["settled"],
@@ -686,6 +700,44 @@ class GPAlign(_WhittleFit):
                 for timing in result.peak_delay.values():
                     timing.status += f" ({warning})"
         return result
+
+    def _rescreen(self, data, plain, d, alignment, best, runs, screen):
+        """Recompute the across-subject directions at the fitted responses until they settle.
+
+        The screen filters each view through the other view's starting
+        response, and the delay is fitted with those directions held fixed,
+        which pulls it toward the starting response. Each pass recomputes the
+        directions at the current fit, with the screened rank, and refits from
+        that fit. The screen's rank and p-value stay those of the starting
+        responses.
+        """
+        lik, p = self.likelihood, self.problem
+
+        def responses(fit):
+            x = lik.physical(fit["u"])[: lik.n]
+            kernels = {m: self._kernel(m, x) for m in p.modalities}
+            return kernels, [float(peak_delay(kernels[m])) for m in self.estimated]
+
+        kernels, peaks = responses(best)
+        trace, settled = [peaks], False
+        for _ in range(_RESCREEN_PASSES):
+            trial, _, _ = lik.spatial_data(data, plain, alignment, kernels, screen["rank"])
+            fit = self._solve(lik, trial, best["u"])
+            runs.append(fit)
+            if fit["failed"]:
+                break
+            d, best = trial, fit
+            kernels, peaks = responses(best)
+            trace.append(peaks)
+            if np.abs(np.subtract(trace[-1], trace[-2])).max() < _RESCREEN_TOLERANCE:
+                settled = True
+                break
+        screen["refinement"] = dict(
+            passes=len(trace) - 1,
+            settled=settled,
+            peak_delay={m: [t[i] for t in trace] for i, m in enumerate(self.estimated)},
+        )
+        return d, best
 
     def _result(self, p, d, best, search, hessian, robust):
         lik = self.likelihood

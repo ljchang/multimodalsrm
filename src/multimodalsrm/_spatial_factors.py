@@ -227,12 +227,27 @@ def _pooled_moments(data, problem, kernels, alignment=None):
     return people, covs, np.stack(moments)
 
 
-def _pooled_directions(data, problem, private, limit, scale, alignment=None):
-    kernels = {m: problem.responses[m].initial_kernel() for m in problem.modalities}
+def _pooled_directions(
+    data, problem, private, limit, scale, alignment=None, kernels=None, rank=None
+):
+    """Screen for common directions, or recompute them at given responses.
+
+    Without kernels the starting responses filter the views and the screen
+    chooses the rank. With kernels the directions are recomputed at those
+    responses for the given rank and nothing is tested, because responses
+    fitted to the same recordings are not prespecified templates.
+    """
+    screened = kernels is None
+    if screened:
+        kernels = {m: problem.responses[m].initial_kernel() for m in problem.modalities}
     people, covs, maps = _pooled_moments(data, problem, kernels, alignment)
-    screen = _pooled_rank(maps, limit)
-    screen["templates"] = {m: k.metadata for m, k in kernels.items()}
-    rank = screen["rank"]
+    diagnostics = {}
+    if screened:
+        screen = _pooled_rank(maps, limit)
+        screen["templates"] = {m: k.metadata for m, k in kernels.items()}
+        rank = screen["rank"]
+        diagnostics["spatial_screen"] = screen
+    diagnostics["paired_rank"] = rank
     lines = _pooled_lines(maps, rank) if rank else ((a[:, :0], a.T[:, :0]) for a in maps)
     paired, separate = _assemble(
         problem.modalities, people, covs, lines, private, limit, scale, raw=alignment is not None
@@ -245,7 +260,7 @@ def _pooled_directions(data, problem, private, limit, scale, alignment=None):
             paired[key] = alignment.to_native(person, paired[key])
             if key in separate:
                 separate[key] = alignment.to_native(person, separate[key])
-    return paired, separate, dict(paired_rank=rank, spatial_screen=screen)
+    return paired, separate, diagnostics
 
 
 def _directions(data, problem, private, limit, scale):
@@ -368,11 +383,16 @@ class SpatialWhittle(CoherentWhittle):
         screen["templates"] = {m: k.metadata for m, k in kernels.items()}
         return screen
 
-    def spatial_data(self, data, d, alignment=None):
+    def spatial_data(self, data, d, alignment=None, kernels=None, rank=None):
+        """Attach the fixed directions to the likelihood data.
+
+        kernels and rank recompute the across-subject directions at fitted
+        responses without repeating the screen.
+        """
         p = self.problem
         if self.coupling == "across_subject":
             paired, private, diagnostics = _pooled_directions(
-                data, p, self.private, self.K, self.scale, alignment
+                data, p, self.private, self.K, self.scale, alignment, kernels, rank
             )
         else:
             paired, private, rank = _directions(data, p, self.private, self.K, self.scale)
