@@ -1938,3 +1938,37 @@ def test_companion_scans_match_in_worker_processes(monkeypatch):
     assert model._scan_in_processes(companion, np.zeros(3))
     processes = model.fit(data, uncertainty="none")
     assert processes.objective == pytest.approx(threads.objective, abs=1e-6)
+
+
+def test_fit_leaves_a_ridge_between_two_spectra():
+    """Two learned lengths for a latent with one can stop on a ridge, which lost the interval."""
+    data, truth = _four_views(0)
+    data = {s: {"run": {m: r["run"][m] for m in ("eeg", "fmri")}} for s, r in data.items()}
+    model = GPAlign(n_factors=1, noise="white", responses={"eeg": "identity", "fmri": "hrf"})
+    model._compile(data)
+    lik = model.likelihood
+    fit = model.fit(data)
+    p, d = model._ready(data)
+    u = np.r_[p.to_unconstrained(fit.x[: lik.n]), fit.x[lik.n :]]
+    # A quadratic ridge across the weight's coordinate, between minima on both sides.
+    value_gradient, hessian = lik.value_gradient, lik.hessian
+    centre = u[-1]
+
+    def ridge(w, data):
+        value, gradient = value_gradient(w, data)
+        z = float(w[-1]) - centre
+        return value + 50 * (z**2 - 1) ** 2 - 20 * z, np.asarray(gradient) + np.eye(len(w))[-1] * (
+            200 * z * (z**2 - 1) - 20
+        )
+
+    def curved(v, data):
+        z = float(v[-1]) - centre
+        out = np.array(hessian(v, data))
+        out[-1, -1] += 50 * (12 * z**2 - 4)
+        return out
+
+    lik.value_gradient, lik.hessian = ridge, curved
+    start = dict(u=u, objective=ridge(jnp.asarray(u), d)[0], failed=False)
+    off = model._leave_ridge(d, start, lik.physical(u))
+    assert off["objective"] < start["objective"] - 40
+    assert off["u"][-1] - centre == pytest.approx(1.05, abs=0.05)

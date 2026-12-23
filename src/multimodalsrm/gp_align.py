@@ -900,7 +900,29 @@ class GPAlign(_WhittleFit):
         )
         return d, best
 
-    def _result(self, p, d, best, search, hessian, robust):
+    def _leave_ridge(self, d, best, v):
+        """Release a fit that stopped between two solutions to both sides.
+
+        A weakly determined time scale or noise length can leave the search
+        on a ridge: the gradient is small and the curvature negative along
+        it. None without a better solution there.
+        """
+        lik = self.likelihood
+        H = lik.hessian(v, d)
+        direction = np.linalg.eigh((H + H.T) / 2)[1][lik.n :, 0]
+        size = np.linalg.norm(direction)
+        if size < 0.5:  # The ridge is not one of these parameters'.
+            return None
+        found = best
+        for side in (1, -1):
+            u = np.array(best["u"])
+            u[lik.n :] += side * direction / size
+            trial = self._solve(lik, d, u)
+            if _better(trial, found):
+                found = trial
+        return None if found is best else found
+
+    def _result(self, p, d, best, search, hessian, robust, tries=2):
         lik = self.likelihood
         v = lik.physical(best["u"])
         x = v[: lik.n]
@@ -933,6 +955,11 @@ class GPAlign(_WhittleFit):
         elif hessian and not best["failed"]:
             cov, info = self._covariance(v, d, robust=robust)
             if info["negative"]:
+                off = self._leave_ridge(d, best, v) if tries else None
+                if off is not None:
+                    search["objectives"][self.latent] = off["objective"]
+                    search.update({k: off[k] for k in ("settled", "stop", "gradient")})
+                    return self._result(p, d, off, search, hessian, robust, tries - 1)
                 cov[:] = np.nan
         else:
             cov = np.full((len(self.free), len(self.free)), np.nan)
