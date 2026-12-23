@@ -47,8 +47,14 @@ For simultaneous recordings the individual drive can supply a fraction
 ``(1 - q) F_i F_j^H`` for different people and ``F_i F_i^H`` for one person.
 The shared and individual models fix q at zero and one respectively.
 The joint model estimates one q for all runs, factors and participants.
+With ``spectrum="by_part"`` the shared and the individual drive have their
+own Matérn-3/2 lengths and coherent loading matrices ``S_i`` and ``O_i``:
+the covariance is ``(1 - q) S_i S_j^H`` between people and
+``(1 - q) S_i S_i^H + q O_i O_i^H`` within one, so the shared share of
+latent power can change with frequency while q stays its total.
 """
 
+from functools import cached_property
 from math import lcm
 
 import numpy as np
@@ -108,6 +114,8 @@ class Run:
                 )
             starts[m], steps[m] = t[0], np.min(np.diff(t))
             slots[m] = int(round((t[-1] - t[0]) / steps[m])) + 1
+        # Samples per modality on its own grid, gaps included.
+        self.slots = slots
         elapsed = times - starts[modality_index]
         column = np.rint(elapsed / steps[modality_index]).astype(int)
         if np.any(np.abs(elapsed - column * steps[modality_index]) > GRID_TOLERANCE * steps.min()):
@@ -181,9 +189,12 @@ class Run:
             m = self.block_modality[b]
             fine[b, :: R[m]] = g[self.members[b][0], : n[m]]
         transformed = np.fft.fft(fine, n=L, axis=1)
-        # On the refined grid project onto latent coefficients with the same
-        # taper in seconds. Keep the original rectangular projection otherwise.
-        latent = tukey(taper, N) if self.refinement > 1 else np.ones(N)
+        # Project onto latent coefficients taken with the blocks' own taper.
+        # A rectangular reference leaks the latent's low-frequency power into
+        # neighbouring bins, which the tapered blocks do not have: the rank-one
+        # moments then misstate power and cross-modal phase, more so the
+        # steeper the latent's spectrum, and a fitted response absorbs it.
+        latent = tukey(taper, N)
         latent_fft = np.fft.fft(latent, n=L)
         nb = n[self.block_modality].astype(float)
         self._transformed, self._r = transformed, None
@@ -214,6 +225,15 @@ class Run:
             (b, np.array([q for q, _ in items]), np.array([index for _, index in items]))
             for (b, _), items in sorted(classes.items())
         ]
+
+    @cached_property
+    def slow_elements(self):
+        """Which set elements see one alias, and each set's others: their positions and presence."""
+        single = self.set_present & (self.set_member.sum(2) <= 1)
+        slow = self.set_present & ~single
+        # At least one column, so that a set without slow elements keeps its shape.
+        idx = np.argsort(~slow, axis=1, kind="stable")[:, : max(1, int(slow.sum(1).max()))]
+        return single, idx, np.take_along_axis(slow, idx, axis=1)
 
     @property
     def r(self):
@@ -290,6 +310,11 @@ class Run:
         )
 
 
+# Learned latent spectra: two Matérn-3/2 lengths mixed in one latent, or one
+# length for each part (shared, own) of the latent.
+SPECTRA = ("single", "two_lengths", "by_part")
+
+
 class CoherentWhittle:
     """Negative log posterior density of a ``BayesianProblem`` in the frequency domain.
 
@@ -307,6 +332,7 @@ class CoherentWhittle:
         coherent=True,
         latent="shared",
         spectrum="single",
+        ranges=None,
     ):
         if noise not in NOISE:
             raise ValueError(f"noise must be one of {NOISE}")
@@ -316,20 +342,41 @@ class CoherentWhittle:
         self.G, self.nk, self.n = len(problem.groups), len(problem.keys), len(problem.names)
         self.rq = problem.response_quadrature
         self.spectrum = spectrum
-        if spectrum not in ("single", "two_matern"):
-            raise ValueError("spectrum must be 'single' or 'two_matern'")
+        if spectrum not in SPECTRA:
+            raise ValueError(f"spectrum must be one of {SPECTRA}")
+        if spectrum == "two_lengths" and latent == "partial":
+            raise ValueError(f"{spectrum} requires shared or idiosyncratic latents")
         self.minimum_length = None
-        if spectrum == "two_matern":
-            if latent != "idiosyncratic":
-                raise ValueError("two_matern requires idiosyncratic latents")
+        self.ranges = None
+        if spectrum != "single":
+            # Around the centre c: two_lengths has a short length in [c/4, c]
+            # and a long one in [c, 8c].
+            # by_part has one length per part of the latent (shared, own or
+            # both), each in [c/4, 4c]. ``ranges`` replaces these, one row of
+            # (lowest, highest) per length.
             if problem.length_scale_prior is not None:
-                raise ValueError("two_matern needs a fixed length_scale to separate the two ranges")
-            self.minimum_length = problem.length_scale / 2
+                raise ValueError(f"{spectrum} needs a fixed length_scale to centre its ranges")
+            c = problem.length_scale
+            if spectrum == "two_lengths":
+                default = [[c / 4, c], [c, 8 * c]]
+            else:
+                parts = 2 if latent == "partial" else 1
+                default = [[c / 4, 4 * c]] * parts
+            self.ranges = np.array(default if ranges is None else ranges, float)
+            if self.ranges.shape != np.shape(default) or not np.all(
+                (0 < self.ranges[:, 0]) & (self.ranges[:, 0] < self.ranges[:, 1])
+            ):
+                raise ValueError(
+                    f"{spectrum} needs {len(default)} increasing positive length ranges"
+                )
+            self.minimum_length = float(self.ranges[:, 0].min())
             if self.rq is not None:
                 for response in problem.responses.values():
                     lo, hi = response.support_envelope()
                     if np.sqrt(3.0) * (hi - lo) / self.minimum_length > 300:
-                        raise ValueError("increase length_scale for stable two_matern quadrature")
+                        raise ValueError(f"increase length_scale for stable {spectrum} quadrature")
+        elif ranges is not None:
+            raise ValueError("length ranges apply to the learned spectra only")
         self.struct = self._runs(problem)
         self.latent = latent
         if latent not in ("shared", "idiosyncratic", "partial"):
@@ -364,8 +411,10 @@ class CoherentWhittle:
             sizes.update(V=self.nk, private_ell=self.M)
         if latent == "partial":
             sizes["fraction"] = 1
-        if spectrum == "two_matern":
+        if spectrum == "two_lengths":
             sizes["spectrum"] = 3
+        if spectrum == "by_part":
+            sizes["spectrum"] = 2 if latent == "partial" else 1
         self.slices, at = {}, 0
         for name, size in sizes.items():
             self.slices[name] = slice(at, at + size)
@@ -429,10 +478,20 @@ class CoherentWhittle:
         if "fraction" in self.slices:
             out["fraction"] = jax.nn.sigmoid(e[self.slices["fraction"]][0])
         if "spectrum" in self.slices:
-            short, long, weight = jax.nn.sigmoid(e[self.slices["spectrum"]])
-            center = self.problem.length_scale
-            out["lengths"] = jnp.stack([center * 2 ** (short - 1), center * 4**long])
-            out["variances"] = jnp.stack([1 - weight, weight])
+            # Each length moves geometrically across its range. by_part with
+            # both parts has the shared part first and each person's own part
+            # second; the mixtures have the short length first.
+            logits = e[self.slices["spectrum"]]
+            position = jax.nn.sigmoid(logits[: len(self.ranges)])
+            lo, hi = jnp.asarray(self.ranges[:, 0]), jnp.asarray(self.ranges[:, 1])
+            out["lengths"] = lo * (hi / lo) ** position
+            if self.spectrum == "two_lengths":
+                weight = jax.nn.sigmoid(logits[2])
+                out["variances"] = jnp.stack([1 - weight, weight])
+            elif "fraction" in out:
+                out["variances"] = jnp.stack([1 - out["fraction"], out["fraction"]])
+            else:
+                out["variances"] = jnp.ones(1)
         return out
 
     def extra_log_prior(self, e):
@@ -496,11 +555,13 @@ class CoherentWhittle:
             return self._component_moments(st, x, self.problem.gp_length_scale(x))
         if extras is None:
             extras = self.extras(self.start_extras())
-        short, long = extras["lengths"]
-        a, b = extras["variances"]
-        first = self._component_moments(st, x, short)
-        second = self._component_moments(st, x, long)
-        return tuple(a * u + b * v for u, v in zip(first, second))
+        # With by_part and both parts this is a person's total latent. The
+        # likelihood and reconstruction use the parts' own gains instead.
+        cross, power = 0.0, 0.0
+        for length, variance in zip(extras["lengths"], extras["variances"]):
+            c, p = self._component_moments(st, x, length)
+            cross, power = cross + variance * c, power + variance * p
+        return cross, power
 
     def _component_moments(self, st, x, length):
         """Cross-moments of each block with the latent's own coefficient, and the latent's power."""
@@ -530,7 +591,7 @@ class CoherentWhittle:
         power = jnp.real(jnp.fft.fft(own * jnp.asarray(st.r_latent_own))[0 : 2 * st.N : 2])
         return cross, power
 
-    def _set_moments(self, st, x):
+    def _set_moments(self, st, x, extras=None):
         """Signal second moments inside every alias set, unit loadings."""
         _, jnp, _, _ = runtime()
         if not self.coherent:
@@ -538,13 +599,40 @@ class CoherentWhittle:
             return full[st.set_k, st.set_blk[:, :, None], st.set_blk[:, None, :]] * jnp.asarray(
                 st.set_mask
             )
-        gain = self._set_gain(st, x)
+        gain = self._set_gain(st, x, extras)
         return jnp.einsum("seq,sfq->sef", gain, jnp.conj(gain))
+
+    @property
+    def spectrum_parts(self):
+        """Names of the spectrum's components, in the order of its lengths."""
+        if self.spectrum == "two_lengths":
+            return ("short", "long")
+        if self.spectrum == "by_part":
+            return {"partial": ("shared", "idiosyncratic")}.get(self.latent, (self.latent,))
+        return ("latent",)
+
+    def length_ranges(self):
+        """Range of each learned spectrum length in seconds, or None if none is learned."""
+        return None if self.ranges is None else self.ranges.copy()
+
+    @property
+    def separate_parts(self):
+        """Whether the shared part and each person's own part have their own spectra."""
+        return self.spectrum == "by_part" and self.latent == "partial"
+
+    def _part_gains(self, st, x, extras):
+        """Coherent gains of the shared part and of a person's own part, each with its own length."""
+        return [
+            self._gain(st, *self._component_moments(st, x, length)) for length in extras["lengths"]
+        ]
 
     def _set_gain(self, st, x, extras=None):
         """Each set's coherent signal moments are ``gain @ gain^H``: one column per alias."""
+        return self._gain(st, *self._latent_moments(st, x, extras))
+
+    @staticmethod
+    def _gain(st, cross, power):
         _, jnp, _, _ = runtime()
-        cross, power = self._latent_moments(st, x, extras)
         return (
             cross[st.set_blk[:, :, None], st.set_fine[:, None, :]]
             / jnp.sqrt(power[st.set_fine])[:, None, :]
@@ -643,14 +731,14 @@ class CoherentWhittle:
         U = jnp.where(jnp.asarray(st.set_sgn)[:, :, None] < 0, jnp.conj(U), U)
         U = U * present[:, :, None]
         if self.coherent:
-            logdet, quadratic = self._coherent_terms(st, x, D, U)
+            logdet, quadratic = self._coherent_terms(st, x, D, U, extras)
             return (
                 total
                 + jnp.sum(jnp.asarray(st.set_weight) * (logdet + quadratic))
                 + 0.5 * st.count * np.log(2 * np.pi)
             )
         U = U.reshape(st.S, E * K)
-        moments = self._set_moments(st, x)
+        moments = self._set_moments(st, x, extras)
         system = jnp.eye(E * K)[None] + jnp.einsum("jbc,jckl->jbkcl", moments, D).reshape(
             st.S, E * K, E * K
         )
@@ -672,32 +760,151 @@ class CoherentWhittle:
         conditional contributions before integrating out the shared drive.
         """
         _, jnp, _, _ = runtime()
-        gain = self._set_gain(st, x, extras)
         D = precision[:, st.set_blk, st.set_idx]
         U = score[:, st.set_blk, st.set_idx]
         U = jnp.where(st.set_sgn[None, :, :, None] < 0, jnp.conj(U), U)
         q = extras.get("fraction", 1.0)
         w = jnp.ones(self.people) if weights is None else weights[self.first]
         fast = np.flatnonzero(st.R[st.block_modality] == 1)
+        if self.separate_parts:
+            shared, own = self._part_gains(st, x, extras)
+            if self.K == 1 and st.B == 2 and len(fast):
+                terms = self._two_clock_parts(st, fast[0], shared, own, D, U, q, w)
+            else:
+                terms = self._eliminate(st, own, D, U, q, w, shared)
+            return terms @ jnp.asarray(st.set_weight)
+        gain = self._set_gain(st, x, extras)
         if self.K <= 2 and st.B == 2 and len(fast):
             # One slow observation adds a rank-one update to independent fast aliases.
             terms = self._two_clock_terms(st, fast[0], gain, D, U, q, w)
         else:
-            size = gain.shape[2] * self.K
-            A = jnp.einsum("seq,psekl,ser->psqkrl", jnp.conj(gain), D, gain)
-            A = A.reshape(self.people, st.S, size, size)
-            b = jnp.einsum("seq,psek->psqk", jnp.conj(gain), U).reshape(self.people, st.S, size, 1)
-            factor = jnp.linalg.cholesky(jnp.eye(size) + q * A)
-            z = self._whiten(factor, b)
-            terms = w @ self._cost(factor, z, q)
-            if self.latent == "partial":
-                # (I + q A)^-1 A = A - q A (I + q A)^-1 A.
-                V = self._whiten(factor, A)
-                adjoint = jnp.conj(V.swapaxes(-1, -2))
-                common = jnp.einsum("p,psij->sij", w, A - q * (adjoint @ V))
-                rhs = jnp.einsum("p,psij->sij", w, b - q * (adjoint @ z))
-                terms += self._common_terms(common, rhs, q)
+            terms = self._eliminate(
+                st, gain, D, U, q, w, gain if self.latent == "partial" else None
+            )
         return terms @ jnp.asarray(st.set_weight)
+
+    def _eliminate(self, st, own, D, U, q, w, shared=None):
+        """Per-set terms for any number of blocks, clocks and factors.
+
+        A coefficient of the finest clock sees one alias and a slower one
+        several. With gain O the own drive's A = O^H D O is therefore F, block
+        diagonal over aliases, plus H^H E H with one row of H per slow
+        coefficient. With T = (I + q F)^-1 and R = H T H^H,
+
+            M = (I + q A)^-1 = T - q T H^H X H T,   X = (I + q E R)^-1 E,
+
+        so only a system the size of the slow coefficients is solved. shared
+        is the shared drive's gain S, or None without one. Eliminating the own
+        drive leaves it S^H D S - q C M C^H and S^H U - q C M b, with
+        C = S^H D O and b = O^H U.
+        """
+        _, jnp, _, _ = runtime()
+        K, Q = self.K, own.shape[2]
+        people, eye = self.people, jnp.eye(self.K)
+        single, idx, present = st.slow_elements
+        slow = lambda gain: gain[np.arange(st.S)[:, None], idx] * present[:, :, None]  # noqa: E731
+        fast = lambda a, b: jnp.einsum(  # noqa: E731
+            "seq,psekl->psqkl", jnp.conj(a) * b * single[:, :, None], D
+        )
+        H, n = slow(own), idx.shape[1]
+        E = D[:, np.arange(st.S)[:, None], idx]
+        system = eye + q * fast(own, own)
+        if K == 1:
+            T, logdet = 1 / system, jnp.log(jnp.real(system[..., 0, 0])).sum(-1)
+        else:
+            T = jnp.linalg.inv(system)
+            logdet = jnp.linalg.slogdet(system)[1].sum(-1)
+        ER = jnp.einsum("psnkj,snq,psqjl,smq->psnkml", E, H, T, jnp.conj(H))
+        ER = jnp.eye(n * K) + q * ER.reshape(people, st.S, n * K, n * K)
+        block = jnp.einsum("psnkl,nm->psnkml", E, jnp.eye(n)).reshape(people, st.S, n * K, n * K)
+        X = jnp.linalg.solve(ER, block)
+        logdet = logdet + jnp.linalg.slogdet(ER)[1]
+
+        def inverse(rhs):
+            """M times rhs, whose axes are person, set, alias, factor, column."""
+            y = jnp.einsum("psqkl,psqlc->psqkc", T, rhs)
+            h = jnp.einsum("snq,psqkc->psnkc", H, y).reshape(people, st.S, n * K, -1)
+            h = (X @ h).reshape(people, st.S, n, K, -1)
+            back = jnp.einsum("snq,psnkc->psqkc", jnp.conj(H), h)
+            return y - q * jnp.einsum("psqkl,psqlc->psqkc", T, back)
+
+        b = jnp.einsum("seq,psek->psqk", jnp.conj(own), U)[..., None]
+        z = inverse(b)
+        terms = w @ (logdet - q * jnp.real(jnp.sum(jnp.conj(b) * z, axis=(2, 3, 4))))
+        if shared is None:
+            return terms
+        Hs, size = slow(shared), Q * K
+        diagonal = jnp.eye(Q)
+
+        def product(left, Hl, right, Hr):
+            """left^H D right, from its aliases' diagonal and the slow rows."""
+            out = jnp.einsum("psqkl,qr->psqkrl", fast(left, right), diagonal)
+            return out + jnp.einsum("snq,psnkl,snr->psqkrl", jnp.conj(Hl), E, Hr)
+
+        C = product(shared, Hs, own, H).reshape(people, st.S, size, size)
+        B = product(shared, Hs, shared, Hs).reshape(people, st.S, size, size)
+        adjoint = jnp.conj(C.swapaxes(-1, -2))
+        MC = inverse(adjoint.reshape(people, st.S, Q, K, size)).reshape(adjoint.shape)
+        c = jnp.einsum("seq,psek->psqk", jnp.conj(shared), U).reshape(people, st.S, size, 1)
+        common = jnp.einsum("p,psij->sij", w, B - q * (C @ MC))
+        rhs = jnp.einsum("p,psij->sij", w, c - q * (C @ z.reshape(people, st.S, size, 1)))
+        return terms + self._common_terms(common, rhs, q)
+
+    def _two_clock_parts(self, st, fast, shared, own, D, U, q, w):
+        """``_eliminate`` for one factor, fast aliases and one slow observation.
+
+        Per set, a gain has one fast entry per alias (a) and one slow row (h),
+        so A = O^H D O is diagonal plus rank one and is inverted in closed form.
+        With M = (I + q A)^-1 and eta = conj(h_S), the shared system adds, per
+        person, B - q C M C^H = diag(d_S - q |c|^2 t) + ds (1 - q ds sigma) eta eta^H
+        - q ds (u eta^H + eta u^H) + q^2 r g g^H, where c = D_f conj(a_S) a_O,
+        t = 1 / (1 + q d_O), v = t conj(h_O), sigma = h_O^T v, u = c v,
+        g = u + ds sigma eta and r = ds / (1 + q ds sigma).
+        """
+        _, jnp, _, _ = runtime()
+        match = st.set_member & (st.set_blk == fast)[:, :, None]
+        rows, sets = np.arange(st.S)[:, None], np.arange(st.S)
+        idx = match.argmax(1)
+        slow = (st.set_blk != fast) & st.set_present
+        j = slow.argmax(1)
+
+        def split(gain):
+            a = gain[rows, idx, np.arange(idx.shape[1])] * match.any(1)
+            return a, gain[sets, j] * slow.any(1)[:, None]
+
+        (a_s, h_s), (a_o, h_o) = split(shared), split(own)
+        D, U = D[..., 0, 0], U[..., 0]
+        d_fast, u_fast = D[:, rows, idx], U[:, rows, idx]
+        ds, us = D[:, sets, j], U[:, sets, j, None]
+        # Each person's own drive: diagonal plus one slow row.
+        d = d_fast * jnp.abs(a_o) ** 2
+        b = u_fast * jnp.conj(a_o) + us * jnp.conj(h_o)
+        t = 1 / (1 + q * d)
+        v = t * jnp.conj(h_o)
+        sigma = (t * jnp.abs(h_o) ** 2).sum(-1)
+        ratio = q * ds * sigma
+        r = ds / (1 + ratio)
+        z = t * b - q * r[..., None] * v * (v.conj() * b).sum(-1, keepdims=True)
+        ld = jnp.log1p(q * d).sum(-1) + jnp.log1p(ratio)
+        terms = w @ (ld - q * (b.conj() * z).sum(-1).real)
+        # The shared drive's system and right-hand side after eliminating the own drives.
+        eta = jnp.conj(h_s)
+        c = d_fast * jnp.conj(a_s) * a_o
+        u = c * v
+        g = u + (ds * sigma)[..., None] * eta
+        diag = jnp.einsum("p,psq->sq", w, d_fast * jnp.abs(a_s) ** 2 - q * jnp.abs(c) ** 2 * t)
+        outer = jnp.einsum("p,ps->s", w, ds * (1 - ratio))
+        mixed = jnp.einsum("p,ps,psq->sq", w, ds, u)
+        common = (
+            diag[..., None] * jnp.eye(a_s.shape[-1])
+            + outer[:, None, None] * eta[:, :, None] * eta.conj()[:, None, :]
+            - q * (mixed[:, :, None] * eta.conj()[:, None, :])
+            - q * (eta[:, :, None] * mixed.conj()[:, None, :])
+            + q**2 * jnp.einsum("p,ps,psq,psr->sqr", w, r, g, g.conj())
+        )
+        cz = c * z + ds[..., None] * eta * (h_o * z).sum(-1, keepdims=True)
+        rhs = jnp.einsum("p,psq->sq", w, u_fast * jnp.conj(a_s) + us * eta - q * cz)
+        return terms + self._common_terms(common, rhs[..., None], q)
 
     @staticmethod
     def _whiten(factor, rhs):
@@ -791,7 +998,13 @@ class CoherentWhittle:
 
     # ---- latent reconstruction ------------------------------------------------------------
     def _latent_systems(self, v, data, run, select=None, *, separate=False, responses=None):
-        """Noise-weighted latent systems, merged at conjugate edge sets."""
+        """Noise-weighted latent systems, merged at conjugate edge sets.
+
+        Yields the fine frequencies, the noise-weighted Gram matrices D and
+        projections U of the set's coefficients, their blocks and indices, and
+        per part of the latent its power and gain: one part, the total latent,
+        unless the shared and own parts have separate spectra.
+        """
         _, jnp, _, _ = runtime()
         p, st, K = self.problem, self.struct[run], self.K
         x, e = jnp.asarray(v[: self.n]), jnp.asarray(v[self.n :])
@@ -818,12 +1031,21 @@ class CoherentWhittle:
             else:
                 precision[block, :nf] += (gram / noise[:, :, None, None]).sum(0)
                 score[block, :nf] += (projected / noise[:, :, None]).sum(0)
-        cross, power = (np.asarray(a) for a in self._latent_moments(st, x, extras))
+        if self.separate_parts:
+            parts = [self._component_moments(st, x, length) for length in extras["lengths"]]
+        else:
+            parts = [self._latent_moments(st, x, extras)]
+        parts = [(np.asarray(cross), np.asarray(power)) for cross, power in parts]
         if responses is not None:
             # Individual responses change the observation transfer, not latent power.
-            cross = np.stack(
-                [np.asarray(self._latent_moments(st, row, extras)[0]) for row in responses]
-            )
+            parts = [
+                (
+                    np.stack(
+                        [np.asarray(self._latent_moments(st, row, extras)[0]) for row in responses]
+                    ),
+                    parts[0][1],
+                )
+            ]
         # A real and a complex subset of an edge set alias onto the same fine frequencies:
         # the latent there is conditioned on both together.
         merged = {}
@@ -839,19 +1061,28 @@ class CoherentWhittle:
             idx = np.array([st.set_idx[j, i] for j, i in rows])
             sgn = np.array([st.set_sgn[j, i] for j, i in rows])
             member = np.array([st.set_member[j, i][columns] for j, i in rows])
-            level = np.sqrt(np.maximum(power[fine], 0.0))
-            safe = np.where(level > 0, level, 1.0)
-            gain = cross[..., blk[:, None], fine[None, :]] / safe[None, :] * member * (level > 0)
+            powers, gains = [], []
+            for cross, power in parts:
+                level = np.sqrt(np.maximum(power[fine], 0.0))
+                safe = np.where(level > 0, level, 1.0)
+                gains.append(
+                    cross[..., blk[:, None], fine[None, :]] / safe[None, :] * member * (level > 0)
+                )
+                powers.append(power[fine])
             D = precision[..., blk, idx, :, :]
             U = score[..., blk, idx, :]
             U = np.where(sgn[:, None] < 0, np.conj(U), U)
-            size = len(fine) * K
-            shape = D.shape[:-3]
-            A = np.einsum("...eq,...ekl,...er->...qkrl", np.conj(gain), D, gain).reshape(
-                *shape, size, size
-            )
-            b = np.einsum("...eq,...ek->...qk", np.conj(gain), U).reshape(*shape, size)
-            yield fine, power[fine], A, b, blk, idx, gain
+            yield fine, powers, D, U, blk, idx, gains
+
+    def _system(self, left, D, right):
+        """left^H D right in alias-and-factor coordinates, over leading axes of D."""
+        size = left.shape[-1] * self.K
+        inner = np.einsum("...eq,...ekl,...er->...qkrl", np.conj(left), D, right)
+        return inner.reshape(*inner.shape[:-4], size, size)
+
+    def _projection(self, left, U):
+        b = np.einsum("...eq,...ek->...qk", np.conj(left), U)
+        return b.reshape(*b.shape[:-2], -1)
 
     @staticmethod
     def _real_spectrum(Z, solved):
@@ -870,36 +1101,77 @@ class CoherentWhittle:
         power, including uncertainty propagated through (I - T). For
         independent drives, optionally save the rows of I - T mapping
         standardized aliases into each base-frequency posterior mean.
+
+        When the shared part (gain S) and each person's own part (gain O) have
+        separate spectra, A = O^H D O, eliminating the own drive leaves the
+        shared system sum(S^H D S - q C T C^H) with C = S^H D O, and the own
+        mean is q T (O^H U - C^H a) given the shared drive a. Each part's
+        second moments and coefficients then use that part's own power, so
+        the shared share can vary over frequency.
         """
         st = self.struct[run]
         n, K, N = self.people, self.K, st.N
+        separate = self.separate_parts
         Z = np.zeros((N, n + 1, K), complex)
         moments = np.zeros((N, 2, K, K))
         solved = np.zeros(N, bool)
         filtered = np.zeros((st.B, st.nf_max, n, K), complex)
-        for fine, power, A, b, blk, idx, gain in self._latent_systems(
+        for fine, powers, D, U, blk, idx, gains in self._latent_systems(
             v, self.data[run], run, separate=True, responses=responses
         ):
+            own_gain = gains[-1]
+            A, b = self._system(own_gain, D, own_gain), self._projection(own_gain, U)
             eye = np.eye(A.shape[-1])
             T = np.linalg.inv(eye + q * A)
             z = (T @ b[..., None])[..., 0]
-            shared = (1 - q) * np.linalg.inv(eye + (1 - q) * (T @ A).sum(0))
-            mean = shared @ z.sum(0)
-            other = eye - T
+            if separate:
+                C = self._system(gains[0], D, own_gain)
+                adjoint = C.conj().swapaxes(-1, -2)
+                common = (self._system(gains[0], D, gains[0]) - q * C @ T @ adjoint).sum(0)
+                rhs = (self._projection(gains[0], U) - q * (C @ z[..., None])[..., 0]).sum(0)
+                other = q * T @ adjoint
+            else:
+                common, rhs, other = (T @ A).sum(0), z.sum(0), eye - T
+            shared = (1 - q) * np.linalg.inv(eye + (1 - q) * common)
+            mean = shared @ rhs
             if resolution is not None and 0 < fine[0] < min(st.n) / 2:
                 resolution[fine[0]] = other[:, :K].reshape(n, K, len(fine), K)
             own = q * z - other @ mean
             cov = q * T + other @ shared @ other.conj().swapaxes(-1, -2)
             co = shared + np.outer(mean, mean.conj())
             ind = (cov + own[:, :, None] * own[:, None, :].conj()).mean(0)
-            for j, m in enumerate((co, ind)):
+            for j, (m, power) in enumerate(zip((co, ind), (powers[0], powers[-1]))):
                 blocks = m.reshape(len(fine), K, len(fine), K)
                 moments[fine, j] = power[:, None, None] * np.einsum("qiqj->qij", blocks).real
             drives = np.vstack([mean, own]).reshape(n + 1, len(fine), K)
-            Z[fine] = np.sqrt(power)[:, None, None] * drives.swapaxes(0, 1)
-            filtered[blk, idx] = np.einsum("...eq,...qk->e...k", gain, drives[:1] + drives[1:])
+            Z[fine, 0] = np.sqrt(powers[0])[:, None] * drives[0]
+            Z[fine, 1:] = np.sqrt(powers[-1])[:, None, None] * drives[1:].swapaxes(0, 1)
+            if separate:
+                filtered[blk, idx] = np.einsum("eq,qk->ek", gains[0], drives[0])[
+                    :, None
+                ] + np.einsum("eq,pqk->epk", own_gain, drives[1:])
+            else:
+                filtered[blk, idx] = np.einsum(
+                    "...eq,...qk->e...k", own_gain, drives[:1] + drives[1:]
+                )
             solved[fine] = True
         return self._real_spectrum(Z, solved), self._real_spectrum(moments, solved), filtered
+
+    def prior_shared_share(self, v, run):
+        """Prior share of latent power in the shared part at each fine frequency of a run.
+
+        Constant 1 - q unless the shared and own parts have separate spectra.
+        """
+        _, jnp, _, _ = runtime()
+        st = self.struct[run]
+        extras = self.extras(jnp.asarray(v[self.n :]))
+        q = float(extras.get("fraction", self.latent == "idiosyncratic"))
+        if not self.separate_parts:
+            return np.full(st.N, 1 - q)
+        x = jnp.asarray(v[: self.n])
+        powers = [np.asarray(self._component_moments(st, x, ell)[1]) for ell in extras["lengths"]]
+        shared, own = (1 - q) * powers[0], q * powers[1]
+        return shared / (shared + own)
 
     def latent_coefficients(self, v, data, run, select=None, shrink=True):
         """Posterior of the latent's Fourier coefficients on a run's fine grid.
@@ -926,8 +1198,11 @@ class CoherentWhittle:
         N = st.N
         Z, variance = np.zeros((N, K), complex), np.zeros((N, K))
         solved, determined = np.zeros(N, bool), np.ones(N, bool)
-        for fine, power, A, b, _, _, _ in self._latent_systems(v, data, run, select):
-            Q = len(fine)
+        if self.separate_parts:
+            raise ValueError("latent_coefficients describes one latent; use drive_posterior")
+        for fine, powers, D, U, _, _, gains in self._latent_systems(v, data, run, select):
+            Q, power = len(fine), powers[0]
+            A, b = self._system(gains[0], D, gains[0]), self._projection(gains[0], U)
             level = np.sqrt(np.maximum(power, 0.0))
             if shrink:
                 covariance = np.linalg.inv(np.eye(Q * K) + A)
@@ -956,7 +1231,7 @@ class CoherentWhittle:
         determined = determined & determined[mirror]
         return Z, variance, determined
 
-    def _coherent_terms(self, st, x, D, U):
+    def _coherent_terms(self, st, x, D, U, extras=None):
         """Log determinant and quadratic form of every set, in the latent's coordinates.
 
         With signal moments ``G G^H`` and ``F = G (x) I``, a set's system is
@@ -966,7 +1241,7 @@ class CoherentWhittle:
         block and factor, so one Cholesky factor gives both terms.
         """
         jax, jnp, _, _ = runtime()
-        gain = self._set_gain(st, x)
+        gain = self._set_gain(st, x, extras)
         size = gain.shape[2] * self.K
         inner = jnp.einsum("seq,sekl,ser->sqkrl", jnp.conj(gain), D, gain)
         system = jnp.eye(size)[None] + inner.reshape(st.S, size, size)

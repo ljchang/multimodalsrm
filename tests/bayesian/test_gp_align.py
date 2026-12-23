@@ -6,11 +6,12 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from multimodalsrm import TimeSeries
+from multimodalsrm import Identity, TimeSeries
 from multimodalsrm.bayesian import WhittleEstimator, whittle_estimate
 from multimodalsrm.gp_align import GPAlign, evaluate_pairing
+from multimodalsrm.lags import peak_delay
 
-from .test_bayesian_whittle import gaussian_design, jnp, simulate, spec
+from .test_bayesian_whittle import GAUSSIAN, gaussian_design, jnp, simulate, spec
 
 
 def test_separate_api():
@@ -56,11 +57,138 @@ def test_named_responses_default_priors_and_result_views():
     text = fit.summary()
     assert "3 participants, 2 factors, idiosyncratic" in text and "fmri response peak" in text
 
-    with pytest.raises(ValueError, match='"identity" or "hrf"'):
+    with pytest.raises(ValueError, match="must be a Response or one of"):
         GPAlign(n_factors=2, responses={"eeg": "identity", "fmri": "gamma"})._compile(data)
-    free = {"eeg": "identity", "fmri": spec(gaussian_design())["responses"]["slow"]}
-    with pytest.raises(ValueError, match="priors are required"):
-        GPAlign(n_factors=2, responses=free)._compile(data)
+
+
+def test_named_responses_and_default_priors():
+    from multimodalsrm import BatemanSCR, Gamma, Response
+    from multimodalsrm.bayesian import hrf_priors, response_priors
+
+    pupil, eda = Response.pupil(), Response.eda()
+    assert peak_delay(pupil.initial_kernel()) == pytest.approx(0.93, abs=0.005)
+    assert isinstance(eda.kernel, BatemanSCR) and 2.0 < peak_delay(eda.initial_kernel()) < 3.5
+    assert set(pupil.free_parameters) == {"shape", "scale"}
+    assert set(eda.free_parameters) == {"decay", "lag"}
+    custom = Response(Gamma(4.0, 1.0, 0.0), bounds={"scale": (0.5, 2.0)}, fixed={"lag": 0.0})
+    priors = response_priors({"a": custom, "b": Response.hrf(), "c": eda})
+    assert set(priors["a"]) == {"shape", "scale"}
+    # The median is the response given; a quarter of the log bounds is the spread.
+    assert priors["a"]["scale"].family == "lognormal"
+    assert priors["a"]["scale"].loc == pytest.approx(0.0)
+    assert priors["a"]["scale"].scale == pytest.approx(np.log(4.0) / 4)
+    assert priors["c"]["lag"].loc == 1.5
+    assert priors["b"] == hrf_priors({"b": Response.hrf()})["b"]
+
+
+def _four_views(seed, *, people=8, map_share=1.0):
+    """EEG, pupil, skin conductance and fMRI recordings of 100 s, with each response's peak."""
+    from multimodalsrm import BatemanSCR, DilatedDoubleGamma, Gamma, TimeSeries
+    from multimodalsrm.bayesian.whittle import _matern32, _respond
+
+    rng = np.random.default_rng(seed)
+    kernels = {
+        "eeg": (Identity(), 0.25, 6),
+        "pupil": (Gamma(6.0, 0.2, 0.0), 0.25, 2),
+        "eda": (BatemanSCR(0.75, 3.0, 1.0), 0.5, 2),
+        "fmri": (DilatedDoubleGamma(peak_scale=1.1, lag=0.4), 2.0, 6),
+    }
+    grid = np.arange(-40, 140, 0.05)
+    maps = {m: rng.normal(size=n) for m, (_, _, n) in kernels.items()}
+    data = {}
+    for i in range(people):
+        latent = _matern32(rng, grid, 3.0, 1)
+        views = {}
+        for m, (kernel, dt, n) in kernels.items():
+            times = np.arange(round(100 / dt)) * dt
+            signal = _respond(kernel, latent, grid, times)
+            own = np.sqrt(1 - map_share) * rng.normal(size=n) + np.sqrt(map_share) * maps[m]
+            x = signal / signal.std() * own + 0.7 * rng.normal(size=(len(times), n))
+            views[m] = TimeSeries(x, times)
+        data[f"s{i}"] = {"run": views}
+    return data, {m: float(peak_delay(k[0])) for m, k in kernels.items()}
+
+
+@pytest.mark.parametrize("coupling", ["none", "within_subject", "across_subject"])
+def test_four_modalities_with_named_responses(coupling):
+    data, truth = _four_views(0)
+    fit = GPAlign(
+        n_factors=1,
+        noise="white",
+        length_scale=3.0,
+        cross_modal_coupling=coupling,
+        responses={"eeg": "identity", "pupil": "pupil", "eda": "eda", "fmri": "hrf"},
+    ).fit(data)
+    assert fit.search["settled"]
+    for m in ("pupil", "eda", "fmri"):
+        delay = fit.peak_delay[m]
+        assert abs(delay.value - truth[m]) < max(0.15, 3.5 * delay.se), m
+    if coupling != "none":
+        assert fit.common_rank == 1
+
+
+def test_private_factors_beside_four_modalities_have_intervals():
+    """One person's private amplitude is zero here, where noise in a numerical Hessian looked negative."""
+    data, truth = _four_views(0)
+    fit = GPAlign(
+        n_factors=1,
+        noise="white",
+        length_scale=3.0,
+        private={"fmri": 1},
+        cross_modal_coupling="within_subject",
+        responses={"eeg": "identity", "pupil": "pupil", "eda": "eda", "fmri": "hrf"},
+    ).fit(data)
+    assert fit.hessian == dict(method="participant blocks", dropped=0, negative=0)
+    for m in ("pupil", "eda", "fmri"):
+        delay = fit.peak_delay[m]
+        assert delay.status == "untested" and abs(delay.value - truth[m]) < 3.5 * delay.se
+
+
+def test_coupled_maps_fit_each_views_amplitude():
+    """A view of few features has much noise along its direction.
+
+    One multiplier per person tied the views' amplitudes to their total
+    variances, noise included, and the response absorbed the error: with two
+    pupil features the delay was off by up to 0.4 s, many standard errors.
+    """
+    data, truth = _four_views(1)
+    data = {s: {"run": {m: r["run"][m] for m in ("eeg", "pupil")}} for s, r in data.items()}
+    options = dict(
+        n_factors=1,
+        noise="white",
+        length_scale=3.0,
+        responses={"eeg": "identity", "pupil": "pupil"},
+    )
+    free = GPAlign(**options).fit(data).peak_delay["pupil"]
+    for coupling in ("within_subject", "across_subject"):
+        model = GPAlign(**options, cross_modal_coupling=coupling)._compile(data)
+        lik = model.likelihood
+        d, _, _ = lik.spatial_data(data, lik.data)
+        x = np.ones(lik.n)
+        x[: lik.nk] = np.random.default_rng(0).normal(size=lik.nk)
+        w = np.asarray(lik.project(jnp.asarray(x), d["run"]))[: lik.nk]
+        # Scaling one view's loadings leaves the other view's alone.
+        pupil = np.array([k[1] == "pupil" for k in lik.problem.keys])
+        y = x.copy()
+        y[: lik.nk][pupil] *= 2
+        z = np.asarray(lik.project(jnp.asarray(y), d["run"]))[: lik.nk]
+        np.testing.assert_allclose(z, np.where(pupil, 2, 1) * w)
+        coupled = model.fit(data).peak_delay["pupil"]
+        assert abs(coupled.value - free.value) < 2 * free.se
+
+
+def test_pooled_templates_of_two_views_are_the_maps_singular_vectors():
+    from multimodalsrm._spatial_factors import _block_eigenvalues
+
+    rng = np.random.default_rng(2)
+    block = rng.normal(size=(1, 4, 6))
+    # The general eigenproblem, reached here with an empty third view.
+    empty = {(0, 1): block, (0, 2): np.zeros((1, 4, 1)), (1, 2): np.zeros((1, 6, 1))}
+    value, vectors = _block_eigenvalues(empty, np.array([0, 4, 10, 11]), 2, vectors=True)
+    u, s, vt = np.linalg.svd(block[0])
+    np.testing.assert_allclose(value, s[:2])
+    np.testing.assert_allclose(abs(vectors[0]) * np.sqrt(2), abs(u[:, :2]))
+    np.testing.assert_allclose(abs(vectors[1]) * np.sqrt(2), abs(vt[:2].T))
 
 
 def test_require_complete_simultaneous_runs():
@@ -472,6 +600,7 @@ def test_wide_scan_and_joint_endpoint_selection():
         noise="white",
         reference="A",
         latent="partial",
+        length_scale=3.0,
         responses={
             "A": Response(Identity(), estimate=False),
             "B": Response(Gaussian(width=1.25), bounds={"lag": (-15, 15), "width": (0.25, 4)}),
@@ -493,7 +622,10 @@ def test_wide_scan_and_joint_endpoint_selection():
     with pytest.raises(TypeError, match="pairing"):
         model.fit(data, pairing=True)
     assert paired.peak_delay["B"].status == "untested"
-    assert paired.idiosyncratic_fraction == 1
+    # Six people with independent drives. The joint fit and the idiosyncratic
+    # endpoint are within two nats of each other here (three other seeds choose
+    # the joint fit at 0.91 to 0.95), so only the size of the fraction is fixed.
+    assert paired.idiosyncratic_fraction > 0.9
     assert paired.search["objectives"]["idiosyncratic_start"] > paired.objective + 100
     together = _paired_data(1, shared=True)
     shared = model.fit(together, uncertainty="robust")
@@ -502,8 +634,8 @@ def test_wide_scan_and_joint_endpoint_selection():
     assert shared.idiosyncratic_fraction == 0
     assert shared.search["objectives"]["shared_start"] > shared.objective + 100
     assert shared.peak_delay["B"].df == 5
-    for fit, mode in [(paired, "idiosyncratic"), (shared, "shared")]:
-        assert fit.latent == mode
+    for fit, modes in [(paired, ("idiosyncratic", "partial")), (shared, ("shared",))]:
+        assert fit.latent in modes
         assert fit.search["requested"] == "partial"
         assert fit.objective == min(fit.search["objectives"].values())
         assert abs(fit.peak_delay["B"].value - 10) < 0.2
@@ -630,11 +762,251 @@ def test_alias_attenuation_in_report():
     np.testing.assert_allclose(abs(axes), 1)
 
 
-def test_two_matern_covariance_fit_and_reconstruction():
+def test_spectrum_line_names_family_lengths_ranges_and_edges():
+    from multimodalsrm.gp_align import _spectrum_line
+
+    wide = dict(
+        family="two_lengths",
+        parts=("short", "long"),
+        lengths=[0.751, 6.0],
+        variances=[0.4, 0.6],
+        learned=True,
+        ranges=[[0.75, 3.0], [3.0, 24.0]],
+    )
+    assert _spectrum_line(wide) == (
+        "latent spectrum (Matérn-3/2): two lengths: short 0.75 s "
+        "in 0.75-3 s (at range edge), share 0.40; long 6.00 s in 3-24 s, share 0.60, "
+        "learned"
+    )
+    fixed = dict(family="single", parts=("latent",), lengths=[3.0], variances=[1.0], learned=False)
+    assert _spectrum_line(fixed) == ("latent spectrum (Matérn-3/2): one length 3.00 s, fixed")
+    parts = dict(
+        family="by_part",
+        parts=("shared", "idiosyncratic"),
+        lengths=[9.0, 1.0],
+        variances=[0.5, 0.5],
+        learned=True,
+        ranges=[[0.75, 12.0], [0.75, 12.0]],
+    )
+    line = _spectrum_line(parts)
+    assert "shared 9.00 s in 0.75-12 s, share 0.50" in line
+    assert "idiosyncratic 1.00 s in 0.75-12 s, share 0.50" in line
+    assert "edge" not in line
+    unknown = dict(wide, lengths=[np.nan, np.nan])
+    assert _spectrum_line(unknown).endswith("not estimated without a common direction")
+
+
+def test_default_spectrum_and_length_options():
+    from multimodalsrm.bayesian import Prior
+    from multimodalsrm.bayesian.gp_hyperparameters import LENGTH_SCALE
+
     design = gaussian_design(dt=2.0)
     data = simulate(design, 64, participants=3, factors=1, duration=96)
+    options = dict(n_factors=1, responses={"fast": "identity", "slow": "hrf"}, noise="white")
+
+    # Without length_scale: two learned lengths, the short one
+    # from the shortest resolvable length (here the 1 s clock) to 3 s.
+    model = GPAlign(**options)._compile(data)
+    assert model.spectrum == "two_lengths" and model.problem.length_scale == 3.0
+    np.testing.assert_array_equal(model.likelihood.length_ranges(), [[1.0, 3.0], [3.0, 24.0]])
+    fit = model.fit(data, uncertainty="none")
+    spectrum = fit.spectrum
+    assert spectrum["family"] == "two_lengths" and spectrum["parts"] == ("short", "long")
+    assert spectrum["learned"] and sum(spectrum["variances"]) == pytest.approx(1.0)
+    assert "two lengths" in fit.summary()
+
+    # One learned length.
+    model = GPAlign(length_scale="single", **options)._compile(data)
+    prior = model.problem.length_scale_prior
+    assert (prior.family, prior.lower, prior.upper) == ("uniform", 1.0, 20.0)
+    fit = model.fit(data, uncertainty="none")
+    spectrum = fit.spectrum
+    assert spectrum["learned"] and spectrum["parts"] == ("latent",)
+    np.testing.assert_array_equal(spectrum["ranges"], [[1.0, 20.0]])
+    assert 1.0 < spectrum["lengths"][0] < 20.0
+    assert spectrum["lengths"][0] == pytest.approx(model.problem.gp_length_scale(fit.x))
+    assert f"length {spectrum['lengths'][0]:.2f} s in 1-20 s" in fit.summary()
+    # A length resting on its range is listed with the other bounds.
+    i = model.problem.names.index(LENGTH_SCALE)
+    x = np.array(fit.x)
+    x[i] = model.problem.bounds[i][0]
+    assert "spectrum length[latent]=1" in model._bounds(x, {})[0]
+
+    # The shortest resolvable length is the finest sampling interval, no lower
+    # than 0.75 s and no lower than half the widest Gaussian response width.
+    # It raises the default centre to twice itself.
+    for fast, lower in [(2.0, 2.0), (0.25, 0.75)]:
+        clocks = dict(design, fast=dict(design["fast"], dt=fast))
+        other = simulate(clocks, 1, participants=3)
+        assert (
+            GPAlign(length_scale="single", **options)
+            ._compile(other)
+            .problem.length_scale_prior.lower
+            == lower
+        )
+        mixed = GPAlign(**options)._compile(other)
+        centre = max(3.0, 2 * lower)
+        assert mixed.problem.length_scale == centre
+        np.testing.assert_array_equal(
+            mixed.likelihood.length_ranges(),
+            [[max(lower, centre / 4), centre], [centre, 8 * centre]],
+        )
+    gaussian = {k: v for k, v in spec(design, 1).items() if k != "length_scale"}
+    other = GPAlign(noise="white", length_scale="single", **gaussian)._compile(data)
+    assert other.problem.length_scale_prior.lower == GAUSSIAN["width"][0][1] / 2
+
+    # A number fixes one length, and a Prior learns one length as given.
+    fixed = GPAlign(length_scale=3.0, **options)._compile(data)
+    assert fixed.spectrum == "single" and fixed.problem.length_scale == 3.0
+    assert fixed.problem.length_scale_prior is None
+    result = fixed.fit(data, uncertainty="none")
+    assert not result.spectrum["learned"] and result.spectrum["ranges"] is None
+    assert "one length 3.00 s, fixed" in result.summary()
+    given = Prior.uniform(2.5, 6.0)
+    model = GPAlign(length_scale=given, **options)._compile(data)
+    assert model.spectrum == "single" and model.problem.length_scale_prior is given
+
+    # The partial model defaults to one length per part.
+    model = GPAlign(latent="partial", **options)._compile(data)
+    assert model.spectrum == "by_part" and model.likelihood.spectrum_parts == (
+        "shared",
+        "idiosyncratic",
+    )
+
+    with pytest.raises(ValueError, match="length_scale must be"):
+        GPAlign(length_scale="multiple", **options)
+    for given in ("single", Prior.uniform(2.5, 6.0)):
+        with pytest.raises(ValueError, match="needs a fixed length_scale"):
+            GPAlign(length_scale=given, **options)._compile(data).fit_conditional(data)
+
+    # spectrum= written for 0.4 keeps working with a warning.
+    with pytest.warns(FutureWarning, match="length_scale=3.0"):
+        model = GPAlign(spectrum="single", **options)._compile(data)
+    assert model.spectrum == "single" and model.problem.length_scale == 3.0
+    assert model.problem.length_scale_prior is None
+    with pytest.warns(FutureWarning, match="two_matern"):
+        model = GPAlign(spectrum="two_matern", length_scale=4.0, **options)
+    assert model.spectrum == "two_lengths"
+    with pytest.raises(ValueError, match="use length_scale"):
+        GPAlign(spectrum="other", **options)
+
+
+def _default_spectrum_cases():
+    """Data and options for each option the default two-length spectrum meets."""
+    hrf = dict(responses={"fast": "identity", "slow": "hrf"}, noise="white")
+    labels = np.repeat(["x", "y", "z"], [3, 1, 8])
+    design = gaussian_design(dt=2.0)
+    slow_only = dict(design, fast=dict(design["fast"], dt=2.0))
+    gaussian = {k: v for k, v in spec(design, 1).items() if k != "length_scale"}
+    return {
+        "across_subject": (_buried_pair(4), dict(hrf, cross_modal_coupling="across_subject")),
+        "aligned": (
+            _buried_pair(4),
+            dict(
+                hrf,
+                cross_modal_coupling="across_subject",
+                within_modality_alignment={"slow": labels},
+            ),
+        ),
+        "within_subject": (_spatial_data(8), dict(hrf, cross_modal_coupling="within_subject")),
+        "private": (_spatial_data(8), dict(hrf, private={"slow": 1})),
+        "shared_across": (
+            _buried_pair(4),
+            dict(hrf, latent="shared", cross_modal_coupling="across_subject"),
+        ),
+        "two_factors": (
+            simulate(design, 64, participants=3, factors=2, duration=96),
+            dict(hrf, n_factors=2),
+        ),
+        "two_runs": (
+            {
+                s: {"a": runs["run"], "b": runs["run"]}
+                for s, runs in simulate(design, 65, participants=3, factors=1, duration=96).items()
+            },
+            dict(hrf),
+        ),
+        "slow_clocks": (
+            simulate(slow_only, 66, participants=3, factors=1, duration=96),
+            dict(gaussian, noise="white"),
+        ),
+    }
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "across_subject",
+        "aligned",
+        "within_subject",
+        "private",
+        "shared_across",
+        "two_factors",
+        "two_runs",
+        "slow_clocks",
+    ],
+)
+def test_default_spectrum_meets_every_option(case):
+    data, options = _default_spectrum_cases()[case]
+    options = dict({"n_factors": 1}, **options)
+    model = GPAlign(**options)._compile(data)
+    assert model.spectrum == "two_lengths"
+    fit = model.fit(data, uncertainty="none")
+    assert fit.spectrum["family"] == "two_lengths" and fit.spectrum["learned"]
+    assert len(fit.spectrum["lengths"]) == 2 and sum(fit.spectrum["variances"]) == pytest.approx(1)
+    assert "two lengths" in fit.summary()
+    if case == "slow_clocks":
+        # Half the widest Gaussian width (3 s) is the shortest length, so the
+        # centre is 6 s and the 2 s clocks are refined to resolve 3 s.
+        np.testing.assert_array_equal(fit.spectrum["ranges"], [[3.0, 6.0], [6.0, 48.0]])
+        assert model.likelihood.struct["run"].refinement == 2
+    if fit.common_rank != 0:
+        assert np.isfinite(fit.peak_delay["slow"].value)
+        assert np.isfinite(fit.report()["synchrony"]["total_shared"])
+
+
+def _narrow_gaussian_spec(design):
+    """spec() with the Gaussian width bounded by 2.5 s and the default latent lengths."""
     options = spec(design, 1)
-    model = GPAlign(noise="white", spectrum="two_matern", **options)._compile(data)
+    del options["length_scale"]
+    slow = options["responses"]["slow"]
+    options["responses"] = dict(
+        options["responses"], slow=replace(slow, bounds=dict(slow.bounds, width=(0.5, 2.5)))
+    )
+    return options
+
+
+@pytest.mark.parametrize("latent", ["shared", "idiosyncratic"])
+def test_mixed_spectra_for_shared_and_idiosyncratic_latents(latent):
+    design = gaussian_design(dt=2.0)
+    data = simulate(design, 64, participants=3, factors=1, duration=96)
+    options = _narrow_gaussian_spec(design)
+    fit = GPAlign(noise="white", latent=latent, **options).fit(data, uncertainty="none")
+    lengths, weights = fit.spectrum["lengths"], fit.spectrum["variances"]
+    assert sum(weights) == pytest.approx(1.0) and fit.spectrum["learned"]
+    low, high = 1.25, 24.0
+    assert low <= lengths[0] <= 3.0 <= lengths[1] <= high
+    np.testing.assert_allclose(fit.spectrum["ranges"], [[low, 3.0], [3.0, high]])
+    lik, _ = fit._posterior
+    st = lik.struct["run"]
+    x = jnp.asarray(fit.x[: lik.n])
+    extra = lik.extras(jnp.asarray(fit.x[lik.n :]))
+    actual = lik._latent_moments(st, x, extra)
+    for j, array in enumerate(actual):
+        expected = sum(
+            v * lik._component_moments(st, x, length)[j] for length, v in zip(lengths, weights)
+        )
+        np.testing.assert_allclose(array, expected)
+    assert np.isfinite(fit.peak_delay["slow"].value)
+    assert np.isfinite(fit.report()["synchrony"]["total_shared"])
+    summary = fit.summary()
+    assert f"in {low:.3g}-3 s" in summary and f"in 3-{high:.3g} s" in summary
+
+
+def test_two_lengths_covariance_fit_and_reconstruction():
+    design = gaussian_design(dt=2.0)
+    data = simulate(design, 64, participants=3, factors=1, duration=96)
+    options = _narrow_gaussian_spec(design)
+    model = GPAlign(noise="white", **options)._compile(data)
     fit = model.fit(data, uncertainty="robust")
     lengths, weights = fit.spectrum["lengths"], fit.spectrum["variances"]
     assert lengths[0] < 3 < lengths[1]
@@ -653,17 +1025,6 @@ def test_two_matern_covariance_fit_and_reconstruction():
         np.testing.assert_allclose(array, expected)
     assert np.isfinite(fit.report()["synchrony"]["total_shared"])
     assert np.isfinite(runs["run"][0]).all()
-    with pytest.raises(ValueError, match="idiosyncratic"):
-        GPAlign(latent="partial", spectrum="two_matern", **options)._compile(data)
-    with pytest.raises(ValueError, match="spectrum"):
-        GPAlign(spectrum="other", **options)._compile(data)
-    from multimodalsrm.bayesian import Prior
-
-    learned = dict(options, length_scale=Prior.uniform(3.0, 5.0))
-    with pytest.raises(ValueError, match="fixed length_scale"):
-        GPAlign(spectrum="two_matern", **learned)._compile(data)
-    with pytest.raises(ValueError, match="single"):
-        model.fit_conditional(data)
 
 
 def test_pooling_integrates_spreads_and_recovers_exact_pooling():
@@ -794,7 +1155,6 @@ def test_personal_hrfs_with_two_timescales():
         n_factors=1,
         responses=responses,
         priors=priors,
-        spectrum="two_matern",
         response_delay="partial",
         noise="white",
     ).fit(data)
@@ -878,6 +1238,15 @@ def test_spatial_maps_reuse_and_empty_rank():
     assert null.peak_delay["slow"].status == "no common direction"
     assert np.isnan(null.peak_delay["slow"].value)
     assert null.report()["synchrony"]["total_power"] == 0
+    assert null.spectrum["lengths"].tolist() == [3.0]
+    # A learned length has nothing to learn from without a common direction.
+    options = dict(spec(gaussian_design(dt=2.0)), length_scale=None)
+    learned = GPAlign(
+        **options, noise="white", private={"slow": 1}, cross_modal_coupling="within_subject"
+    ).fit(_spatial_data(28, coupled=False), uncertainty="none")
+    assert learned.common_rank == 0 and learned.spectrum["learned"]
+    assert np.isnan(learned.spectrum["lengths"]).all()
+    assert "not estimated without a common direction" in learned.summary()
 
 
 def test_private_likelihood_matches_unrestricted_noise_on_orthogonal_maps():
@@ -1061,7 +1430,7 @@ def test_pooled_maps_ignore_time_origin_across_people():
 
     data = _buried_pair(4)
     model = GPAlign(**spec(gaussian_design(dt=2.0)))._compile(data)
-    args = (model.problem, {}, 2, {"fast": 1, "slow": 1})
+    args = (model.problem, {}, 2)
     assert _directions(data, *args)[2] == 0
     original, _, first = _pooled_directions(data, *args)
     # Apply a different circular shift to each person in both modalities.
@@ -1099,14 +1468,14 @@ def test_pooled_screen_uses_all_directions_and_predicts_from_other_people():
     from multimodalsrm._spatial_factors import _pooled_lines, _pooled_rank
 
     maps = np.tile(np.diag([1.0, 0.98, 0.1]), (12, 1, 1))
-    screen = _pooled_rank(maps, 3)
+    screen = _pooled_rank({(0, 1): maps}, 3)
     np.testing.assert_allclose(screen["singular_values"], [1, 0.98, 0.1])
     assert 0.1 < screen["threshold"] < 0.98
     # No contribution on the held-out person's unique axis. Copying the
     # template or learning it with this person included would both fail.
     maps[1:, 2, 2] = 0
     maps[0] = np.diag([0, 0, 20])
-    a, b = next(_pooled_lines(maps, 2))
+    a, b = next(_pooled_lines({(0, 1): maps}, 2))
     np.testing.assert_allclose(a, 0, atol=1e-12)
     np.testing.assert_allclose(b, 0, atol=1e-12)
 
@@ -1144,10 +1513,10 @@ def test_pooled_rank_distinguishes_weaker_pairs_from_noise(people):
     for k in (1, 2, 3):
         maps = noise.copy()
         maps[:, :k, :k] += np.diag([1, 0.3, 0.12][:k])
-        screen = _pooled_rank(maps, 3)
+        screen = _pooled_rank({(0, 1): maps}, 3)
         assert screen["rank"] == k
         assert screen["extra_threshold"] < 0.12 < screen["threshold"]
-        first = _pooled_rank(maps, 1)
+        first = _pooled_rank({(0, 1): maps}, 1)
         assert first["rank"] == 1 and first["extra_threshold"] is None
         assert screen["p_value"] == first["p_value"]
 
@@ -1156,7 +1525,7 @@ def test_pooled_rank_does_not_turn_roundoff_into_extra_pairs():
     from multimodalsrm._spatial_factors import _pooled_rank
 
     maps = np.tile(np.outer([1.0, 2.0, 3.0], [2.0, 3.0, 5.0]), (12, 1, 1))
-    assert _pooled_rank(maps, 3)["rank"] == 1
+    assert _pooled_rank({(0, 1): maps}, 3)["rank"] == 1
 
 
 def test_pooled_fit_keeps_three_unequal_pairs():
@@ -1309,6 +1678,32 @@ def test_pooled_connectivity_in_native_coordinates():
             np.testing.assert_array_equal(null.alignment.transforms[person][g], rotation)
 
 
+def test_coupled_fits_do_not_depend_on_run_order():
+    first, second = _buried_pair(4), _buried_pair(5)
+    for person in second:
+        views = second[person]["run"]
+        # A shorter second run: different window and sample counts.
+        second[person]["run"] = {
+            m: TimeSeries(v.values[: len(v.values) * 3 // 4], v.times[: len(v.times) * 3 // 4])
+            for m, v in views.items()
+        }
+    options = dict(
+        **spec(gaussian_design(dt=2.0)), noise="white", cross_modal_coupling="across_subject"
+    )
+    values = []
+    for order in ((first, "a"), (second, "b")), ((second, "b"), (first, "a")):
+        data = {p: {name: d[p]["run"] for d, name in order} for p in first}
+        model = GPAlign(**options)._compile(data)
+        lik, problem = model.likelihood, model.problem
+        assert list(lik.struct) == [name for _, name in order]
+        d, _, _ = lik.spatial_data(data, lik.data)
+        x = problem.initial.copy()
+        x[: lik.nk * lik.K] = 0.5
+        e = jnp.asarray(lik.start_extras())
+        values.append(float(lik.nll_physical(jnp.asarray(x), e, d)))
+    assert values[0] == pytest.approx(values[1], rel=1e-12)
+
+
 def test_alignment_off_is_the_original_pooled_fit():
     options = dict(
         **spec(gaussian_design(dt=2.0)), noise="white", cross_modal_coupling="across_subject"
@@ -1392,7 +1787,7 @@ def test_connectivity_wide_multirun_screen_matches_explicit_alignment():
     kernels = dict(a=Identity(), b=Identity())
     _, _, actual = _pooled_moments(data, problem, kernels, fit)
     _, _, expected = _pooled_moments(explicit, problem, kernels)
-    np.testing.assert_allclose(actual, expected, atol=1e-12)
+    np.testing.assert_allclose(actual[0, 1], expected[0, 1], atol=1e-12)
 
 
 def test_across_subject_delay_does_not_depend_on_the_starting_response():

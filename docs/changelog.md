@@ -9,6 +9,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`GPAlign` names responses for pupil and skin conductance.** `"pupil"`
+  (`Response.pupil()`) learns the shape and scale of a gamma response that
+  starts at the values of Hoeks and Levelt (1993). `"eda"`
+  (`Response.eda()`) learns the onset and decay of a Bateman response that
+  starts at the time constants of Benedek and Kaernbach (2010).
+- **Shared maps for any number of modalities.** `"within_subject"`,
+  `"across_subject"`, `within_modality_alignment` and `private` took exactly
+  two. With two, the selected directions are unchanged.
+- **`length_scale="single"`** learns one time scale.
+
+### Changed
+
+- **`GPAlign` learns the latent's time scales by default.** Releases up to
+  0.4.1 fixed one of 3 s. Shared and idiosyncratic latents now mix a short
+  and a long one with learned shares, and the partial model learns one for
+  the shared part and one for each person's own part. **To get the earlier
+  model, pass `length_scale=3.0`.** A wrong fixed time scale biased the
+  delay. In simulation (12 people, 147 s, 20 datasets) a 10 s latent fitted
+  at 3 s put a haemodynamic peak 0.32 s early, with 95% intervals that held
+  the truth in 45% of datasets; the default was 0.07 s late, with 90%. In
+  the partial model a slow shared part with fast own parts gave an
+  idiosyncratic fraction of 0.95 against a true 0.50, and the reverse 0.04;
+  the default gives 0.59 and 0.49. A default fit takes 1.2 to 1.8 times as
+  long as one with a fixed time scale.
+- **A learned response needs no priors.** `GPAlign` raised unless the
+  response was haemodynamic. Each learned parameter now gets a weak prior
+  centred on the response given (`response_priors`).
+- **`spectrum=` is deprecated** in favour of `length_scale`.
+  `spectrum="single"` keeps its meaning. `spectrum="two_matern"` now fits the
+  default, whose range is wider.
+- **Three or more modalities fit about three times faster.** Twelve people
+  and 300 s took 131 s with three modalities and 254 s with four on one
+  laptop, and now take about 50 and 90 s.
+- **Intervals for responses with a learned gamma shape use exact second
+  derivatives.** They came from numerical differences, which took two
+  evaluations per parameter and could report a converged fit as not
+  converged.
+- `GPAlignResult.spectrum` also names its parts and says whether the time
+  scales were learned and on which ranges. `summary()` prints them.
+
+### Fixed
+
+- **Whittle peak delays no longer lean early for latents that vary fast or
+  slowly.** The likelihood compared tapered data with an untapered latent
+  coefficient. In simulation (12 people, 294 s) the peak delay was 0.10 s
+  early for a 1 s latent fitted at 3 s, and 0.2 s early for a 10 s latent
+  fitted at its true time scale. Both are now within 0.03 s. This affects
+  `WhittleEstimator` and `GPAlign`.
+- **Shared maps no longer bias the delay of a modality with few features.**
+  `"within_subject"` and `"across_subject"` fixed the modalities' relative
+  strengths from their total variances, noise included, and the response
+  absorbed the error. With two pupil or skin conductance features beside
+  EEG the delay was off by up to 0.6 s at a standard error of 0.03 to
+  0.07 s. Each person's strength in each modality is now fitted. A
+  modality with many features moves little. **Refit coupled models from
+  earlier releases that have a modality with few features.**
+
 ## [0.4.1] — 2026-12-21
 
 ### Added

@@ -174,3 +174,27 @@ def hrf_priors(responses):
         for modality, response in responses.items()
         if type(response.kernel) is DilatedDoubleGamma and response.free_parameters
     }
+
+
+def response_priors(responses):
+    """Weak filter priors centred on each response, for any response family.
+
+    ``hrf_priors`` for a dilated double gamma. Otherwise each learned
+    parameter has its median at the response's own value and a standard
+    deviation of a quarter of its bounds, on a log scale for positive
+    parameters. Response bounds truncate them.
+    """
+    out = hrf_priors(responses)
+    for modality, response in responses.items():
+        if modality in out or not response.free_parameters:
+            continue
+        kernel, bounds = response.initial_kernel(), response.parameter_bounds()
+        out[modality] = {}
+        for name in response.free_parameters:
+            value, (lo, hi) = kernel.parameters[name], bounds[name]
+            if name in kernel.positive_parameters:
+                prior = Prior.lognormal(np.log(value), np.log(hi / lo) / 4)
+            else:
+                prior = Prior.normal(value, (hi - lo) / 4)
+            out[modality][name] = prior
+    return out

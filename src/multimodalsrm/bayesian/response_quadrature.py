@@ -27,8 +27,18 @@ def validate_order(order):
 
 @lru_cache(None)
 def gamma_tail():
-    """Unit-scale gamma 1-1e-8 quantile, with its implicit shape derivative."""
+    """Unit-scale gamma 1-1e-8 quantile, with its implicit shape derivative.
+
+    With survival function Q(a, x) and density f, the derivative at x = q(a) is
+
+        (dQ/da) / f = integral over s > 0 of (1 + s/x)^(a-1) e^-s (log(x + s) - digamma(a)),
+
+    a smooth function of a and x. It is written out because JAX's own
+    derivative of the incomplete gamma function cannot be differentiated again.
+    """
     jax, jnp, jsp, _ = runtime()
+    # Far in the tail (1 + s/x)^(a-1) grows slower than e^s decays.
+    nodes, weights = np.polynomial.laguerre.laggauss(64)
 
     # Compiled once. Called outside a compiled function, a loop whose body is a new
     # closure is compiled again on every call, which prediction makes once per draw.
@@ -53,9 +63,9 @@ def gamma_tail():
     def derivative(primals, tangents):
         (shape,), (tangent,) = primals, tangents
         value = quantile(shape)
-        _, d_shape = jax.jvp(lambda a: jsp.special.gammaincc(a, value), (shape,), (tangent,))
-        pdf = jnp.exp((shape - 1) * jnp.log(value) - value - jsp.special.gammaln(shape))
-        return value, d_shape / pdf
+        ratio = jnp.exp((shape - 1) * jnp.log1p(nodes / value))
+        slope = jnp.sum(weights * ratio * (jnp.log(value + nodes) - jsp.special.digamma(shape)))
+        return value, slope * tangent
 
     return quantile
 

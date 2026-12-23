@@ -62,6 +62,7 @@ from ..data import TimeSeries, normalize_data
 from ..kernels import Gaussian, Identity
 from ..lags import peak_delay
 from ._backend import runtime
+from .gp_hyperparameters import LENGTH_SCALE
 from .whittle_likelihood import NOISE, CoherentWhittle
 
 TAPER = 0.2
@@ -523,6 +524,7 @@ class _WhittleFit:
         response_quadrature_order,
         latent,
         spectrum="single",
+        ranges=None,
     ):
         self._spec = dict(
             n_factors=n_factors,
@@ -533,8 +535,14 @@ class _WhittleFit:
         )
         self.problem = p = self._problem(data)
         self.noise = noise
-        self.likelihood = CoherentWhittle(p, noise, taper=TAPER, latent=latent, spectrum=spectrum)
-        self._gradient = None
+        self.likelihood = CoherentWhittle(
+            p,
+            noise,
+            taper=TAPER,
+            latent=latent,
+            spectrum=spectrum,
+            ranges=ranges,
+        )
         self.free = {
             (m, q): p.indices["filter", m, q]
             for m, r in p.responses.items()
@@ -547,8 +555,6 @@ class _WhittleFit:
         if reference is not None and reference not in p.modalities:
             raise ValueError("reference must name a modality")
         self.reference = reference or (fixed[0] if fixed else p.modalities[0])
-        # The Gamma tail quantile has no second derivative in JAX.
-        self._finite_differences = any("shape" in q for _, q in self.free)
 
     def _problem(self, data):
         """The package's own problem (parameter vector, priors, transforms) for ``data``."""
@@ -847,19 +853,7 @@ class _WhittleFit:
 
     def _hessian(self, v, d):
         lik = self.likelihood
-        if not self._finite_differences:
-            return lik.hessian(v, d), "autodiff"
-        jax, jnp, _, _ = runtime()
-        if self._gradient is None:
-            self._gradient = jax.jit(jax.grad(lik.objective_physical))
-        v = jnp.asarray(v)
-        H = np.zeros((len(v), len(v)))
-        for i in range(len(v)):
-            h = 1e-5 * max(1.0, abs(float(v[i])))
-            upper = np.asarray(self._gradient(v.at[i].add(h), d))
-            lower = np.asarray(self._gradient(v.at[i].add(-h), d))
-            H[:, i] = (upper - lower) / (2 * h)
-        return H, "central differences"
+        return lik.hessian(v, d), "autodiff"
 
     def _loading_groups(self):
         return [slice(None)]
@@ -964,8 +958,16 @@ class _WhittleFit:
                 if i in response:
                     modalities.add(response[i][0])
                     hits.append(f"{response[i][0]}.{response[i][1]}={x[i]:.4g}")
+                elif self.problem.names[i] == LENGTH_SCALE:
+                    hits.append(f"spectrum length[latent]={x[i]:.3g}")
                 else:
                     hits.append(f"{self.problem.names[i]}={x[i]:.4g}")
+        ranges = self.likelihood.length_ranges()
+        if ranges is not None:
+            labels = self.likelihood.spectrum_parts
+            for label, length, (lo, hi) in zip(labels, extras["lengths"], ranges):
+                if min(length / lo, hi / length) < 1.02:
+                    hits.append(f"spectrum length[{label}]={length:.3g}")
         for name, label in (("ell", "noise"), ("private_ell", "private")):
             if name not in extras:
                 continue

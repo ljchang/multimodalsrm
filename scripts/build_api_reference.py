@@ -36,6 +36,7 @@ PAGES = {
             "LagScan",
             "peak_delay",
             "hrf_priors",
+            "response_priors",
             "lag_priors",
             "evaluate_coupling",
             "CouplingResult",

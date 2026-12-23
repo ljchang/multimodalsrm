@@ -22,6 +22,8 @@ $$
 
 <div class="gpa" data-gp-align="length-scale">This interactive panel needs JavaScript. The figure above shows the same idea.</div>
 
+`GPAlign` does not ask you to pick one length scale. By default it learns two, a short one between 0.75 and 3 s and a long one between 3 and 24 s, and how much of the variance each carries, so the latent's spectrum is the weighted sum of two curves like those in the bottom-right panel. Giving `length_scale=3.0` fixes a single one. The [API guide](api-guide.md) describes the options.
+
 The draw in this panel is a sum of 300 cosines with fixed random phases, which approximates a Gaussian process.
 
 ## 2. One frequency at a time
@@ -105,7 +107,7 @@ Each cell shows three people (P1 to P3), one factor's time course and its map ov
 | **Time courses differ** | `latent="idiosyncratic"` (default) | add `cross_modal_coupling="across_subject"` |
 | **Time courses shared** | `latent="shared"` | `latent="shared"` with `cross_modal_coupling="across_subject"` |
 
-Repeating maps need the same features in everyone, in both modalities, and eight or more people. Further options sit between the cells:
+Repeating maps need the same features in everyone, in every modality, and eight or more people. Further options sit between the cells:
 
 - `latent="partial"` sums a shared and an idiosyncratic time course with the same maps, spectrum and responses.
 - `cross_modal_coupling="within_subject"` keeps, in each person, pairs of directions that move together across modalities more than chance. Features need not match across people.

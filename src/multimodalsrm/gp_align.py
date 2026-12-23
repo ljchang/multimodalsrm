@@ -1,6 +1,7 @@
 """Experimental GP multimodal alignment for simultaneous recordings."""
 
 import uuid
+import warnings
 from dataclasses import dataclass, field
 from functools import cached_property
 
@@ -17,7 +18,7 @@ from ._response_pooling import ResponsePool
 from ._spatial_factors import SpatialWhittle
 from .bayesian._backend import runtime
 from .bayesian.fitting import initial_points
-from .bayesian.priors import BayesianPriors, Prior, hrf_priors
+from .bayesian.priors import BayesianPriors, Prior, response_priors
 from .bayesian.whittle import (
     Timing,
     _better,
@@ -28,8 +29,18 @@ from .bayesian.whittle import (
 )
 from .bayesian.whittle_likelihood import CoherentWhittle
 from .data import normalize_data
-from .kernels import DilatedDoubleGamma, Identity, Response
+from .kernels import Gaussian, Identity, Response
 from .lags import peak_delay
+
+# Without a length_scale: the centre of the learned spectra's ranges, and
+# the range of one learned length (seconds). Both rise where the clocks or
+# Gaussian responses cannot resolve short lengths (GPAlign._lengths).
+_CENTRE = 3.0
+_LEARNED_RANGE = (0.75, 20.0)
+# Run the start and the timing scans of a learned spectrum with one fixed
+# length at its centre, then release the learned spectrum from the best of
+# them (GPAlign._companion).
+WARM_START = True
 
 # Across-subject directions are recomputed at the fitted responses until no
 # peak delay moves by more than the tolerance (seconds) between passes.
@@ -48,8 +59,10 @@ class GPAlignResult:
     The fitted loadings follow keys in participant, modality, feature order.
     Use peak_delay[modality].interval(0.95) for conditional intervals. The
     idiosyncratic_fraction is a model parameter, fixed at one for idiosyncratic
-    latents. Use report() for measured synchrony. The spectrum records
-    fitted lengths and their shares of unit latent variance.
+    latents. Use report() for measured synchrony. The spectrum records the
+    family, the names of its parts, their lengths in seconds, their shares of
+    unit latent variance, whether the lengths were learned and, if so, the
+    range each was learned on ("ranges", None when fixed).
     latent identifies the selected model. search["requested"] records the
     requested mode, and search["objectives"] includes the alternatives.
     With response_delay="partial", peak_delay and kernels describe the group.
@@ -101,6 +114,7 @@ class GPAlignResult:
             taper=0.0,
             latent=self.latent,
             spectrum=self.spectrum["family"],
+            ranges=None if self.spectrum["family"] == "single" else self.spectrum["ranges"],
         )
         responses = None
         if self.individual_kernels:
@@ -161,6 +175,7 @@ class GPAlignResult:
             lines.append(
                 f"idiosyncratic fraction of latent variance: {self.idiosyncratic_fraction:.2f}"
             )
+        lines.append(_spectrum_line(self.spectrum))
         if self.common_rank is not None:
             lines.append(f"cross-modal directions kept by the screen: {self.common_rank}")
         for m, timing in self.peak_delay.items():
@@ -246,11 +261,13 @@ class GPAlign(_WhittleFit):
     Describe the model here and pass the recordings to fit(data).
     Each run needs all participants and modalities, simultaneous on a common
     time axis, with complete observations. n_factors, responses,
-    priors, noise, length_scale and reference follow WhittleEstimator.
-    A response can also be "identity" (fixed, no delay) or "hrf"
-    (Response.hrf()). Without priors, noise variance is lognormal(0, 1)
-    and a free haemodynamic response uses hrf_priors. The reference
-    defaults to the first fixed modality.
+    priors, noise and reference follow WhittleEstimator.
+    A response is a name or a Response. "identity" is fixed with no delay.
+    "hrf", "pupil" and "eda" learn a haemodynamic, pupil dilation or skin
+    conductance response from a published starting shape. Without priors,
+    noise variance is lognormal(0, 1) and each learned response parameter
+    gets a weak prior centred on the response given (response_priors). The
+    reference defaults to the first fixed modality.
 
     Three choices say what people have in common.
 
@@ -267,19 +284,20 @@ class GPAlign(_WhittleFit):
       "within_subject": within each person, keep pairs of directions (one per
         modality) whose time courses move together more than in 99 phase
         rotations, by spectral CCA on leading PCs filtered by the other
-        view's initial response. Features need not match across people.
+        views' initial responses. Features need not match across people.
       "across_subject": keep directions whose cross-modal map repeats across
         people. Needs the same features in the same order, units and
-        polarity in everyone, in both modalities, and eight or more people.
+        polarity in everyone, in every modality, and eight or more people.
         Each person's maps come from their own cross-spectrum applied to
         templates estimated on the other people. The screen uses the
         starting responses. The directions are then recomputed at the
         fitted responses and the fit repeated until the peak delays settle,
         so the delay does not depend on the starting response.
-      Either coupling fixes the selected directions and fits one amplitude
-      per person and pair, so n_factors is an upper bound. If nothing
-      survives the screen the peak delay is NaN with status
-      "no common direction". Two modalities, white or diag_ou noise.
+      Either coupling fixes the selected directions and fits each person's
+      amplitude along them in every modality, so n_factors is an upper
+      bound. If nothing survives the screen the peak delay is NaN with
+      status "no common direction". Any number of modalities, white or
+      diag_ou noise.
 
     response_delay: the response of each estimated modality.
       "shared" (default): one response for the group.
@@ -291,7 +309,7 @@ class GPAlign(_WhittleFit):
     The allowed combinations: latent="shared" or "partial" with
     cross_modal_coupling="none"; latent="idiosyncratic" with any coupling;
     and latent="shared" with "across_subject" (shared time and shared
-    space: one signed amplitude per person and pair on a single drive).
+    space: signed amplitudes per person on a single drive).
 
     within_modality_alignment={"fmri": labels} functionally aligns one
     modality before the across-subject screen, for features that do not
@@ -299,16 +317,25 @@ class GPAlign(_WhittleFit):
     in feature order, or a participant-to-vector mapping. Parcel sizes may
     vary by label but must match across people. Four orthogonal Procrustes
     steps align voxel profiles against each person's own standardized parcel
-    means (connectivity alignment). The other modality must already
+    means (connectivity alignment). The other modalities must already
     correspond. Choose this before testing.
 
     private={"fmri": 1} reserves one residual principal direction per person
     for an independent Matérn process on that modality's clock, with
     latent="idiosyncratic". Common maps cannot use that axis.
 
-    spectrum="two_matern" learns a shorter and a longer length scale on
-    either side of length_scale and their variance shares, with
-    idiosyncratic latents. The default "single" uses length_scale.
+    length_scale: how fast the latent time courses vary (seconds). Leave it
+    out and GPAlign learns it, which suits most data. Shared and
+    idiosyncratic latents mix a short and a long time scale, and
+    latent="partial" learns one for the shared part and one for each
+    person's own part. summary() reports what was learned.
+      length_scale=3.0 (any number) fixes one time scale. 3.0 gives the
+        model of releases up to 0.4.1.
+      length_scale="single" learns one time scale.
+      length_scale=Prior.uniform(lo, hi) learns one on your range.
+    The learned ranges adapt to the sampling rates and response widths.
+    All factors share the time scales, and fit_conditional() fixes one.
+    spectrum= from earlier releases is deprecated.
 
     The across-subject screen requires the first singular value of the
     pooled map to exceed the largest of 99 participant sign-flip maxima,
@@ -332,8 +359,8 @@ class GPAlign(_WhittleFit):
         within_modality_alignment=None,
         private=None,
         noise="diag_ou",
-        length_scale=3.0,
-        spectrum="single",
+        length_scale=None,
+        spectrum=None,
         reference=None,
     ):
         if latent not in ("shared", "idiosyncratic", "partial"):
@@ -344,6 +371,12 @@ class GPAlign(_WhittleFit):
             )
         if response_delay not in ("shared", "partial"):
             raise ValueError("response_delay must be 'shared' or 'partial'")
+        if spectrum is not None:
+            length_scale = _earlier_spectrum(spectrum, length_scale)
+        if isinstance(length_scale, str) and length_scale != "single":
+            raise ValueError(
+                'length_scale must be a number, "single", a Prior, or None to learn several'
+            )
         responses = {m: _response(r) for m, r in responses.items()}
         if priors is None:
             priors = _default_priors(responses)
@@ -363,10 +396,16 @@ class GPAlign(_WhittleFit):
             noise=noise,
             length_scale=length_scale,
             reference=reference,
-            spectrum=spectrum,
             private={} if private is None else private,
             within_modality_alignment=within_modality_alignment,
         )
+        self.spectrum = self._family(length_scale)
+
+    def _family(self, length_scale):
+        """The latent spectrum the likelihood fits."""
+        if length_scale is not None:
+            return "single"
+        return "by_part" if self.latent == "partial" else "two_lengths"
 
     def _compile(self, data):
         """Build the problem and likelihood for these participants, features and clocks."""
@@ -387,17 +426,19 @@ class GPAlign(_WhittleFit):
         )
         align = o["within_modality_alignment"]
         self._alignment = None if align is None else parcel_indices(self._data, align)
+        length, ranges = self._lengths()
         self._setup(
             data,
             o["n_factors"],
             o["responses"],
             o["priors"],
             o["noise"],
-            o["length_scale"],
+            length,
             o["reference"],
             16,
             self.latent,
-            o["spectrum"],
+            self.spectrum,
+            ranges,
         )
         if self._coupled or o["private"] != {}:
             self.likelihood = SpatialWhittle(
@@ -406,6 +447,49 @@ class GPAlign(_WhittleFit):
         self._pool = ResponsePool(self) if self.response_delay == "partial" else None
         self.scans = self._scan_grid(2.5, 4)
         return self
+
+    def _shortest(self):
+        """The shortest latent length the clocks and Gaussian responses resolve (seconds)."""
+        # The latent grid resolves the shortest allowed length, so a bound
+        # below the finest sampling interval would refine slow-only grids.
+        lower = min(
+            float(np.min(np.diff(view.times)))
+            for runs in self._data.values()
+            for views in runs.values()
+            for view in views.values()
+            if len(view.times) > 1
+        )
+        # The response covariance is accurate for Gaussian widths up to about
+        # 2 lengths (accuracy_bound), so stay at half the widest width.
+        for response in self._options["responses"].values():
+            kernel = response.initial_kernel()
+            if type(kernel) is Gaussian:
+                free = "width" in response.free_parameters
+                width = response.parameter_bounds()["width"][1] if free else kernel.width
+                lower = max(lower, width / 2)
+        return lower
+
+    def _lengths(self):
+        """The problem's length_scale and, for several lengths, each one's range.
+
+        Several lengths are learned around a centre of 3 s, raised to twice the
+        shortest resolvable length: a short one from a quarter of it to it and
+        a long one from it to eight times it, or for by_part one per part from
+        a quarter of it to four times it. No range starts below the shortest
+        resolvable length.
+        """
+        length = self._options["length_scale"]
+        shortest = self._shortest()
+        lowest = max(_LEARNED_RANGE[0], shortest)
+        if length is not None:
+            if length == "single":
+                length = Prior.uniform(lowest, _LEARNED_RANGE[1])
+            return length, None
+        centre = max(_CENTRE, 2 * lowest)
+        lowest = max(centre / 4, shortest)
+        if self.spectrum == "two_lengths":
+            return centre, [[lowest, centre], [centre, 8 * centre]]
+        return centre, [[lowest, 4 * centre]] * (2 if self.latent == "partial" else 1)
 
     @property
     def _coupled(self):
@@ -449,8 +533,9 @@ class GPAlign(_WhittleFit):
 
         Experimental alternative for many weak target channels. Requires one
         run, one idiosyncratic factor, a multichannel Identity reference and
-        Response.hrf() with fixed ratio. Uses the filter priors and GP length
-        scale, estimates sensor spectra and integrates out the target maps.
+        Response.hrf() with fixed ratio. Uses the filter priors and a fixed GP
+        length scale (3 s unless length_scale is a number), estimates sensor
+        spectra and integrates out the target maps.
         This regression does not estimate synchrony or test coupling.
 
         Return a kernel, peak_delay (a Timing) and loading_weight. With
@@ -462,10 +547,14 @@ class GPAlign(_WhittleFit):
             raise ValueError("conditional timing does not use spatial factors")
         if self._pool is not None:
             raise ValueError('conditional timing requires response_delay="shared"')
-        if self.likelihood.spectrum != "single":
-            raise ValueError("conditional timing requires the single spectrum")
+        # The regression uses one fixed length: length_scale, or 3 s when it
+        # is not given, whatever spectrum the full fit would learn.
+        length = self._options["length_scale"]
+        if isinstance(length, (Prior, str)):
+            raise ValueError("conditional timing needs a fixed length_scale")
         data = self._validated(data)
-        return _conditional_timing(self, data, _uncertainty(uncertainty, ("hessian", "robust"))[1])
+        robust = _uncertainty(uncertainty, ("hessian", "robust"))[1]
+        return _conditional_timing(self, data, robust, _CENTRE if length is None else length)
 
     def _rotations(self, v):
         # Paired columns have a fixed orientation in observation space.
@@ -483,7 +572,7 @@ class GPAlign(_WhittleFit):
 
     def _covariance(self, v, d, rtol=1e-9, *, robust=False):
         lik = self.likelihood
-        if self.latent != "idiosyncratic" or self._finite_differences or lik.people == 1:
+        if self.latent != "idiosyncratic" or lik.people == 1:
             return super()._covariance(v, d, rtol, robust=robust)
         try:
             columns = self._participant_hessian.solve(v, d, rtol)
@@ -547,17 +636,55 @@ class GPAlign(_WhittleFit):
     def _endpoints(self):
         # Compile once per mode, also when fit() is reused with new observations.
         return [
-            GPAlign(
+            (_OnePart if self.spectrum == "by_part" else GPAlign)(
                 latent=mode,
                 noise=self.noise,
                 reference=self.reference,
                 n_factors=self._spec["n_factors"],
                 responses=self._spec["responses"],
                 priors=self._spec["priors"],
-                length_scale=self._spec["length_scale"],
+                length_scale=self._options["length_scale"],
             )._compile(self._data)
             for mode in ("shared", "idiosyncratic")
         ]
+
+    def _nested_start(self, endpoint, u, logit):
+        """Start the partial model at an endpoint fit with the fraction logit at logit.
+
+        Extras the endpoint has keep their values. A by_part endpoint's one
+        length starts both parts, the nested single-spectrum partial model.
+        """
+        lik, base = self.likelihood, endpoint.likelihood
+        e = lik.start_extras()
+        for name, part in base.slices.items():
+            e[lik.slices[name]] = u[base.n :][part]
+        e[lik.slices["fraction"]] = logit
+        return np.r_[u[: base.n], e]
+
+    def _companion(self, lik):
+        """One fixed length at the learned spectrum's centre, on the same data layout.
+
+        Same problem, latent, taper and maps. Its fits are cheaper, and the
+        timing scans and sign checks need not learn the spectrum. None for one
+        length, or when the shortest learned length refines the latent grid.
+        """
+        if lik.spectrum == "single":
+            return None
+        cache = self.__dict__.setdefault("_companions", {})
+        if id(lik) not in cache:
+            plain = CoherentWhittle(lik.problem, lik.noise, taper=lik.taper, latent=lik.latent)
+            # The same coefficients: no refinement, which would also shorten the taper.
+            same = all(
+                plain.struct[run].N == st.N and st.refinement == plain.struct[run].refinement == 1
+                for run, st in lik.struct.items()
+            )
+            companion = None
+            if same:
+                companion = plain
+                if isinstance(lik, SpatialWhittle):
+                    companion = SpatialWhittle(plain, lik.private, lik.coupling, lik.reference)
+            cache[id(lik)] = (lik, companion)
+        return cache[id(lik)][1]
 
     def _candidates(self, p, d, runs, objectives, axes=None):
         """Compare the original free start with scans or a nested start."""
@@ -568,16 +695,35 @@ class GPAlign(_WhittleFit):
             x0[: axes.size] = axes.ravel()
         else:
             x0 = self._loading_start(lik, d, initial.copy())
-        e = lik.start_extras()
+        # A learned spectrum starts and scans with one fixed length, then
+        # releases its own lengths from the best of those fits.
+        companion = self._companion(lik) if WARM_START else None
+        search = lik if companion is None else companion
 
-        def release(u):
-            fit = self._solve(lik, d, u)
+        def release(u, target=lik):
+            fit = self._solve(target, d, u)
             runs.append(fit)
-            return self._orient(lik, d, x0, fit, runs, screen=True)
+            return self._orient(target, d, x0, fit, runs, screen=True)
 
-        best = release(np.r_[p.to_unconstrained(_interior(p, x0)), e])
-        objectives[self.latent + "_start"] = best["objective"]
+        def learned(best):
+            if companion is None or best["failed"]:
+                return best
+            # The fixed length can hold a response at a bound that the learned
+            # spectrum would leave. The transform is flat there, so a release
+            # from it stays and looks converged. Release from the starting
+            # responses too.
+            u = _carry(companion, lik, best["u"])
+            reset = u.copy()
+            filters = list(self.free.values())
+            reset[filters] = p.to_unconstrained(_interior(p, p.initial.copy()))[filters]
+            fits = [release(u), release(reset)]
+            return fits[1] if _better(fits[1], fits[0]) else fits[0]
+
+        best = release(np.r_[p.to_unconstrained(_interior(p, x0)), search.start_extras()], search)
+        if companion is None:
+            objectives[self.latent + "_start"] = best["objective"]
         if self._coupled and not axes.any():
+            best = learned(best)
             objectives[self.latent] = best["objective"]
             return self, best
         if self.latent != "partial":
@@ -585,12 +731,14 @@ class GPAlign(_WhittleFit):
             # independent drives start with the person-specific directions.
             # A shared drive on pooled lines also starts from those lines.
             free_start = self.latent == "shared" and not self._coupled
-            trial, _, scan_runs = self._search(lik, d, initial if free_start else x0)
+            trial, _, scan_runs = self._search(search, d, initial if free_start else x0)
             runs.extend(scan_runs)
             if _better(trial, best):
                 best = trial
+            best = learned(best)
             objectives[self.latent] = best["objective"]
             return self, best
+        best = learned(best)
 
         # The logit penalty diverges at 0 and 1. Keep exact endpoint
         # models as separate candidates with no free fraction parameter.
@@ -601,7 +749,7 @@ class GPAlign(_WhittleFit):
             # The two pure fits may favor different lags. Release each
             # one prior SD into the corresponding tail of the logit prior.
             logit = 3.0 if model.latent == "idiosyncratic" else -3.0
-            trial = release(np.r_[endpoint["u"], logit])
+            trial = release(self._nested_start(model, endpoint["u"], logit))
             if _better(trial, best):
                 best = trial
         objectives["partial"] = best["objective"]
@@ -795,13 +943,23 @@ class GPAlign(_WhittleFit):
                 private_lengths=dict(zip(lik.private, extras.get("spatial_lengths", []))),
                 common_rank=search["paired_rank"] if self._coupled else None,
             )
+        ranges = lik.length_ranges()
+        if ranges is None and p.length_scale_prior is not None:
+            ranges = np.array([[p.length_scale_prior.lower, p.length_scale_prior.upper]])
+        lengths = np.asarray(extras.get("lengths", [p.gp_length_scale(x)]), float)
+        if empty and ranges is not None:
+            # Without a common direction the data say nothing about the latent.
+            lengths = np.full(lengths.shape, np.nan)
         return GPAlignResult(
             latent=self.latent,
             idiosyncratic_fraction=float(extras.get("fraction", self.latent == "idiosyncratic")),
             spectrum=dict(
                 family=lik.spectrum,
-                lengths=extras.get("lengths", np.array([p.gp_length_scale(x)])),
+                parts=lik.spectrum_parts,
+                lengths=lengths,
                 variances=extras.get("variances", np.ones(1)),
+                learned=ranges is not None,
+                ranges=ranges,
             ),
             peak_delay=timing,
             kernels={m: self._kernel(m, x) for m in p.modalities},
@@ -843,20 +1001,88 @@ class GPAlign(_WhittleFit):
         )
 
 
+_FAMILY_NAMES = {
+    "single": "one length",
+    "two_lengths": "two lengths",
+    "by_part": "one length per part",
+}
+
+
+def _spectrum_line(spectrum):
+    """One line naming the latent spectrum, its lengths, their ranges and variance shares."""
+    lengths, shares = np.asarray(spectrum["lengths"]), np.asarray(spectrum["variances"])
+    head = "latent spectrum (Matérn-3/2): " + _FAMILY_NAMES[spectrum["family"]]
+    if spectrum["learned"] and np.isnan(lengths).all():
+        return head + ", not estimated without a common direction"
+    ranges = spectrum["ranges"] if spectrum["learned"] else [None] * len(lengths)
+    items = []
+    for name, length, share, bounds in zip(spectrum["parts"], lengths, shares, ranges):
+        item = f"{length:.2f} s"
+        if name != "latent":
+            item = f"{name} {item}"
+        if bounds is not None:
+            lo, hi = bounds
+            item += f" in {lo:.3g}-{hi:.3g} s"
+            if min(length / lo, hi / length) < 1.02:
+                item += " (at range edge)"
+        if len(lengths) > 1:
+            item += f", share {share:.2f}"
+        items.append(item)
+    tail = "learned" if spectrum["learned"] else "fixed"
+    return f"{head}{':' if len(items) > 1 else ''} {'; '.join(items)}, {tail}"
+
+
+class _OnePart(GPAlign):
+    """A pure latent with one length on the partial model's range for a part.
+
+    The partial search compares its joint fit against these.
+    """
+
+    def _family(self, length_scale):
+        return "by_part"
+
+
+def _earlier_spectrum(spectrum, length_scale):
+    """The length_scale for a spectrum= written for releases up to 0.4.1."""
+    if spectrum not in ("single", "two_matern"):
+        raise ValueError("spectrum is deprecated: use length_scale")
+    if spectrum == "single":
+        length_scale = 3.0 if length_scale is None else length_scale
+        advice = f"length_scale={length_scale} gives the same model"
+    else:
+        length_scale = None
+        advice = "the default learns two time scales on a wider range"
+    warnings.warn(f"spectrum={spectrum!r} is deprecated: {advice}", FutureWarning, stacklevel=3)
+    return length_scale
+
+
+def _carry(source, target, u):
+    """A start for ``target`` from a fit of ``source``: shared extras kept, the rest at start."""
+    e, old = target.start_extras(), u[source.n :]
+    for name, part in source.slices.items():
+        e[target.slices[name]] = old[part]
+    if isinstance(source, SpatialWhittle):
+        for m, part in source.parts.items():
+            e[target.parts[m]] = old[part]
+        e[target.length] = old[source.length]
+    return np.r_[u[: source.n], e]
+
+
 def _response(response):
     """A Response, or the name of a common one."""
     if isinstance(response, Response):
         return response
-    if response == "identity":
-        return Response(Identity(), estimate=False)
-    if response == "hrf":
-        return Response.hrf()
-    raise ValueError('each response must be a Response, "identity" or "hrf"')
+    named = dict(
+        identity=lambda: Response(Identity(), estimate=False),
+        hrf=Response.hrf,
+        pupil=Response.pupil,
+        eda=Response.eda,
+    )
+    if not isinstance(response, str) or response not in named:
+        raise ValueError(f"each response must be a Response or one of {tuple(named)}")
+    return named[response]()
 
 
 def _default_priors(responses):
-    """Unit-scale noise prior and the provisional haemodynamic response priors."""
-    for m, r in responses.items():
-        if r.free_parameters and type(r.kernel) is not DilatedDoubleGamma:
-            raise ValueError(f"priors are required: no default for the free response of {m!r}")
-    return BayesianPriors(noise=Prior.lognormal(0.0, 1.0), filters=hrf_priors(responses))
+    """Unit-scale noise prior and weak priors centred on the responses."""
+    return BayesianPriors(noise=Prior.lognormal(0.0, 1.0), filters=response_priors(responses))

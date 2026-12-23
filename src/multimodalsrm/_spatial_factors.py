@@ -1,6 +1,7 @@
 """Conditional spatial factors for GPAlign: within-subject pairs and across-subject pooled lines."""
 
 from collections.abc import Mapping
+from itertools import combinations
 
 import numpy as np
 from scipy.linalg import solve, svd
@@ -15,7 +16,7 @@ def ridge_spectrum(values, filters, samples):
     x = np.concatenate(values)
     ridge = np.sum(x**2) / samples
     if ridge <= 0:
-        raise ValueError("spatial factors need varying observations in both views")
+        raise ValueError("spatial factors need varying observations in every view")
     # (XX' + rI)^-1 X = X (X'X + rI)^-1. Overall gains cancel in the screen.
     dual = len(x) < x.shape[1]
     a = x if dual else x.T
@@ -32,12 +33,17 @@ def ridge_spectrum(values, filters, samples):
 
 
 def _view(values, filters, capacity):
-    """Whiten the leading PC time courses after applying the opposite response."""
+    """Whiten the leading PC time courses after applying the other views' responses.
+
+    filters holds each other view's transfer function per run. The whitening
+    pools the filtered power over the other views, so that the view has one
+    coordinate system for all of them.
+    """
     raw = np.concatenate(values)
     cov = raw.T @ raw / len(raw)
     eig, vec = np.linalg.eigh(cov)
     if eig[-1] <= 0:
-        raise ValueError("spatial factors need varying observations in both views")
+        raise ValueError("spatial factors need varying observations in every view")
     # Retain conspicuous spikes above a white noise bulk. This is a
     # dimension screen, not a calibrated rank test for colored noise.
     count = min(capacity, len(eig))
@@ -45,49 +51,100 @@ def _view(values, filters, capacity):
     edge = noise * (1 + np.sqrt(len(eig) / len(raw))) ** 2
     keep = min(count, max(1, np.sum(eig > edge)))
     pc = vec[:, -keep:]
-    y = np.concatenate(
-        [np.fft.rfft(x @ pc, axis=0)[1 : len(h) + 1] * h[:, None] for x, h in zip(values, filters)]
-    )
-    power, rot = np.linalg.eigh((y.conj().T @ y).real)
+    y = {
+        other: np.concatenate(
+            [np.fft.rfft(x @ pc, axis=0)[1 : len(h) + 1] * h[:, None] for x, h in zip(values, hs)]
+        )
+        for other, hs in filters.items()
+    }
+    if len(y) > 1:
+        # Equal power through every other view's response, whatever its gain,
+        # its units and the number of frequencies the two share.
+        y = {k: z / max(np.linalg.norm(z), np.finfo(float).tiny) for k, z in y.items()}
+    power, rot = np.linalg.eigh(sum((z.conj().T @ z).real for z in y.values()))
     good = power > max(0.0, power[-1] * 1e-10)
     wh = rot[:, good] / np.sqrt(power[good])
-    return cov, pc @ wh, y @ wh
+    return cov, pc @ wh, {other: z @ wh for other, z in y.items()}
+
+
+def _block_eigenvalues(blocks, starts, limit=1, vectors=False):
+    """Leading eigenpairs of the symmetric matrix with these off-diagonal blocks.
+
+    blocks maps view pairs to (batch, features, features) arrays. With two
+    views the positive eigenvalues are the singular values of the one block
+    and the eigenvectors stack its left and right singular vectors.
+    """
+    if len(blocks) == 1:
+        block = next(iter(blocks.values()))
+        if not vectors:
+            if block.shape[1] < block.shape[2]:
+                block = block.transpose(0, 2, 1)
+            gram = np.linalg.eigvalsh(block.transpose(0, 2, 1) @ block)
+            return np.sqrt(np.maximum(0, gram[:, ::-1][:, :limit]))
+        u, value, vt = svd(block[0], full_matrices=False, lapack_driver="gesvd")
+        return value[:limit], [u[:, :limit], vt.T[:, :limit]]
+    batch = len(next(iter(blocks.values())))
+    full = np.zeros((batch, starts[-1], starts[-1]))
+    for (a, b), block in blocks.items():
+        full[:, starts[a] : starts[a + 1], starts[b] : starts[b + 1]] = block
+        full[:, starts[b] : starts[b + 1], starts[a] : starts[a + 1]] = block.transpose(0, 2, 1)
+    if not vectors:
+        return np.maximum(0, np.linalg.eigvalsh(full)[:, ::-1][:, :limit])
+    value, vector = np.linalg.eigh(full[0])
+    vector = vector[:, ::-1][:, :limit]
+    return value[::-1][:limit], [vector[a:b] for a, b in zip(starts, starts[1:])]
 
 
 def _paired(views, limit, rng):
     """CCA on common positive frequencies, preserving the within-view spectra."""
-    a, b = [v[2] for v in views]
-    if min(a.shape[1], b.shape[1]) == 0:
+    size = [v[1].shape[1] for v in views]
+    if min(size) == 0:
         raise ValueError("need energy in the common passband")
-    terms = a.conj()[:, :, None] * b[:, None, :]
-    u, s, vt = np.linalg.svd(terms.sum(0).real, full_matrices=False)
-    # Parallel analysis. Rotate each frequency as a whole within a view.
-    phase = np.exp(2j * np.pi * rng.random((99, len(a))))
-    samples = (phase @ terms.reshape(len(a), -1)).real.reshape(-1, *terms.shape[1:])
-    null = np.linalg.svd(samples, compute_uv=False)[:, 0]
+    starts = np.r_[0, np.cumsum(size)]
+    terms = {
+        (a, b): views[a][2][b].conj()[:, :, None] * views[b][2][a][:, None, :]
+        for a, b in combinations(range(len(views)), 2)
+    }
+    total = {pair: t.sum(0).real[None] for pair, t in terms.items()}
     scores = np.zeros(limit)
-    scores[: min(len(s), limit)] = s[:limit]
-    return (u, vt.T), scores, null
+    if len(views) == 2:
+        u, value, vt = np.linalg.svd(total[0, 1][0], full_matrices=False)
+        axes = [u, vt.T]
+    else:
+        value, axes = _block_eigenvalues(total, starts, limit, vectors=True)
+        axes = [np.linalg.qr(a)[0] if a.shape[1] <= a.shape[0] else a for a in axes]
+        value = np.maximum(value, 0)
+    scores[: min(len(value), limit)] = value[:limit]
+    # Parallel analysis. Rotate each frequency as a whole within a view.
+    length = max(len(t) for t in terms.values())
+    phases = [np.zeros((99, length))] + [rng.random((99, length)) for _ in views[1:]]
+    samples = {}
+    for (a, b), t in terms.items():
+        phase = np.exp(2j * np.pi * (phases[b] - phases[a])[:, : len(t)])
+        samples[a, b] = (phase @ t.reshape(len(t), -1)).real.reshape(-1, *t.shape[1:])
+    return axes, scores, _block_eigenvalues(samples, starts)[:, 0]
 
 
 def _filters(runs, problem, kernels=None):
-    """Opposite-view transfer functions on each run's common frequencies."""
+    """filters[a][b]: view b's transfer function for view a, on their common frequencies per run."""
     names = problem.modalities
     if kernels is None:
         kernels = {m: problem.responses[m].initial_kernel() for m in names}
-    filters = [[], []]
-    for run in runs.values():
-        dt = [float(np.diff(run[m].times).mean()) for m in names]
-        duration = [len(run[m].times) * step for m, step in zip(names, dt)]
-        if not np.isclose(*duration):
-            raise ValueError("spatial factors need equal FFT periods in both modalities")
-        bins = (min(len(run[m].times) for m in names) + 1) // 2
-        if bins <= 1:
-            raise ValueError("spatial factors need positive common frequencies")
-        omega = 2 * np.pi * np.arange(1, bins) / duration[0]
-        for j, m in enumerate(names):
-            h = transfer_function(kernels[m], omega)
-            filters[1 - j].append(h * np.exp(-1j * omega * run[names[1 - j]].times[0]))
+    filters = [{} for _ in names]
+    for a, b in combinations(range(len(names)), 2):
+        filters[a][b], filters[b][a] = [], []
+        for run in runs.values():
+            pair = [run[names[a]], run[names[b]]]
+            duration = [len(v.times) * float(np.diff(v.times).mean()) for v in pair]
+            if not np.isclose(*duration):
+                raise ValueError("spatial factors need equal FFT periods in every modality")
+            bins = (min(len(v.times) for v in pair) + 1) // 2
+            if bins <= 1:
+                raise ValueError("spatial factors need positive common frequencies")
+            omega = 2 * np.pi * np.arange(1, bins) / duration[0]
+            for i, j in ((a, b), (b, a)):
+                h = transfer_function(kernels[names[j]], omega)
+                filters[i][j].append(h * np.exp(-1j * omega * run[names[i]].times[0]))
     return filters
 
 
@@ -97,7 +154,7 @@ def _centered(person, runs, modality):
 
 
 def _ridge_moment(views, filters, samples):
-    """A regularized within-person map between the two feature spaces."""
+    """A regularized within-person map between two feature spaces."""
     covariances, spectra = [], []
     for values, kernels in zip(views, filters):
         raw = np.concatenate(values)
@@ -117,40 +174,44 @@ def _ridge_moment(views, filters, samples):
     for cov in covariances:
         ridge = np.trace(cov) / samples
         if ridge <= 0:
-            raise ValueError("spatial factors need varying observations in both views")
+            raise ValueError("spatial factors need varying observations in every view")
         moment = solve(cov + ridge * np.eye(len(cov)), moment, assume_a="pos").T
-    norm = np.linalg.norm(moment)
-    if norm == 0:
-        raise ValueError("need energy in the common passband")
-    return covariances, moment / norm
+    return covariances, moment
 
 
 def _contrast_spectra(maps, weights, limit):
-    # Work on the smaller Gram matrix and bound temporary storage.
-    if maps.shape[1] < maps.shape[2]:
-        maps = maps.transpose(0, 2, 1)
+    starts = _starts(maps)
     scores = []
-    for batch in np.array_split(weights, 10):
-        avg = np.tensordot(batch / len(maps), maps, axes=1)
-        gram = avg.transpose(0, 2, 1) @ avg
-        largest = np.linalg.eigvalsh(gram)[:, ::-1][:, :limit]
-        scores.extend(np.sqrt(np.maximum(0, largest)))
+    for batch in np.array_split(weights, 10):  # Bound temporary storage.
+        blocks = {
+            pair: np.tensordot(batch / len(block), block, axes=1) for pair, block in maps.items()
+        }
+        scores.extend(_block_eigenvalues(blocks, starts, limit))
     return np.asarray(scores)
+
+
+def _starts(maps):
+    """Each view's first row in the matrix of all views' features."""
+    size = {}
+    for (a, b), block in maps.items():
+        size[a], size[b] = block.shape[1:]
+    return np.r_[0, np.cumsum([size[a] for a in sorted(size)])]
 
 
 def _pooled_rank(maps, limit):
     """Screen for any association, then compare extra directions to noise contrasts."""
-    if len(maps) < 8:
+    count = len(next(iter(maps.values())))
+    if count < 8:
         raise ValueError("pooled spatial factors require at least eight participants")
     # Global reversal is redundant. Sample 99 distinct nonidentity patterns
     # with the first sign fixed, preserving each person's whole recording.
     rng = np.random.default_rng(0)
     flips = set()
     while len(flips) < 99:
-        pattern = tuple(rng.choice((-1, 1), len(maps) - 1))
+        pattern = tuple(rng.choice((-1, 1), count - 1))
         if -1 in pattern:
             flips.add(pattern)
-    signs = np.ones((100, len(maps)))
+    signs = np.ones((100, count))
     signs[1:, 1:] = sorted(flips)
     scores = _contrast_spectra(maps, signs, limit)
     observed, null = scores[0], scores[1:, 0]
@@ -163,16 +224,17 @@ def _pooled_rank(maps, limit):
         # mean. Match the variance of the sample mean under iid noise.
         # With eight people only 35 balanced contrasts exist up to sign.
         extra = threshold
-        if len(maps) > 8:
-            pattern = [1, -1] * (len(maps) // 2)
-            if len(maps) % 2:
+        if count > 8:
+            pattern = [1, -1] * (count // 2)
+            if count % 2:
                 pattern.append(0)
             contrasts = np.array([rng.permutation(pattern) for _ in range(99)])
-            contrasts = contrasts * np.sqrt(len(maps) / np.count_nonzero(pattern))
+            contrasts = contrasts * np.sqrt(count / np.count_nonzero(pattern))
             extra = float(_contrast_spectra(maps, contrasts, 1).max())
         # Identical maps can have zero contrast and roundoff-sized
         # eigenvalues in the Gram matrix of the mean.
-        tol = observed[0] * np.sqrt(np.finfo(float).eps * max(maps.shape))
+        size = max(count, *(n for block in maps.values() for n in block.shape))
+        tol = observed[0] * np.sqrt(np.finfo(float).eps * size)
         extra = max(extra, tol)
         rank += int((observed[1:] > extra).sum())
     return dict(
@@ -185,51 +247,77 @@ def _pooled_rank(maps, limit):
 
 
 def _pooled_lines(maps, rank):
-    """Predict each loading from the opposite template learned on other people."""
-    total = maps.sum(0)
-    u, _, vt = svd(total, full_matrices=False, lapack_driver="gesvd")
-    basis = np.vstack([u[:, :rank], vt.T[:, :rank]])
-    for moment in maps:
-        a, _, bt = svd(total - moment, full_matrices=False, lapack_driver="gesvd")
-        a, b = a[:, :rank], bt.T[:, :rank]
-        # Align both leave-one-out templates by one joint rotation. No
+    """Predict each loading from the other views' templates learned on other people.
+
+    The templates are the leading directions of the matrix that holds every
+    pair of views' map off its diagonal: with two views, the map's singular
+    vectors. A view's personal map is its cross-modal map to each other view
+    applied to that view's template, summed over them.
+    """
+    starts = _starts(maps)
+    total = {pair: block.sum(0) for pair, block in maps.items()}
+
+    def templates(blocks):
+        return _block_eigenvalues({k: v[None] for k, v in blocks.items()}, starts, rank, True)[1]
+
+    basis = np.vstack(templates(total))
+    for i in range(len(next(iter(maps.values())))):
+        held = templates({pair: total[pair] - block[i] for pair, block in maps.items()})
+        # Align the leave-one-out templates by one joint rotation. No
         # group loading is added to the personal cross-modal prediction.
-        left, _, right = np.linalg.svd(np.vstack([a, b]).T @ basis)
+        left, _, right = np.linalg.svd(np.vstack(held).T @ basis)
         rotation = left @ right
-        yield moment @ b @ rotation, moment.T @ a @ rotation
+        lines = [0.0] * len(held)
+        for (a, b), block in maps.items():
+            lines[a] = lines[a] + block[i] @ held[b] @ rotation
+            lines[b] = lines[b] + block[i].T @ held[a] @ rotation
+        yield tuple(lines)
 
 
 def _pooled_moments(data, problem, kernels, alignment=None):
+    """Each person's covariances, and their map between every pair of views at unit norm.
+
+    Unit norm frees each pair from its features' units, its responses' gains
+    and its number of common frequencies.
+    """
     runs = next(iter(data.values()))
+    names = problem.modalities
     filters = _filters(runs, problem, kernels)
-    samples = sum(min(len(ts.times) for ts in run.values()) for run in runs.values())
+    pairs = list(combinations(range(len(names)), 2))
+    samples = {
+        (a, b): sum(
+            min(len(run[names[a]].times), len(run[names[b]].times)) for run in runs.values()
+        )
+        for a, b in pairs
+    }
     people = sorted(data, key=repr)
-    covs, moments = [], []
+    covs, maps = [], {pair: [] for pair in pairs}
     for person in people:
-        views = [_centered(data[person], runs, m) for m in problem.modalities]
-        if alignment is None:
-            cov, moment = _ridge_moment(views, filters, samples)
-        else:
-            j = problem.modalities.index(alignment.view)
+        views = [_centered(data[person], runs, m) for m in names]
+        if alignment is not None:
+            j = names.index(alignment.view)
             views[j] = [alignment.to_aligned(person, x) for x in views[j]]
-            # Same trace ridge, using sample-space solves for wide views.
-            a, b = [ridge_spectrum(v, h, samples) for v, h in zip(views, filters)]
-            moment = (a.conj().T @ b).real
+        cov = [None] * len(names)
+        for a, b in pairs:
+            pair, filtered = (views[a], views[b]), (filters[a][b], filters[b][a])
+            if alignment is None:
+                (cov[a], cov[b]), moment = _ridge_moment(pair, filtered, samples[a, b])
+            else:
+                # Same trace ridge, using sample-space solves for wide views.
+                x, y = [ridge_spectrum(v, h, samples[a, b]) for v, h in zip(pair, filtered)]
+                moment = (x.conj().T @ y).real
+                cov[a], cov[b] = np.concatenate(views[a]), np.concatenate(views[b])
             norm = np.linalg.norm(moment)
             if norm == 0:
                 raise ValueError("need energy in the common passband")
-            moment /= norm
-            cov = [np.concatenate(v) for v in views]
+            maps[a, b].append(moment / norm)
         covs.append(cov)
-        moments.append(moment)
-    if any(m.shape != moments[0].shape for m in moments):
+    if any(m.shape != block[0].shape for block in maps.values() for m in block):
         raise ValueError("pooled spatial factors need matching feature counts across people")
-    return people, covs, np.stack(moments)
+    return people, covs, {pair: np.stack(block) for pair, block in maps.items()}
 
 
-def _pooled_directions(
-    data, problem, private, limit, scale, alignment=None, kernels=None, rank=None
-):
+def _pooled_directions(data, problem, private, limit, alignment=None, kernels=None, rank=None):
     """Screen for common directions, or recompute them at given responses.
 
     Without kernels the starting responses filter the views and the screen
@@ -248,9 +336,11 @@ def _pooled_directions(
         rank = screen["rank"]
         diagnostics["spatial_screen"] = screen
     diagnostics["paired_rank"] = rank
-    lines = _pooled_lines(maps, rank) if rank else ((a[:, :0], a.T[:, :0]) for a in maps)
+    starts = _starts(maps)
+    empty = [np.zeros((b - a, 0)) for a, b in zip(starts, starts[1:])]
+    lines = _pooled_lines(maps, rank) if rank else (empty for _ in people)
     paired, separate = _assemble(
-        problem.modalities, people, covs, lines, private, limit, scale, raw=alignment is not None
+        problem.modalities, people, covs, lines, private, limit, raw=alignment is not None
     )
     if alignment is not None:
         # Return to native coordinates before optimizing. All subsequent
@@ -263,7 +353,7 @@ def _pooled_directions(
     return paired, separate, diagnostics
 
 
-def _directions(data, problem, private, limit, scale):
+def _directions(data, problem, private, limit):
     """Estimate paired spatial lines first, then residual private eigenvectors."""
     names = problem.modalities
     capacity = limit + max(private.values(), default=0)
@@ -285,11 +375,11 @@ def _directions(data, problem, private, limit, scale):
     lines = (
         [v[1] @ axis[:, :rank] for v, axis in zip(views, axes)] for views, axes, *_ in candidates
     )
-    paired, separate = _assemble(names, people, covs, lines, private, limit, scale)
+    paired, separate = _assemble(names, people, covs, lines, private, limit)
     return paired, separate, rank
 
 
-def _assemble(names, people, covs, directions, private, limit, scale, *, raw=False):
+def _assemble(names, people, covs, directions, private, limit, *, raw=False):
     paired, separate = {}, {}
     for person, blocks, axes in zip(people, covs, directions):
         for m, cov, lines in zip(names, blocks, axes):
@@ -298,11 +388,11 @@ def _assemble(names, people, covs, directions, private, limit, scale, *, raw=Fal
                 raise ValueError("common and private ranks exceed the feature count")
             q, upper = np.linalg.qr(lines)
             q *= np.sign(upper.diagonal())
-            # Keep the relative gains implied by the observed variance and
-            # initial responses. One fitted multiplier per person and pair.
+            # The observed variance along a direction, noise included, only
+            # starts the amplitude that the fit estimates in each view.
             projected = cov @ q
             variance = (projected**2).mean(0) if raw else (q * projected).sum(0)
-            a = q * np.sqrt(variance) / scale[m]
+            a = q * np.sqrt(variance)
             paired[person, m] = np.pad(a, ((0, 0), (0, limit - q.shape[1])))
             if r and raw:
                 residual = cov - projected @ q.T
@@ -332,15 +422,20 @@ class SpatialWhittle(CoherentWhittle):
         # orientation is common to everyone. Private lines and the screens
         # with a free sign per person remain specific to individual drives.
         shared = base.latent == "shared" and coupling == "across_subject" and not private
-        if base.M != 2 or base.noise == "lowrank_ou":
-            raise ValueError("spatial factors require two views and white or diag_ou noise")
+        if base.noise == "lowrank_ou":
+            raise ValueError("spatial factors require white or diag_ou noise")
         if base.latent != "idiosyncratic" and not shared:
             raise ValueError(
                 'spatial factors require latent="idiosyncratic", except latent="shared" '
                 'with cross_modal_coupling="across_subject" and no private factors'
             )
         super().__init__(
-            base.problem, base.noise, taper=base.taper, latent=base.latent, spectrum=base.spectrum
+            base.problem,
+            base.noise,
+            taper=base.taper,
+            latent=base.latent,
+            spectrum=base.spectrum,
+            ranges=base.ranges,
         )
         if not isinstance(private, Mapping) or any(
             m not in self.problem.modalities
@@ -356,24 +451,19 @@ class SpatialWhittle(CoherentWhittle):
         group = {key: i for i, key in enumerate(self.problem.groups)}
         self.row_group = np.array([group[k[:2]] for k in self.problem.keys])
         self.row_owner = self.owner[self.row_group]
+        # Each person's row group for the reference view, whose sign orients the person.
+        self.anchor_group = np.array(
+            [
+                group[person, reference]
+                for person in dict.fromkeys(k[0] for k in self.problem.groups)
+            ]
+        )
         self.parts = {}
         for m, r in self.private.items():
             self.parts[m] = slice(self.n_extra, self.n_extra + self.people * r)
             self.n_extra += self.people * r
         self.length = slice(self.n_extra, self.n_extra + len(private))
         self.n_extra += len(private)
-        self.scale = self._scales()
-
-    def _scales(self):
-        """Mean-square coherent gain for a unit drive on the first run."""
-        _, jnp, _, _ = runtime()
-        st = next(iter(self.struct.values()))
-        gain = np.asarray(self._set_gain(st, jnp.asarray(self.problem.initial)))
-        power = (abs(gain) ** 2).sum(-1) * st.set_weight[:, None]
-        return {
-            m: np.sqrt(2 * power[st.block_modality[st.set_blk] == j].sum() / st.n[j])
-            for j, m in enumerate(self.problem.modalities)
-        }
 
     def fitted_screen(self, data, kernels, alignment=None):
         """Repeat the rank diagnostic without treating the fitted filters as prespecified."""
@@ -392,17 +482,18 @@ class SpatialWhittle(CoherentWhittle):
         p = self.problem
         if self.coupling == "across_subject":
             paired, private, diagnostics = _pooled_directions(
-                data, p, self.private, self.K, self.scale, alignment, kernels, rank
+                data, p, self.private, self.K, alignment, kernels, rank
             )
         else:
-            paired, private, rank = _directions(data, p, self.private, self.K, self.scale)
+            paired, private, rank = _directions(data, p, self.private, self.K)
             diagnostics = dict(paired_rank=rank)
         axes = np.stack([paired[s, m][j] for s, m, j in p.keys])
         if self.K == 1 and axes[p.keys.index(p.anchor), 0] < 0:
             axes *= -1
-        norm = np.zeros((self.people, self.K))
-        np.add.at(norm, self.row_owner, axes**2)
-        lines = axes / np.sqrt(np.where(norm > 0, norm, 1))[self.row_owner]
+        # Unit directions. Each person's amplitude in each view is fitted.
+        norm = np.zeros((len(p.groups), self.K))
+        np.add.at(norm, self.row_group, axes**2)
+        lines = axes / np.sqrt(np.where(norm > 0, norm, 1))[self.row_group]
         directions = {}
         for m in self.private:
             directions[m] = np.stack(
@@ -422,18 +513,21 @@ class SpatialWhittle(CoherentWhittle):
         )
 
     def project(self, x, data, *, orient=False):
+        """Restrict each person's loadings in each view to the fixed directions."""
         _, jnp, _, _ = runtime()
         n = self.nk * self.K
         w = x[:n].reshape(self.nk, self.K)
         if self.coupling != "none":
             lines = jnp.asarray(data["lines"])
-            coeff = jnp.zeros((self.people, self.K)).at[self.row_owner].add(w * lines)
+            shape = (len(self.problem.groups), self.K)
+            coeff = jnp.zeros(shape).at[self.row_group].add(w * lines)
             if orient and self.coupling == "across_subject" and self.latent == "idiosyncratic":
                 # The likelihood is invariant to each personal column sign.
                 # Keep the spatial screen's orientation in the result. With
                 # a shared drive the sign of a person's amplitude is fitted.
-                coeff = jnp.abs(coeff)
-            w = lines * coeff[self.row_owner]
+                sign = jnp.where(coeff[self.anchor_group] < 0, -1.0, 1.0)
+                coeff = coeff * sign[self.owner]
+            w = lines * coeff[self.row_group]
         else:
             for m, v in data["private"].items():
                 a = (
