@@ -48,8 +48,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   derivatives.** They came from numerical differences, which took two
   evaluations per parameter and could report a converged fit as not
   converged.
+- **`report()["spatial_screen"]["reversed"]`** lists people whose map in one
+  modality opposes everyone else's under `"across_subject"`, and `summary()`
+  names them. Check the polarity of those recordings.
 - `GPAlignResult.spectrum` also names its parts and says whether the time
-  scales were learned and on which ranges. `summary()` prints them.
+  scales were learned and on which ranges. `summary()` prints them. Its
+  `"family"` is `"two_lengths"`, `"by_part"` or `"single"`.
 
 ### Fixed
 

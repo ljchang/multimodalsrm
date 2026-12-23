@@ -95,8 +95,17 @@ def _block_eigenvalues(blocks, starts, limit=1, vectors=False):
     return value[::-1][:limit], [vector[a:b] for a, b in zip(starts, starts[1:])]
 
 
-def _paired(views, limit, rng):
-    """CCA on common positive frequencies, preserving the within-view spectra."""
+def _orthonormal(a):
+    """Orthonormal columns spanning a's, each kept on its own side."""
+    q, upper = np.linalg.qr(a)
+    return q * np.where(upper.diagonal() < 0, -1.0, 1.0)
+
+
+def _paired(views, limit, rng, bins):
+    """CCA on common positive frequencies, preserving the within-view spectra.
+
+    bins holds each pair's number of common frequencies in every run.
+    """
     size = [v[1].shape[1] for v in views]
     if min(size) == 0:
         raise ValueError("need energy in the common passband")
@@ -112,15 +121,19 @@ def _paired(views, limit, rng):
         axes = [u, vt.T]
     else:
         value, axes = _block_eigenvalues(total, starts, limit, vectors=True)
-        axes = [np.linalg.qr(a)[0] if a.shape[1] <= a.shape[0] else a for a in axes]
+        # A view's sign relative to the others is part of the direction.
+        axes = [_orthonormal(a) if a.shape[1] <= a.shape[0] else a for a in axes]
         value = np.maximum(value, 0)
     scores[: min(len(value), limit)] = value[:limit]
     # Parallel analysis. Rotate each frequency as a whole within a view.
-    length = max(len(t) for t in terms.values())
-    phases = [np.zeros((99, length))] + [rng.random((99, length)) for _ in views[1:]]
+    # Pairs share a run's lowest frequencies, however many each has.
+    longest = np.max(list(bins.values()), axis=0)
+    first = np.r_[0, np.cumsum(longest)]
+    phases = [np.zeros((99, first[-1]))] + [rng.random((99, first[-1])) for _ in views[1:]]
     samples = {}
     for (a, b), t in terms.items():
-        phase = np.exp(2j * np.pi * (phases[b] - phases[a])[:, : len(t)])
+        index = np.concatenate([i + np.arange(n) for i, n in zip(first, bins[a, b])])
+        phase = np.exp(2j * np.pi * (phases[b] - phases[a])[:, index])
         samples[a, b] = (phase @ t.reshape(len(t), -1)).real.reshape(-1, *t.shape[1:])
     return axes, scores, _block_eigenvalues(samples, starts)[:, 0]
 
@@ -359,6 +372,7 @@ def _directions(data, problem, private, limit):
     capacity = limit + max(private.values(), default=0)
     runs = next(iter(data.values()))
     filters = _filters(runs, problem)
+    bins = {(a, b): [len(h) for h in filters[a][b]] for a, b in combinations(range(len(names)), 2)}
     candidates = []
     rng = np.random.default_rng(0)
     # Stable assignment of random rotations when a roster is reordered.
@@ -366,7 +380,7 @@ def _directions(data, problem, private, limit):
     for name in people:
         person = data[name]
         views = [_view(_centered(person, runs, m), h, capacity) for m, h in zip(names, filters)]
-        axes, scores, null = _paired(views, limit, rng)
+        axes, scores, null = _paired(views, limit, rng, bins)
         candidates.append((views, axes, scores, null))
     scores = np.mean([a[2] for a in candidates], 0)
     threshold = np.mean([a[3] for a in candidates], 0).max()
@@ -537,6 +551,17 @@ class SpatialWhittle(CoherentWhittle):
                 )
                 w -= jnp.einsum("ir,irk->ik", v, a[self.row_owner])
         return x.at[:n].set(w.ravel())
+
+    def reversed_views(self, x, data):
+        """(participant, modality, factor) whose fitted map opposes the pooled orientation.
+
+        Relative to the reference view, whose sign orients each person.
+        """
+        w = np.asarray(x)[: self.nk * self.K].reshape(self.nk, self.K)
+        coeff = np.zeros((len(self.problem.groups), self.K))
+        np.add.at(coeff, self.row_group, w * np.asarray(data["lines"]))
+        relative = coeff * coeff[self.anchor_group][self.owner]
+        return [(*self.problem.groups[g], int(k)) for g, k in zip(*np.nonzero(relative < 0))]
 
     def start_extras(self):
         e = super().start_extras()

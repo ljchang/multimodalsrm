@@ -1831,3 +1831,110 @@ def test_across_subject_delay_does_not_depend_on_the_starting_response():
     assert trace[1] - trace[0] > 0.05
     # Rank and p-value are still those of the prespecified starting responses.
     assert screen["rank"] == 1 and "p_value" in screen and "p_value" not in screen["fitted"]
+
+
+def test_within_subject_directions_keep_the_views_relative_signs():
+    """With three views each view's directions once took an arbitrary sign, and fits could stay there."""
+    from multimodalsrm._spatial_factors import _directions
+
+    data, _ = _four_views(3)
+    views = ("eeg", "pupil", "fmri")
+    data = {s: {"run": {m: r["run"][m] for m in views}} for s, r in data.items()}
+    model = GPAlign(
+        n_factors=1,
+        noise="white",
+        length_scale=3.0,
+        responses={"eeg": "identity", "pupil": "pupil", "fmri": "hrf"},
+    )._compile(data)
+    paired, _, rank = _directions(data, model.problem, {}, 1)
+    assert rank == 1
+    fit = model.fit(data, uncertainty="none")
+    for person in data:
+        signs = [np.sign((paired[person, m] * fit.maps[person][m]).sum()) for m in views]
+        assert abs(sum(signs)) == 3
+
+
+def test_across_subject_names_a_recording_of_opposite_polarity():
+    data, _ = _four_views(0, people=12)
+    data = {s: {"run": {m: r["run"][m] for m in ("eeg", "fmri")}} for s, r in data.items()}
+    model = GPAlign(
+        n_factors=1,
+        noise="white",
+        length_scale=3.0,
+        cross_modal_coupling="across_subject",
+        responses={"eeg": "identity", "fmri": "hrf"},
+    )
+    fit = model.fit(data, uncertainty="none")
+    assert fit.screen["reversed"] == [] and "opposite in sign" not in fit.summary()
+    x = data["s4"]["run"]["fmri"]
+    data["s4"]["run"]["fmri"] = TimeSeries(-x.values, x.times)
+    fit = model.fit(data, uncertainty="none")
+    assert fit.screen["reversed"] == [("s4", "fmri", 0)]
+    assert "s4 fmri" in fit.summary()
+
+
+@pytest.mark.parametrize("latent", ["idiosyncratic", "shared"])
+def test_length_at_the_edge_of_its_range_keeps_the_intervals(latent):
+    from multimodalsrm.bayesian import Prior
+
+    data, truth = _four_views(0)
+    data = {s: {"run": {m: r["run"][m] for m in ("eeg", "fmri")}} for s, r in data.items()}
+    options = dict(
+        n_factors=1, noise="white", latent=latent, responses={"eeg": "identity", "fmri": "hrf"}
+    )
+    # The latent's length is 3 s, so the fit rests on the lower edge.
+    edge = GPAlign(**options, length_scale=Prior.uniform(6.0, 20.0)).fit(data)
+    assert any("spectrum length" in hit for hit in edge.search["bounds"])
+    fixed = GPAlign(**options, length_scale=6.0).fit(data)
+    delay, expected = edge.peak_delay["fmri"], fixed.peak_delay["fmri"]
+    assert delay.status == "untested"
+    assert delay.value == pytest.approx(expected.value, abs=0.01)
+    assert delay.se == pytest.approx(expected.se, rel=0.02)
+
+
+def test_learned_fit_survives_a_failed_companion(monkeypatch):
+    data, truth = _four_views(0)
+    data = {s: {"run": {m: r["run"][m] for m in ("eeg", "fmri")}} for s, r in data.items()}
+    model = GPAlign(n_factors=1, noise="white", responses={"eeg": "identity", "fmri": "hrf"})
+    model._compile(data)
+    companion, solve = model._companion(model.likelihood), model._solve
+    assert companion is not None
+
+    def failing(lik, d, u, **kwargs):
+        fit = solve(lik, d, u, **kwargs)
+        return dict(fit, failed=True) if lik is companion else fit
+
+    monkeypatch.setattr(model, "_solve", failing)
+    fit = model.fit(data)
+    delay = fit.peak_delay["fmri"]
+    assert abs(delay.value - truth["fmri"]) < 3.5 * delay.se
+
+
+def test_single_learned_length_on_slow_clocks():
+    rng = np.random.default_rng(0)
+    times = np.arange(60) * 30.0
+    data = {
+        s: {"run": {m: TimeSeries(rng.normal(size=(60, 3)), times) for m in ("eeg", "fmri")}}
+        for s in ("a", "b")
+    }
+    model = GPAlign(
+        n_factors=1, length_scale="single", responses={"eeg": "identity", "fmri": "hrf"}
+    )._compile(data)
+    prior = model.problem.length_scale_prior
+    assert (prior.lower, prior.upper) == (30.0, 240.0)
+
+
+def test_companion_scans_match_in_worker_processes(monkeypatch):
+    from multimodalsrm.bayesian import whittle
+
+    data, _ = _four_views(0, people=3)
+    data = {s: {"run": {m: r["run"][m] for m in ("eeg", "fmri")}} for s, r in data.items()}
+    options = dict(n_factors=1, noise="white", responses={"eeg": "identity", "fmri": "hrf"})
+    threads = GPAlign(**options).fit(data, uncertainty="none")
+    monkeypatch.setattr(whittle, "SCAN_PROCESSES", 1)
+    model = GPAlign(**options)._compile(data)
+    companion = model._companion(model.likelihood)
+    assert model._scanned(companion) == "companion"
+    assert model._scan_in_processes(companion, np.zeros(3))
+    processes = model.fit(data, uncertainty="none")
+    assert processes.objective == pytest.approx(threads.objective, abs=1e-6)

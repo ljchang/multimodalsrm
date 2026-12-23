@@ -159,10 +159,10 @@ def _worker_estimator(token, spec, kind=None):
     return _WORKER[token]
 
 
-def _scan_task(token, spec, kind, tapered, d, start, index, value, maxiter):
+def _scan_task(token, spec, kind, which, d, start, index, value, maxiter):
     """One pinned scan fit, in a worker process."""
     estimator = _worker_estimator(token, spec, kind)
-    lik = estimator.likelihood if tapered else estimator._untapered()
+    lik = estimator._scan_likelihoods()[which]()
     pin = ([index], [value])
     return _plain(estimator._solve(lik, _device(d), np.asarray(start), pin=pin, maxiter=maxiter))
 
@@ -628,7 +628,7 @@ class _WhittleFit:
             elif workers > 1 and self._scan_in_processes(lik, start):
                 # Large fits: each optimizer in its own process, so that they
                 # do not take turns on the interpreter lock.
-                shared = (self._token, self._init, type(self), lik is self.likelihood, _host(d))
+                shared = (self._token, self._init, type(self), self._scanned(lik), _host(d))
                 tasks = [
                     (*shared, np.asarray(start), int(index), float(value), SCAN_MAXITER)
                     for value in grid
@@ -656,13 +656,22 @@ class _WhittleFit:
         best = self._orient(lik, d, x0, best, runs)
         return best, profiles, runs
 
+    def _scan_likelihoods(self):
+        """How a worker process finds each likelihood that a scan can use."""
+        return dict(fit=lambda: self.likelihood, test=lambda: self._untapered())
+
+    def _scanned(self, lik):
+        """The name of a likelihood in _scan_likelihoods, or None."""
+        if lik is self.likelihood:
+            return "fit"
+        return "test" if lik is getattr(self, "_test_likelihood", None) else None
+
     def _scan_in_processes(self, lik, start):
         """Whether the pinned scan fits are large and plain enough for worker processes."""
-        known = lik is self.likelihood or lik is getattr(self, "_test_likelihood", None)
         return (
             len(start) >= SCAN_PROCESSES
             and type(lik) is CoherentWhittle
-            and known
+            and self._scanned(lik) is not None
             and not _accelerated()
         )
 
@@ -881,6 +890,11 @@ class _WhittleFit:
         """Inverse-Hessian or participant covariance of the free response parameters."""
         H, method = self._hessian(v, d)
         H = (H + H.T) / 2
+        held = self._held(v)
+        if len(held):
+            scale = np.trace(H) / len(H)
+            H[held], H[:, held] = 0.0, 0.0
+            H[held, held] = scale
         Q = self._rotations(v)
         if Q is not None:
             H = H + (np.trace(H) / len(H)) * (Q @ Q.T)
@@ -903,6 +917,19 @@ class _WhittleFit:
         centered = influence - influence.mean(axis=0)
         n = len(centered)
         return n / (n - 1) * (centered.T @ centered), info
+
+    def _held(self, v):
+        """Position of a learned length that ended at its range's edge.
+
+        The objective still falls towards the edge there, so its curvature
+        says nothing about the length. The other intervals hold it fixed.
+        """
+        names = self.problem.names
+        if LENGTH_SCALE not in names:
+            return []
+        i = names.index(LENGTH_SCALE)
+        lo, hi = self.problem.bounds[i]
+        return [i] if min(v[i] - lo, hi - v[i]) < BOUND_TOLERANCE * (hi - lo) else []
 
     def _kernel(self, m, x):
         r = self.problem.responses[m]

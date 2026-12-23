@@ -109,7 +109,7 @@ Each cell shows three people (P1 to P3), one factor's time course and its map ov
 
 Repeating maps need the same features in everyone, in every modality, and eight or more people. Further options sit between the cells:
 
-- `latent="partial"` sums a shared and an idiosyncratic time course with the same maps, spectrum and responses.
+- `latent="partial"` sums a shared and an idiosyncratic time course with the same maps and responses. Each part has its own time scale.
 - `cross_modal_coupling="within_subject"` keeps, in each person, pairs of directions that move together across modalities more than chance. Features need not match across people.
 - `response_delay="partial"` lets each person's response deviate from the group's and estimates the spread.
 

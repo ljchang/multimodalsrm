@@ -178,6 +178,9 @@ class GPAlignResult:
         lines.append(_spectrum_line(self.spectrum))
         if self.common_rank is not None:
             lines.append(f"cross-modal directions kept by the screen: {self.common_rank}")
+        if self.screen and self.screen.get("reversed"):
+            who = ", ".join(f"{person} {m}" for person, m, _ in self.screen["reversed"])
+            lines.append(f"maps opposite in sign to the other participants': {who}")
         for m, timing in self.peak_delay.items():
             line = f"{m} response peak: {timing.value:.2f} s"
             if timing.se is not None and np.isfinite(timing.se):
@@ -412,7 +415,7 @@ class GPAlign(_WhittleFit):
         o = self._options
         self._signed = _signature(data)
         # Compiled helpers of an earlier layout no longer apply.
-        for name in ("_endpoints", "_participant_hessian"):
+        for name in ("_endpoints", "_participant_hessian", "_companions"):
             self.__dict__.pop(name, None)
         self._data = self._validate(data, o["responses"])
         # What a worker process needs to rebuild this estimator.
@@ -483,7 +486,7 @@ class GPAlign(_WhittleFit):
         lowest = max(_LEARNED_RANGE[0], shortest)
         if length is not None:
             if length == "single":
-                length = Prior.uniform(lowest, _LEARNED_RANGE[1])
+                length = Prior.uniform(lowest, max(_LEARNED_RANGE[1], 8 * lowest))
             return length, None
         centre = max(_CENTRE, 2 * lowest)
         lowest = max(centre / 4, shortest)
@@ -561,8 +564,8 @@ class GPAlign(_WhittleFit):
         return None if self._coupled else super()._rotations(v)
 
     def _orient(self, lik, d, x0, best, runs, *, screen=False):
-        if self._coupled:
-            # A single-view sign reversal is outside the paired model.
+        if self.cross_modal_coupling == "across_subject":
+            # The pooled templates fix the views' relative signs.
             return best
         return super()._orient(lik, d, x0, best, runs, screen=screen)
 
@@ -686,6 +689,15 @@ class GPAlign(_WhittleFit):
             cache[id(lik)] = (lik, companion)
         return cache[id(lik)][1]
 
+    def _scan_likelihoods(self):
+        return dict(super()._scan_likelihoods(), companion=lambda: self._companion(self.likelihood))
+
+    def _scanned(self, lik):
+        known = self.__dict__.get("_companions", {}).get(id(self.likelihood))
+        if known is not None and lik is known[1]:
+            return "companion"
+        return super()._scanned(lik)
+
     def _candidates(self, p, d, runs, objectives, axes=None):
         """Compare the original free start with scans or a nested start."""
         lik = self.likelihood
@@ -706,20 +718,21 @@ class GPAlign(_WhittleFit):
             return self._orient(target, d, x0, fit, runs, screen=True)
 
         def learned(best):
-            if companion is None or best["failed"]:
+            if companion is None:
                 return best
             # The fixed length can hold a response at a bound that the learned
             # spectrum would leave. The transform is flat there, so a release
             # from it stays and looks converged. Release from the starting
             # responses too.
-            u = _carry(companion, lik, best["u"])
+            u = _carry(companion, lik, start if best["failed"] else best["u"])
             reset = u.copy()
             filters = list(self.free.values())
             reset[filters] = p.to_unconstrained(_interior(p, p.initial.copy()))[filters]
             fits = [release(u), release(reset)]
             return fits[1] if _better(fits[1], fits[0]) else fits[0]
 
-        best = release(np.r_[p.to_unconstrained(_interior(p, x0)), search.start_extras()], search)
+        start = np.r_[p.to_unconstrained(_interior(p, x0)), search.start_extras()]
+        best = release(start, search)
         if companion is None:
             objectives[self.latent + "_start"] = best["objective"]
         if self._coupled and not axes.any():
@@ -943,6 +956,8 @@ class GPAlign(_WhittleFit):
                 private_lengths=dict(zip(lik.private, extras.get("spatial_lengths", []))),
                 common_rank=search["paired_rank"] if self._coupled else None,
             )
+            if self.cross_modal_coupling == "across_subject":
+                search["spatial_screen"]["reversed"] = lik.reversed_views(v, row)
         ranges = lik.length_ranges()
         if ranges is None and p.length_scale_prior is not None:
             ranges = np.array([[p.length_scale_prior.lower, p.length_scale_prior.upper]])

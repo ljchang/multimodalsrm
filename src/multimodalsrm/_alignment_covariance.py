@@ -73,6 +73,12 @@ class ParticipantHessian:
             common[start : start + len(cols)] = np.asarray(self._products(v, d, directions))[
                 : len(cols)
             ]
+        held = self.model._held(v)
+        if len(held):
+            row = np.searchsorted(self.shared, held)
+            scale = abs(common[:, self.shared].diagonal()).mean()
+            common[row], common[:, held] = 0.0, 0.0
+            common[row, held] = scale
         q = self.model._rotations(v)
         if q is not None:
             scale = (sum(np.trace(a) for a in local) + np.trace(common[:, self.shared])) / len(v)
