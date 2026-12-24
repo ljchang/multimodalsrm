@@ -71,6 +71,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   all wait for one another and `GPAlign` and `WhittleEstimator` never
   returned, using no CPU. JAX 0.12 does not show it, and the compiled
   functions also use a setting that avoids it, at no measurable cost.
+- **A search can no longer keep a rounding error as its best fit.** With next
+  to no noise, as in a long trial step, the objective could come out
+  impossibly low. Values below the noise's own part are now rejected.
 - **Large fits on a graphics card no longer fail with "Connection refused"**
   when their scan workers all connect at once.
 - **Whittle peak delays no longer lean early for latents that vary fast or

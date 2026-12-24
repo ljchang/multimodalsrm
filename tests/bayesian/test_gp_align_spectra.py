@@ -414,3 +414,25 @@ def test_squared_modulus_has_a_second_derivative_at_zero():
 
     hessian = jax.jacfwd(jax.grad(total))(jnp.array([0.0, 1.0]))
     np.testing.assert_allclose(hessian, np.diag([10.0, 10.0]))
+
+
+@pytest.mark.parametrize("latent", ["shared", "idiosyncratic", "partial"])
+def test_rounding_error_cannot_pass_for_the_best_fit(parts, latent):
+    """With next to no noise the objective was once -2.5e92, and a search kept it."""
+    data, _ = parts
+    model = GPAlign(**_options(latent=latent, length_scale=None))._compile(data)
+    lik, p = model.likelihood, model.problem
+    noise = [i for i, name in enumerate(p.names) if name[0] == "noise"]
+    rng = np.random.default_rng(0)
+    for scale in (1e-3, 1e-12, 1e-30, 1e-60, 1e-90):
+        for _ in range(10):
+            x = p.initial.copy()
+            x[: lik.nk * lik.K] = rng.normal(size=lik.nk * lik.K)
+            x[noise] = scale * rng.lognormal(size=len(noise))
+            e = jnp.asarray(lik.start_extras())
+            value = float(lik.nll_physical(jnp.asarray(x), e, lik.data))
+            floor = float(lik._noise_floor(jnp.asarray(x), e))
+            # A search rejects NaN and infinity.
+            assert not np.isfinite(value) or value >= floor - 1e-5 * abs(floor) - 1
+            if scale == 1e-3:
+                assert np.isfinite(value)

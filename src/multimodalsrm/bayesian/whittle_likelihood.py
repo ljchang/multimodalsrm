@@ -1261,7 +1261,30 @@ class CoherentWhittle:
         return logdet, -jnp.sum(_squared(z), axis=1)
 
     def nll_physical(self, x, e, data):
-        return sum(self._run_nll(x, e, run, data[run]) for run in self.struct)
+        """Negative log likelihood, infinite where rounding made it impossibly low.
+
+        The signal only adds to the log determinant and the quadratic form is
+        never negative, so the value cannot fall below the noise's own log
+        determinant. With next to no noise, as in a long line-search step, the
+        quadratic form is a difference of huge numbers, and its rounding error
+        could pass for the best fit of all.
+        """
+        _, jnp, _, _ = runtime()
+        value = sum(self._run_nll(x, e, run, data[run]) for run in self.struct)
+        floor = self._noise_floor(x, e)
+        return jnp.where(value < floor - 1e-6 * (1 + jnp.abs(floor)), jnp.inf, value)
+
+    def _noise_floor(self, x, e):
+        """The negative log likelihood's terms in the private noise alone."""
+        _, jnp, _, _ = runtime()
+        white, extras, total = self.problem.arrays(x)[2], self.extras(e), 0.0
+        for st in self.struct.values():
+            for block, groups, index in st.classes:
+                noise, _ = self._block_noise(st, block, groups, extras, white)
+                logdet = index.shape[1] * jnp.log(noise).sum(0)
+                total = total + jnp.sum(jnp.asarray(st.element_weight[block]) * logdet)
+            total = total + 0.5 * st.count * np.log(2 * np.pi)
+        return total
 
     def objective_physical(self, v, data):
         x, e = v[: self.n], v[self.n :]
