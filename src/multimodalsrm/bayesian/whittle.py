@@ -61,7 +61,7 @@ from ..coupling import (
 from ..data import TimeSeries, normalize_data
 from ..kernels import Gaussian, Identity
 from ..lags import peak_delay
-from ._backend import runtime
+from ._backend import compiled, runtime
 from .gp_hyperparameters import LENGTH_SCALE
 from .whittle_likelihood import NOISE, CoherentWhittle
 
@@ -1701,7 +1701,7 @@ class WhittleEstimator(_WhittleFit):
                 "estimator's fit"
             )
         n = self.likelihood.n
-        value_gradient = jax.jit(
+        value_gradient = compiled(
             jax.value_and_grad(lambda u: problem.objective(problem.from_unconstrained(u)[0]))
         )
         start = problem.to_unconstrained(_interior(problem, result.x[:n]))

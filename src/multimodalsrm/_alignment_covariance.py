@@ -5,7 +5,7 @@ from functools import cached_property
 import numpy as np
 from scipy.linalg import cho_factor, cho_solve
 
-from .bayesian._backend import runtime
+from .bayesian._backend import compiled, runtime
 
 
 class ParticipantHessian:
@@ -51,7 +51,7 @@ class ParticipantHessian:
 
             return jax.vmap(along)(directions)
 
-        return jax.jit(columns)
+        return compiled(columns)
 
     def blocks(self, v, d):
         local = [np.empty((len(i), len(i))) for i in self.local]

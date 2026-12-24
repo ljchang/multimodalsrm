@@ -19,6 +19,19 @@ def runtime():
     return jax, jnp, jsp, dist
 
 
+def compiled(function):
+    """``jax.jit`` for a function with Fourier transforms.
+
+    On the CPU, XLA runs independent transforms at once, each in a thread of
+    one pool, and each waits for helpers from that same pool. With few cores,
+    or several callers, every thread can end up waiting and the call never
+    returns (seen with jaxlib 0.11.2). Transforms that use their own thread
+    alone cannot block one another. Independent ones still run in parallel.
+    """
+    jax, _, _, _ = runtime()
+    return jax.jit(function, compiler_options={"xla_cpu_multi_thread_eigen": False})
+
+
 def accuracy_bound(responses, length_scale, tolerance):
     """Conservative temporal-entry bound over every allowed filter width.
 

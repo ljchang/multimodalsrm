@@ -363,3 +363,41 @@ def test_mixture_quadrature_guard_and_ranges(parts):
         CoherentWhittle(problem, "white", ranges=[[0.01, 3.0], [3.0, 24.0]], **options)
     with pytest.raises(ValueError, match="learned spectra only"):
         CoherentWhittle(problem, "white", latent="idiosyncratic", ranges=[[1.0, 3.0]])
+
+
+@pytest.mark.parametrize("cores", ["2", "3"])
+def test_few_cores_do_not_hang(cores, tmp_path):
+    """XLA's transforms could all wait for one another in a pool of two or three threads."""
+    import os
+    import subprocess
+    import sys
+
+    script = tmp_path / "few_cores.py"
+    script.write_text(
+        """
+import numpy as np
+from multimodalsrm import TimeSeries
+from multimodalsrm.gp_align import GPAlign
+
+rng = np.random.default_rng(0)
+data = {
+    f"s{i}": {
+        "run": {
+            m: TimeSeries(rng.normal(size=(round(100 / dt), 6)), np.arange(round(100 / dt)) * dt)
+            for m, dt in (("eeg", 0.25), ("fmri", 2.0))
+        }
+    }
+    for i in range(8)
+}
+model = GPAlign(n_factors=1, noise="white", responses={"eeg": "identity", "fmri": "hrf"})
+model._compile(data)
+lik = model.likelihood
+v = np.r_[model.problem.initial, lik.start_extras()]
+for _ in range(20):
+    lik.hessian(v, lik.data)
+"""
+    )
+    env = dict(
+        os.environ, NPROC=cores, PJRT_NPROC=cores, JAX_ENABLE_X64="true", JAX_PLATFORMS="cpu"
+    )
+    subprocess.run([sys.executable, str(script)], env=env, check=True, timeout=240)

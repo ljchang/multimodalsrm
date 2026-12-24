@@ -55,6 +55,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Fits no longer hang on machines with few cores.** With two or three
+  cores, or four and several scans at once, XLA's Fourier transforms could
+  all wait for one another and `GPAlign` and `WhittleEstimator` never
+  returned, using no CPU. Their compiled functions now use a setting that
+  avoids it, at no measurable cost.
 - **Whittle peak delays no longer lean early for latents that vary fast or
   slowly.** The likelihood compared tapered data with an untapered latent
   coefficient. In simulation (12 people, 294 s) the peak delay was 0.10 s

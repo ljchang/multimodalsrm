@@ -59,7 +59,7 @@ from math import lcm
 
 import numpy as np
 
-from ._backend import runtime, temporal_values
+from ._backend import compiled, runtime, temporal_values
 
 NOISE = ("white", "diag_ou", "lowrank_ou")
 TAU2_PRIOR = (np.log(0.1), 3.0)
@@ -420,7 +420,7 @@ class CoherentWhittle:
             self.slices[name] = slice(at, at + size)
             at += size
         self.n_extra = at
-        self.value_gradient = jax.jit(jax.value_and_grad(self.objective))
+        self.value_gradient = compiled(jax.value_and_grad(self.objective))
         self._hessian = None
         self._influence = None
         self._pinned = {}
@@ -1274,7 +1274,7 @@ class CoherentWhittle:
                 x = self.problem.from_unconstrained(u[: self.n])[0].at[index].set(values)
                 return self.objective_physical(jnp.concatenate([x, u[self.n :]]), data)
 
-            self._pinned[key] = jax.jit(jax.value_and_grad(objective))
+            self._pinned[key] = compiled(jax.value_and_grad(objective))
         return self._pinned[key]
 
     def pinned_batch_value_gradient(self, indices):
@@ -1289,7 +1289,7 @@ class CoherentWhittle:
                 return self.objective_physical(jnp.concatenate([x, u[self.n :]]), data)
 
             batched = jax.vmap(jax.value_and_grad(objective), in_axes=(0, 0, None))
-            self._pinned[key] = jax.jit(batched)
+            self._pinned[key] = compiled(batched)
         return self._pinned[key]
 
     def _weighted_nll(self, x, data, weights):
@@ -1313,7 +1313,7 @@ class CoherentWhittle:
 
                 return jax.vmap(along, in_axes=1, out_axes=1)(directions)
 
-            self._influence = jax.jit(influence)
+            self._influence = compiled(influence)
         return np.asarray(self._influence(v, data, columns))
 
     def hessian(self, v, data):
@@ -1333,7 +1333,7 @@ class CoherentWhittle:
 
                 return jax.vmap(along)(directions)
 
-            self._hessian = jax.jit(columns)
+            self._hessian = compiled(columns)
         v = jnp.asarray(v)
         n = len(v)
         size = min(n, HESSIAN_CHUNK)
