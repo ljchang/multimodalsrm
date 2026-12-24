@@ -93,6 +93,9 @@ def command(selected, report: str) -> list[str]:
         "-q",
         "--import-mode=importlib",
         "--durations=10",
+        # Print every thread's stack if one test runs this long (seconds).
+        "-o",
+        "faulthandler_timeout=600",
         f"--junitxml={report}",
         *map(str, selected),
     ]
