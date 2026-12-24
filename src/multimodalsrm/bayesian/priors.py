@@ -84,6 +84,10 @@ class Prior:
         # NumPyro 0.19's two-sided normalizer subtracts log CDFs even in the
         # right tail, where both CDFs round to one. Reflect that interval into
         # the left tail before constructing the distribution.
+        # JAX's logarithm can round a value on a bound just past NumPy's bound,
+        # where the density is zero. Admit a few units of rounding.
+        slack = 8 * np.finfo(float).eps
+        lo, hi = lo - slack * max(1.0, abs(lo)), hi + slack * max(1.0, abs(hi))
         reflected = lo >= self.loc
         loc = -self.loc if reflected else self.loc
         if reflected:

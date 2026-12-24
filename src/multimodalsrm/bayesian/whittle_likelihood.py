@@ -315,6 +315,15 @@ class Run:
 SPECTRA = ("single", "two_lengths", "by_part")
 
 
+def _squared(z):
+    """|z|^2 of a complex NumPy or JAX array.
+
+    JAX's second derivative of ``abs(z) ** 2`` at z = 0 is NaN, and before
+    jaxlib 0.12 was silently zero.
+    """
+    return z.real**2 + z.imag**2
+
+
 class CoherentWhittle:
     """Negative log posterior density of a ``BayesianProblem`` in the frequency domain.
 
@@ -664,7 +673,7 @@ class CoherentWhittle:
         noise, spectrum = self._block_noise(st, block, groups, extras, white)
         noise = xp.asarray(noise)
         w, r = loadings[index], residual[index][:, :, : noise.shape[1]]
-        power = xp.sum(xp.abs(r) ** 2, axis=1)
+        power = xp.sum(_squared(r), axis=1)
         gram = xp.einsum("pfk,pfl->pkl", w, w)
         projected = xp.einsum("pfk,pfj->pjk", w, r)
         gram = gram[:, None]
@@ -877,11 +886,11 @@ class CoherentWhittle:
         d_fast, u_fast = D[:, rows, idx], U[:, rows, idx]
         ds, us = D[:, sets, j], U[:, sets, j, None]
         # Each person's own drive: diagonal plus one slow row.
-        d = d_fast * jnp.abs(a_o) ** 2
+        d = d_fast * _squared(a_o)
         b = u_fast * jnp.conj(a_o) + us * jnp.conj(h_o)
         t = 1 / (1 + q * d)
         v = t * jnp.conj(h_o)
-        sigma = (t * jnp.abs(h_o) ** 2).sum(-1)
+        sigma = (t * _squared(h_o)).sum(-1)
         ratio = q * ds * sigma
         r = ds / (1 + ratio)
         z = t * b - q * r[..., None] * v * (v.conj() * b).sum(-1, keepdims=True)
@@ -892,7 +901,7 @@ class CoherentWhittle:
         c = d_fast * jnp.conj(a_s) * a_o
         u = c * v
         g = u + (ds * sigma)[..., None] * eta
-        diag = jnp.einsum("p,psq->sq", w, d_fast * jnp.abs(a_s) ** 2 - q * jnp.abs(c) ** 2 * t)
+        diag = jnp.einsum("p,psq->sq", w, d_fast * _squared(a_s) - q * _squared(c) * t)
         outer = jnp.einsum("p,ps->s", w, ds * (1 - ratio))
         mixed = jnp.einsum("p,ps,psq->sq", w, ds, u)
         common = (
@@ -915,7 +924,7 @@ class CoherentWhittle:
     def _cost(factor, z, scale):
         _, jnp, _, _ = runtime()
         diag = jnp.real(jnp.diagonal(factor, axis1=-2, axis2=-1))
-        return 2 * jnp.log(diag).sum(-1) - scale * jnp.sum(jnp.abs(z) ** 2, axis=(-2, -1))
+        return 2 * jnp.log(diag).sum(-1) - scale * jnp.sum(_squared(z), axis=(-2, -1))
 
     def _common_terms(self, precision, rhs, q):
         _, jnp, _, _ = runtime()
@@ -938,7 +947,7 @@ class CoherentWhittle:
         j = slow.argmax(1)
         h = gain[np.arange(st.S), j] * slow.any(1)[:, None]
         if self.K == 2:
-            df = D[:, rows, idx] * jnp.abs(a)[..., None, None] ** 2
+            df = D[:, rows, idx] * _squared(a)[..., None, None]
             ds = D[:, np.arange(st.S), j]
             b = (
                 U[:, rows, idx] * a.conj()[..., None]
@@ -955,7 +964,7 @@ class CoherentWhittle:
                 return adj / det[..., None, None], jnp.log(det)
 
             T, ld = inverse(jnp.eye(2) + q * df)
-            S = jnp.einsum("sq,psqij->psij", jnp.abs(h) ** 2, T)
+            S = jnp.einsum("sq,psqij->psij", _squared(h), T)
             correction, update = inverse(jnp.eye(2) + q * (S @ ds))
             M = ds @ correction
             v = h.conj()[..., None, None] * T
@@ -978,12 +987,12 @@ class CoherentWhittle:
                 )
             return terms
         D, U = D[..., 0, 0], U[..., 0]
-        d = D[:, rows, idx] * jnp.abs(a) ** 2
+        d = D[:, rows, idx] * _squared(a)
         b = U[:, rows, idx] * jnp.conj(a) + U[:, np.arange(st.S), j, None] * jnp.conj(h)
         slow_precision = D[:, np.arange(st.S), j]
         t = 1 / (1 + q * d)
         v = t * jnp.conj(h)
-        ratio = q * slow_precision * (t * jnp.abs(h) ** 2).sum(-1)
+        ratio = q * slow_precision * (t * _squared(h)).sum(-1)
         r = slow_precision / (1 + ratio)
         z = t * b - q * r[..., None] * v * (v.conj() * b).sum(-1, keepdims=True)
         ld = jnp.log1p(q * d).sum(-1) + jnp.log1p(ratio)
@@ -1249,7 +1258,7 @@ class CoherentWhittle:
         factor = jnp.linalg.cholesky(system)
         z = jax.scipy.linalg.solve_triangular(factor, b[:, :, None], lower=True)[:, :, 0]
         logdet = 2 * jnp.sum(jnp.log(jnp.real(jnp.diagonal(factor, axis1=1, axis2=2))), axis=1)
-        return logdet, -jnp.sum(jnp.abs(z) ** 2, axis=1)
+        return logdet, -jnp.sum(_squared(z), axis=1)
 
     def nll_physical(self, x, e, data):
         return sum(self._run_nll(x, e, run, data[run]) for run in self.struct)

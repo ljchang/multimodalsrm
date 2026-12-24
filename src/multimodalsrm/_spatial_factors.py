@@ -611,7 +611,8 @@ class SpatialWhittle(CoherentWhittle):
             y = data["J"][index] - offset[idx, None] * data["window"][index]
             projected = jnp.einsum("pfr,pfj->prj", v, y[:, :, : st.nf[j]])
             change = (
-                jnp.log1p(ratio) - ratio / (1 + ratio) * abs(projected) ** 2 / noise[:, None, :]
+                jnp.log1p(ratio)
+                - ratio / (1 + ratio) * (projected.real**2 + projected.imag**2) / noise[:, None, :]
             )
             cost = change.sum(1) @ st.element_weight[block]
             total += cost.sum() if weights is None else cost @ weights[groups]

@@ -398,7 +398,7 @@ NumPyro distribution; also defines the MAP log density.
 
 ## BayesianPriors
 
-`from multimodalsrm.bayesian import BayesianPriors` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/priors.py#L111)
+`from multimodalsrm.bayesian import BayesianPriors` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/priors.py#L115)
 
 ```python
 BayesianPriors(noise, loading_sd=1.0, offset_sd=1.0, filters=dict())
@@ -517,7 +517,7 @@ against the shape parameters; the peak is far better determined.
 Identity is an impulse at zero.
 ## hrf_priors
 
-`from multimodalsrm.bayesian import hrf_priors` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/priors.py#L158)
+`from multimodalsrm.bayesian import hrf_priors` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/priors.py#L162)
 
 ```python
 hrf_priors(responses)
@@ -530,7 +530,7 @@ normal (0, 1 s). Scale and ratio are lognormal with medians 1 and 1/6
 and log standard deviations 0.2 and 0.5. Response bounds truncate them.
 ## response_priors
 
-`from multimodalsrm.bayesian import response_priors` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/priors.py#L179)
+`from multimodalsrm.bayesian import response_priors` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/priors.py#L183)
 
 ```python
 response_priors(responses)
@@ -544,7 +544,7 @@ deviation of a quarter of its bounds, on a log scale for positive
 parameters. Response bounds truncate them.
 ## lag_priors
 
-`from multimodalsrm.bayesian import lag_priors` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/priors.py#L140)
+`from multimodalsrm.bayesian import lag_priors` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/priors.py#L144)
 
 ```python
 lag_priors(responses, *, sd=1.0)

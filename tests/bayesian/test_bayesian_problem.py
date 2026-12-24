@@ -180,6 +180,20 @@ def test_prior_draws_support_and_normalization():
     assert_allclose(uniform.distribution().log_prob(0.3), -np.log(5.0))
 
 
+def test_prior_density_at_its_bounds_is_the_limit_from_inside():
+    b = api()
+    rng = np.random.default_rng(0)
+    for _ in range(100):
+        lo, hi = np.sort(rng.uniform(0.01, 50, 2))
+        lognormal = b.Prior.lognormal(np.log(np.sqrt(lo * hi)), 0.7).bounded(lo, hi)
+        normal = b.Prior.normal((lo + hi) / 2, hi).bounded(lo, hi)
+        for prior in (lognormal, normal):
+            density = prior.distribution().log_prob
+            inside = density(np.array([lo * (1 + 1e-12), hi * (1 - 1e-12)]))
+            assert_allclose(density(np.array([lo, hi])), inside, rtol=1e-6, atol=1e-6)
+            assert np.all(np.isneginf(density(np.array([lo * 0.999, hi * 1.001]))))
+
+
 def test_filter_priors_remain_required_and_sign_anchor_can_be_filtered():
     p, adapter, _ = problem_fixture(True)
     b = api()

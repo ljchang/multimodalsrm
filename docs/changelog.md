@@ -38,6 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A learned response needs no priors.** `GPAlign` raised unless the
   response was haemodynamic. Each learned parameter now gets a weak prior
   centred on the response given (`response_priors`).
+- **The `bayesian` extra now needs JAX 0.12.2** (0.11.2 before), and
+  `bayesian-cuda` its matching CUDA build. Estimates agree: in six `GPAlign`
+  fits delays moved by less than 0.001 s.
 - **`spectrum=` is deprecated** in favour of `length_scale`.
   `spectrum="single"` keeps its meaning. `spectrum="two_matern"` now fits the
   default, whose range is wider.
@@ -60,8 +63,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Fits no longer hang on machines with few cores.** With two or three
   cores, or four and several scans at once, XLA's Fourier transforms could
   all wait for one another and `GPAlign` and `WhittleEstimator` never
-  returned, using no CPU. Their compiled functions now use a setting that
-  avoids it, at no measurable cost.
+  returned, using no CPU. JAX 0.12 does not show it, and the compiled
+  functions also use a setting that avoids it, at no measurable cost.
 - **Whittle peak delays no longer lean early for latents that vary fast or
   slowly.** The likelihood compared tapered data with an untapered latent
   coefficient. In simulation (12 people, 294 s) the peak delay was 0.10 s

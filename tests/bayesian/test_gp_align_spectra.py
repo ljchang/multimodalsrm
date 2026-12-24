@@ -401,3 +401,16 @@ for _ in range(20):
         os.environ, NPROC=cores, PJRT_NPROC=cores, JAX_ENABLE_X64="true", JAX_PLATFORMS="cpu"
     )
     subprocess.run([sys.executable, str(script)], env=env, check=True, timeout=240)
+
+
+def test_squared_modulus_has_a_second_derivative_at_zero():
+    """JAX's own abs(z) ** 2 gives NaN there, or silently zero before jaxlib 0.12."""
+    import jax
+
+    from multimodalsrm.bayesian.whittle_likelihood import _squared
+
+    def total(x):
+        return _squared(x * (1 + 2j)).sum()
+
+    hessian = jax.jacfwd(jax.grad(total))(jnp.array([0.0, 1.0]))
+    np.testing.assert_allclose(hessian, np.diag([10.0, 10.0]))
