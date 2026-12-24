@@ -398,6 +398,32 @@ class Response:
         )
 
     @classmethod
+    def pupil(cls, *, bounds=None):
+        """Pupil dilation: a gamma response whose shape and scale are learned.
+
+        It starts at the canonical response of Hoeks and Levelt (1993), whose
+        exponent n = 10.1 and peak at 0.93 s are a gamma shape of 11.1 and a
+        scale of 0.092 s. Both varied between their observers. Provisional
+        bounds are [2, 40] and [0.02, 1] s. The onset is fixed at zero.
+        """
+        limits = {"shape": (2.0, 40.0), "scale": (0.02, 1.0)}
+        return cls(
+            Gamma(11.1, 0.93 / 10.1), fixed={"lag": 0.0}, bounds={**limits, **(bounds or {})}
+        )
+
+    @classmethod
+    def eda(cls, *, bounds=None):
+        """Skin conductance: a Bateman response whose onset and decay are learned.
+
+        It starts at the time constants of Benedek and Kaernbach (2010), 0.75 s
+        (fixed) and 2 s, after an onset of 1.5 s. Provisional bounds are
+        [1, 10] s for decay and [-1, 5] s for lag.
+        """
+        limits = {"decay": (1.0, 10.0), "lag": (-1.0, 5.0)}
+        kernel = BatemanSCR(rise=0.75, decay=2.0, lag=1.5)
+        return cls(kernel, fixed={"rise": 0.75}, bounds={**limits, **(bounds or {})})
+
+    @classmethod
     def lag_only(
         cls,
         kernel,

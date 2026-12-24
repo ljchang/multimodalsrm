@@ -85,6 +85,31 @@ Provisional bounds in seconds are [0.4, 2.5] for peak_scale and
 Supply individual overrides in `bounds`. For R-MSRM, `r_prior=True`
 adds the penalty matching the physical density of `hrf_priors`.
 
+### Response.pupil
+
+```python
+Response.pupil(*, bounds=None)
+```
+
+Pupil dilation: a gamma response whose shape and scale are learned.
+
+It starts at the canonical response of Hoeks and Levelt (1993), whose
+exponent n = 10.1 and peak at 0.93 s are a gamma shape of 11.1 and a
+scale of 0.092 s. Both varied between their observers. Provisional
+bounds are [2, 40] and [0.02, 1] s. The onset is fixed at zero.
+
+### Response.eda
+
+```python
+Response.eda(*, bounds=None)
+```
+
+Skin conductance: a Bateman response whose onset and decay are learned.
+
+It starts at the time constants of Benedek and Kaernbach (2010), 0.75 s
+(fixed) and 2 s, after an onset of 1.5 s. Provisional bounds are
+[1, 10] s for decay and [-1, 5] s for lag.
+
 ### Response.lag_only
 
 ```python
@@ -373,7 +398,7 @@ NumPyro distribution; also defines the MAP log density.
 
 ## BayesianPriors
 
-`from multimodalsrm.bayesian import BayesianPriors` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/priors.py#L111)
+`from multimodalsrm.bayesian import BayesianPriors` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/priors.py#L115)
 
 ```python
 BayesianPriors(noise, loading_sd=1.0, offset_sd=1.0, filters=dict())
@@ -492,7 +517,7 @@ against the shape parameters; the peak is far better determined.
 Identity is an impulse at zero.
 ## hrf_priors
 
-`from multimodalsrm.bayesian import hrf_priors` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/priors.py#L158)
+`from multimodalsrm.bayesian import hrf_priors` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/priors.py#L162)
 
 ```python
 hrf_priors(responses)
@@ -503,9 +528,23 @@ Provisional filter priors for free DilatedDoubleGamma parameters.
 Return the modality mapping for `BayesianPriors(filters=...)`. Lag is
 normal (0, 1 s). Scale and ratio are lognormal with medians 1 and 1/6
 and log standard deviations 0.2 and 0.5. Response bounds truncate them.
+## response_priors
+
+`from multimodalsrm.bayesian import response_priors` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/priors.py#L183)
+
+```python
+response_priors(responses)
+```
+
+Weak filter priors centred on each response, for any response family.
+
+`hrf_priors` for a dilated double gamma. Otherwise each learned
+parameter has its median at the response's own value and a standard
+deviation of a quarter of its bounds, on a log scale for positive
+parameters. Response bounds truncate them.
 ## lag_priors
 
-`from multimodalsrm.bayesian import lag_priors` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/priors.py#L140)
+`from multimodalsrm.bayesian import lag_priors` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/priors.py#L144)
 
 ```python
 lag_priors(responses, *, sd=1.0)

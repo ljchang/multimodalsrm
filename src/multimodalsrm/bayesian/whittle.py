@@ -61,7 +61,8 @@ from ..coupling import (
 from ..data import TimeSeries, normalize_data
 from ..kernels import Gaussian, Identity
 from ..lags import peak_delay
-from ._backend import runtime
+from ._backend import compiled, runtime
+from .gp_hyperparameters import LENGTH_SCALE
 from .whittle_likelihood import NOISE, CoherentWhittle
 
 TAPER = 0.2
@@ -158,10 +159,10 @@ def _worker_estimator(token, spec, kind=None):
     return _WORKER[token]
 
 
-def _scan_task(token, spec, kind, tapered, d, start, index, value, maxiter):
+def _scan_task(token, spec, kind, which, d, start, index, value, maxiter):
     """One pinned scan fit, in a worker process."""
     estimator = _worker_estimator(token, spec, kind)
-    lik = estimator.likelihood if tapered else estimator._untapered()
+    lik = estimator._scan_likelihoods()[which]()
     pin = ([index], [value])
     return _plain(estimator._solve(lik, _device(d), np.asarray(start), pin=pin, maxiter=maxiter))
 
@@ -523,6 +524,7 @@ class _WhittleFit:
         response_quadrature_order,
         latent,
         spectrum="single",
+        ranges=None,
     ):
         self._spec = dict(
             n_factors=n_factors,
@@ -533,8 +535,14 @@ class _WhittleFit:
         )
         self.problem = p = self._problem(data)
         self.noise = noise
-        self.likelihood = CoherentWhittle(p, noise, taper=TAPER, latent=latent, spectrum=spectrum)
-        self._gradient = None
+        self.likelihood = CoherentWhittle(
+            p,
+            noise,
+            taper=TAPER,
+            latent=latent,
+            spectrum=spectrum,
+            ranges=ranges,
+        )
         self.free = {
             (m, q): p.indices["filter", m, q]
             for m, r in p.responses.items()
@@ -547,8 +555,6 @@ class _WhittleFit:
         if reference is not None and reference not in p.modalities:
             raise ValueError("reference must name a modality")
         self.reference = reference or (fixed[0] if fixed else p.modalities[0])
-        # The Gamma tail quantile has no second derivative in JAX.
-        self._finite_differences = any("shape" in q for _, q in self.free)
 
     def _problem(self, data):
         """The package's own problem (parameter vector, priors, transforms) for ``data``."""
@@ -622,7 +628,7 @@ class _WhittleFit:
             elif workers > 1 and self._scan_in_processes(lik, start):
                 # Large fits: each optimizer in its own process, so that they
                 # do not take turns on the interpreter lock.
-                shared = (self._token, self._init, type(self), lik is self.likelihood, _host(d))
+                shared = (self._token, self._init, type(self), self._scanned(lik), _host(d))
                 tasks = [
                     (*shared, np.asarray(start), int(index), float(value), SCAN_MAXITER)
                     for value in grid
@@ -650,13 +656,22 @@ class _WhittleFit:
         best = self._orient(lik, d, x0, best, runs)
         return best, profiles, runs
 
+    def _scan_likelihoods(self):
+        """How a worker process finds each likelihood that a scan can use."""
+        return dict(fit=lambda: self.likelihood, test=lambda: self._untapered())
+
+    def _scanned(self, lik):
+        """The name of a likelihood in _scan_likelihoods, or None."""
+        if lik is self.likelihood:
+            return "fit"
+        return "test" if lik is getattr(self, "_test_likelihood", None) else None
+
     def _scan_in_processes(self, lik, start):
         """Whether the pinned scan fits are large and plain enough for worker processes."""
-        known = lik is self.likelihood or lik is getattr(self, "_test_likelihood", None)
         return (
             len(start) >= SCAN_PROCESSES
             and type(lik) is CoherentWhittle
-            and known
+            and self._scanned(lik) is not None
             and not _accelerated()
         )
 
@@ -712,7 +727,9 @@ class _WhittleFit:
                 for link in links.values():
                     link.close()
 
-        with Listener(authkey=authkey) as listener:
+        # Every worker can connect at the same moment, and a connection beyond
+        # the backlog (one by default) can be refused. One more wakes the server.
+        with Listener(authkey=authkey, backlog=len(grid) + 1) as listener:
             server = threading.Thread(target=serve, args=(listener,), daemon=True)
             server.start()
             tasks = [
@@ -847,19 +864,7 @@ class _WhittleFit:
 
     def _hessian(self, v, d):
         lik = self.likelihood
-        if not self._finite_differences:
-            return lik.hessian(v, d), "autodiff"
-        jax, jnp, _, _ = runtime()
-        if self._gradient is None:
-            self._gradient = jax.jit(jax.grad(lik.objective_physical))
-        v = jnp.asarray(v)
-        H = np.zeros((len(v), len(v)))
-        for i in range(len(v)):
-            h = 1e-5 * max(1.0, abs(float(v[i])))
-            upper = np.asarray(self._gradient(v.at[i].add(h), d))
-            lower = np.asarray(self._gradient(v.at[i].add(-h), d))
-            H[:, i] = (upper - lower) / (2 * h)
-        return H, "central differences"
+        return lik.hessian(v, d), "autodiff"
 
     def _loading_groups(self):
         return [slice(None)]
@@ -887,6 +892,11 @@ class _WhittleFit:
         """Inverse-Hessian or participant covariance of the free response parameters."""
         H, method = self._hessian(v, d)
         H = (H + H.T) / 2
+        held = self._held(v)
+        if len(held):
+            scale = np.trace(H) / len(H)
+            H[held], H[:, held] = 0.0, 0.0
+            H[held, held] = scale
         Q = self._rotations(v)
         if Q is not None:
             H = H + (np.trace(H) / len(H)) * (Q @ Q.T)
@@ -909,6 +919,19 @@ class _WhittleFit:
         centered = influence - influence.mean(axis=0)
         n = len(centered)
         return n / (n - 1) * (centered.T @ centered), info
+
+    def _held(self, v):
+        """Position of a learned length that ended at its range's edge.
+
+        The objective still falls towards the edge there, so its curvature
+        says nothing about the length. The other intervals hold it fixed.
+        """
+        names = self.problem.names
+        if LENGTH_SCALE not in names:
+            return []
+        i = names.index(LENGTH_SCALE)
+        lo, hi = self.problem.bounds[i]
+        return [i] if min(v[i] - lo, hi - v[i]) < BOUND_TOLERANCE * (hi - lo) else []
 
     def _kernel(self, m, x):
         r = self.problem.responses[m]
@@ -964,8 +987,16 @@ class _WhittleFit:
                 if i in response:
                     modalities.add(response[i][0])
                     hits.append(f"{response[i][0]}.{response[i][1]}={x[i]:.4g}")
+                elif self.problem.names[i] == LENGTH_SCALE:
+                    hits.append(f"spectrum length[latent]={x[i]:.3g}")
                 else:
                     hits.append(f"{self.problem.names[i]}={x[i]:.4g}")
+        ranges = self.likelihood.length_ranges()
+        if ranges is not None:
+            labels = self.likelihood.spectrum_parts
+            for label, length, (lo, hi) in zip(labels, extras["lengths"], ranges):
+                if min(length / lo, hi / length) < 1.02:
+                    hits.append(f"spectrum length[{label}]={length:.3g}")
         for name, label in (("ell", "noise"), ("private_ell", "private")):
             if name not in extras:
                 continue
@@ -1672,7 +1703,7 @@ class WhittleEstimator(_WhittleFit):
                 "estimator's fit"
             )
         n = self.likelihood.n
-        value_gradient = jax.jit(
+        value_gradient = compiled(
             jax.value_and_grad(lambda u: problem.objective(problem.from_unconstrained(u)[0]))
         )
         start = problem.to_unconstrained(_interior(problem, result.x[:n]))

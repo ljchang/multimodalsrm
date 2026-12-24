@@ -6,7 +6,7 @@ import numpy as np
 from scipy.interpolate import CubicSpline
 from scipy.special import ndtr, softmax
 
-from .bayesian._backend import runtime
+from .bayesian._backend import compiled, runtime
 from .kernels import DilatedDoubleGamma, Gaussian
 
 _LAG_SD = np.array([0, 0.125, 0.25, 0.375, 0.5, 0.7, 1, 1.4])
@@ -115,7 +115,7 @@ class ResponsePool:
 
             return jax.lax.map(point, grid, batch_size=4)
 
-        self.surface = jax.jit(surface)
+        self.surface = compiled(surface)
 
         self.coarse = []
         self.fine = []

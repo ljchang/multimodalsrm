@@ -178,6 +178,58 @@ def test_expected_periodogram_is_the_transformed_time_domain_covariance():
     assert worst < 1e-10 * np.abs(modelled).max()
 
 
+def test_coherent_projection_uses_the_blocks_taper_for_a_slow_latent():
+    """The projection reproduces the exact fast power and fast-slow phase at each frequency.
+
+    With an untapered latent reference the latent's low-frequency power leaked into
+    neighbouring bins that the tapered blocks do not see. For a latent that is slow
+    relative to the record the rank-one moments then lost up to a fifth of the fast
+    power and gained 0.04 rad of cross-modal phase, and a fitted response absorbed
+    both as an earlier delay.
+    """
+    design = dict(
+        fast=modality(Identity(), 1, 0.4, dt=0.3),
+        slow=modality(Gamma(4.0, 1.0, 0.0), 1, 0.4, free=GAMMA, dt=2.1),
+    )
+    data = simulate(design, 3, participants=2, duration=252.0, factors=1)
+    config = spec(design, 1)
+    config["length_scale"] = 10.0
+    problem = WhittleEstimator(noise="white", **config)._compile(data).problem
+    likelihood = CoherentWhittle(problem, "white")
+    st = likelihood.struct["run"]
+    x = jnp.asarray(problem.initial)
+
+    def errors():
+        projected = np.asarray(likelihood._set_moments(st, x))
+        exact = np.asarray(likelihood.expected_periodogram(st, x))
+        slow = int(np.argmax(st.R[st.block_modality]))
+        power, phase = [], []
+        for s in range(st.S):
+            lower = np.flatnonzero(st.set_present[s] & (st.set_blk[s] == slow))
+            upper = np.flatnonzero(st.set_present[s] & (st.set_blk[s] != slow))
+            if not (len(lower) and len(upper)):
+                continue
+            e = int(lower[0])
+            f = int(upper[np.argmin(np.abs(st.set_idx[s, upper] - st.set_idx[s, e]))])
+            fast = st.set_blk[s, f]
+            power.append(projected[s, f, f].real / exact[st.set_k[s, f, f], fast, fast].real - 1)
+            phase.append(np.angle(projected[s, f, e] / exact[st.set_k[s, f, e], fast, slow]))
+        return np.abs(power).max(), np.abs(phase).max()
+
+    assert st.refinement == 1 and likelihood.taper == 0.2
+    power, phase = errors()
+    assert power < 1e-9 and phase < 1e-6
+    # The rectangular reference that this replaced.
+    flat = np.fft.fft(np.ones(st.N), n=2 * st.N)
+    samples = st.n[st.block_modality].astype(float)
+    st.r_latent = np.real(np.fft.ifft(st._transformed * np.conj(flat)[None, :], axis=1)) / np.sqrt(
+        samples[:, None] * st.N
+    )
+    st.r_latent_own = np.real(np.fft.ifft(flat * np.conj(flat))) / st.N
+    power, phase = errors()
+    assert power > 0.15 and phase > 0.02
+
+
 def moments(data, design, x=None, *, coherent=True, taper=0.0, width=None):
     problem = WhittleEstimator(noise="white", **spec(design))._compile(data).problem
     x = np.array(problem.initial)
@@ -464,6 +516,47 @@ def test_one_feature_modality_with_two_factors():
     assert abs(delay.value - truth) < 4 * delay.se
 
 
+def test_gamma_tail_derivatives_match_finite_differences():
+    import jax
+    from scipy.stats import gamma
+
+    from multimodalsrm.bayesian.response_quadrature import gamma_tail
+
+    tail = gamma_tail()
+    for shape in (1.1, 2.0, 5.0, 11.1, 40.0):
+        h = 1e-3 * shape
+        q = [gamma.isf(1e-8, shape + i * h) for i in (-2, -1, 0, 1, 2)]
+        first = (q[0] - 8 * q[1] + 8 * q[3] - q[4]) / (12 * h)
+        second = (-q[0] + 16 * q[1] - 30 * q[2] + 16 * q[3] - q[4]) / (12 * h**2)
+        assert float(tail(shape)) == pytest.approx(q[2], rel=1e-9)
+        assert float(jax.grad(tail)(shape)) == pytest.approx(first, rel=1e-6)
+        assert float(jax.grad(jax.grad(tail))(shape)) == pytest.approx(second, rel=1e-2)
+
+
+def test_gamma_tail_runs_without_a_loop():
+    """A loop here ran at every evaluation, 0.3 s each on a graphics card."""
+    import jax
+    from scipy.stats import gamma
+
+    from multimodalsrm.bayesian.response_quadrature import gamma_tail
+
+    shapes = np.r_[np.linspace(1.0, 3.0, 9), 5.0, 11.1, 40.0, 300.0, 2000.0]
+    actual = [float(gamma_tail()(a)) for a in shapes]
+    np.testing.assert_allclose(actual, gamma.isf(1e-8, shapes), rtol=1e-12)
+    design = dict(
+        fast=modality(Identity(), 2, 0.30),
+        slow=modality(Gamma(4.0, 1.0, 0.0), 2, 0.40, free=GAMMA, dt=2.0),
+    )
+    data = simulate(design, 1, participants=2, duration=40.0)
+    lik = WhittleEstimator(noise="white", **spec(design))._compile(data).likelihood
+    program = str(
+        jax.make_jaxpr(lambda x: [lik.rq.nodes(x, m) for m in range(lik.M)])(
+            jnp.asarray(lik.problem.initial)
+        )
+    )
+    assert "while" not in program and "scan" not in program
+
+
 def test_mixed_rate_gamma_with_coloured_noise_model_and_bootstrap():
     design = dict(
         fast=modality(Identity(), 5, 0.30),
@@ -471,7 +564,7 @@ def test_mixed_rate_gamma_with_coloured_noise_model_and_bootstrap():
     )
     data = simulate(design, 15, participants=4, duration=240.0)
     result = whittle_estimate(data, noise="diag_ou", bootstrap=3, **spec(design))
-    assert result.hessian["method"] == "central differences" and result.hessian["negative"] == 0
+    assert result.hessian["method"] == "autodiff" and result.hessian["negative"] == 0
     delay = result.peak_delay["bold"]
     assert abs(delay.value - 4.4) < 4 * delay.se
     assert set(result.noise["bold"]) == {"white_variance", "ou_variance", "ou_length_scale"}
@@ -546,11 +639,11 @@ def test_covariance_uses_eigen_cutoff_and_counts(
     H = np.eye(len(result.x))
     first, second = estimator.free.values()
     H[first, first], H[second, second] = smallest, 0.5
-    monkeypatch.setattr(estimator, "_hessian", lambda v, d: (H, "central differences"))
+    monkeypatch.setattr(estimator, "_hessian", lambda v, d: (H, "autodiff"))
     monkeypatch.setattr(estimator, "_rotations", lambda v: None)
     monkeypatch.setattr(whittle, "cho_solve", lambda *a, **kw: pytest.fail("expected eigen path"))
     cov, info = estimator._covariance(result.x, None)
-    assert info == dict(method="central differences", dropped=dropped, negative=negative)
+    assert info == dict(method="autodiff", dropped=dropped, negative=negative)
     expected = np.diag([0.0 if dropped else 1 / smallest, 2.0])
     np.testing.assert_allclose(cov, expected)
     np.testing.assert_allclose(np.sqrt(cov.diagonal()), np.sqrt(expected.diagonal()))

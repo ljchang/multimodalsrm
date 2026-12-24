@@ -119,7 +119,15 @@ def alignment_report(fit, lik, runs, bands):
         moments = {run: runs[run][1][idx] for run, idx in frequencies.items()}
         pooled = sum(lik.struct[key].dt0 * a.sum(0) for key, a in moments.items())
         shared, private = pooled
-        matrix = shared - (1 - fit.idiosyncratic_fraction) * (shared + private)
+        # Shared power beyond the prior's share, which can vary over frequency.
+        matrix = sum(
+            lik.struct[key].dt0
+            * (
+                a[:, 0]
+                - lik.prior_shared_share(fit.x, key)[frequencies[key], None, None] * a.sum(1)
+            ).sum(0)
+            for key, a in moments.items()
+        )
         if fit.latent == "shared":
             matrix = fit.loadings.T @ fit.loadings
         rotation = np.linalg.eigh(matrix)[1][:, ::-1]

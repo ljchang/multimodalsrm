@@ -86,7 +86,9 @@ def test_compact_grouped_high_snr_zero_loadings_and_projection(zero_loading):
             x[i] *= 0.001
     actual, expected = grouped.value_gradient(x), dense.value_gradient(x)
     assert_allclose(actual[0], expected[0], rtol=1e-8, atol=1e-7)
-    assert_allclose(actual[1], expected[1], rtol=2e-6, atol=1e-5)
+    # At this signal-to-noise ratio changing x by one unit of rounding moves
+    # the grouped gradient by up to 6e-6 of its value.
+    assert_allclose(actual[1], expected[1], rtol=2e-5, atol=1e-5)
     for key in (None, ("b", "signal", 0)):
         kw = dict(key=key, include_noise=key is not None)
         actual = project(grouped, x[None], "train", np.array([6.0, 9.0, 13.0]), **kw)

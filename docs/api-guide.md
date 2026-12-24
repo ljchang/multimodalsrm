@@ -455,12 +455,19 @@ interval = timing.interval(0.95)
 report = fit.report(bands={"slow": (0, 0.05), "faster": (0.05, 0.15)})
 ```
 
-`"identity"` is a fixed response with no delay and `"hrf"` is
-`Response.hrf()`. Pass `Response` objects for anything else. Without
-`priors`, the noise variance gets a lognormal(0, 1) prior and a free
-haemodynamic response gets `hrf_priors`. Any other free response needs
-explicit priors. The reference is the first fixed modality unless you
-name one. `fit.screen` holds the outcome of the cross-modal screen when
+Name each modality's response, for two or more modalities:
+
+| Response | What it is | Learned |
+| --- | --- | --- |
+| `"identity"` | Follows the latent with no delay, for example EEG | nothing |
+| `"hrf"` | Haemodynamic response (`Response.hrf()`) | onset and time scale |
+| `"pupil"` | Pupil dilation (`Response.pupil()`), starting from Hoeks and Levelt (1993): a gamma shape peaking at 0.93 s | shape and scale |
+| `"eda"` | Skin conductance (`Response.eda()`), starting from the time constants of Benedek and Kaernbach (2010), 0.75 and 2 s, with an onset of 1.5 s | onset and decay |
+
+Pass a `Response` for anything else. Without `priors`, the noise variance
+gets a lognormal(0, 1) prior and each learned response parameter gets a
+weak prior centred on the response you gave (`response_priors`). The
+reference is the first fixed modality unless you name one. `fit.screen` holds the outcome of the cross-modal screen when
 maps are coupled, and `fit.infer_latent()` separates the shared and
 idiosyncratic parts of the time courses.
 
@@ -480,13 +487,13 @@ assumes the least.
 | --- | --- |
 | `"idiosyncratic"` (default) | Independent time courses for each participant, common to that person's modalities. |
 | `"shared"` | One set of time courses synchronized across participants. |
-| `"partial"` | A sum of shared and idiosyncratic time courses with the same loadings, spectrum and filters. |
+| `"partial"` | A sum of shared and idiosyncratic time courses with the same loadings and filters. Each part has its own time scale. |
 
 | `cross_modal_coupling` | How the spatial maps tie the modalities together |
 | --- | --- |
 | `"none"` (default) | Every map is fitted freely. |
 | `"within_subject"` | Within each person, keep pairs of directions (one per modality) that move together more than chance. Features need not match across people. |
-| `"across_subject"` | Keep directions whose cross-modal map repeats across people. Needs the same features in everyone, in both modalities, and eight or more people. |
+| `"across_subject"` | Keep directions whose cross-modal map repeats across people. Needs the same features in everyone, in every modality, and eight or more people. |
 
 | `response_delay` | The response of each estimated modality |
 | --- | --- |
@@ -528,10 +535,10 @@ Even a lower objective can favor the wrong timing when one view has
 strong internal structure or many weak features.
 
 **Shared time and shared space.** With time-locked recordings and
-matching features in both views, `latent="shared"` can be combined
+matching features in every modality, `latent="shared"` can be combined
 with `cross_modal_coupling="across_subject"`. The spatial screen and the
-loading lines are the across-subject ones. The fit then estimates one signed amplitude per person
-and pair for a single drive common to everyone, instead of one drive per
+loading lines are the across-subject ones. The fit then estimates each person's signed amplitudes
+for a single drive common to everyone, instead of one drive per
 person. Private factors, the partial model and within-subject coupling
 are not available with a shared latent.
 
@@ -545,13 +552,13 @@ model = GPAlign(
 )
 ```
 
-The screen still uses each person's own two views, so it does not use
+The screen still uses each person's own recordings, so it does not use
 the time-locking. Anything synchronized across people along the retained
 lines enters the shared drive, including a shared artefact.
 
 **Align voxels within parcels first.** The experimental
 `cross_modal_coupling="across_subject"` screen looks for spatial associations that recur
-across people. Both feature spaces must correspond. If only the parcel
+across people. Every feature space must correspond. If only the parcel
 boundaries correspond in one view, you can estimate a rotation inside
 each parcel from that view's connectivity.
 
@@ -573,7 +580,7 @@ Use one label per feature in native order. Supply a shared vector or a
 dictionary keyed by participant if the feature order differs. Parcels
 can differ in size. Each label must have the same count in every person
 and the layout must stay fixed across runs. Singletons keep their values.
-The other modality still needs common feature order, units and polarity.
+The other modalities still need common feature order, units and polarity.
 Leave `align` unset to use the original feature spaces. For large voxel
 sets, `uncertainty="none"` avoids the separate, potentially large parameter
 covariance calculation.
@@ -811,26 +818,69 @@ cross term. The partial model orders directions by synchrony after
 diagonalizing excess shared power. A shared-only fit has shared
 fraction one by definition.
 
-**Sensitivity to the latent spectrum.** With idiosyncratic latents,
-`spectrum="single"` uses one Matérn-3/2 kernel at the supplied
-`length_scale` in seconds. Try `spectrum="two_matern"` to let the
-drive contain faster and slower activity. Supply a fixed positive
-length for this option. Both components pass
-through the same response. For example, `length_scale=1.5` puts
-the shorter length between .75 and 1.5 s and the longer between
-1.5 and 6 s. In general the limits are half and four times the
-supplied length. The positions in each log-length interval and the
-long component's variance fraction have independent Normal(0, 2.5)
-priors on their logits. The variances sum to one. Total amplitude is
-in the loadings. Read `fit.spectrum["lengths"]` and
-`fit.spectrum["variances"]` in short-to-long order.
+**Time scales.** You do not need to say how fast the latent varies.
+`GPAlign` learns it: shared and idiosyncratic latents mix a short and a
+long time scale with learned shares, and the partial model learns one for
+the shared part and one for each person's own part. `summary()` prints
+them. To choose otherwise, use `length_scale`:
 
-Compare peak and width between spectra. Overlapping lengths or tiny
-component weights can leave the decomposition uncertain. A change in
-width can indicate sensitivity to assumptions about latent power.
-The extra component costs more to fit and cannot establish a second
-source, a second delay or calibrated width uncertainty. Conditional
-timing for weak parcels uses only the single spectrum.
+| `length_scale` | Time scales |
+| --- | --- |
+| left out (default) | several, learned |
+| `3.0`, or any number of seconds | one, fixed. 3.0 is the model of releases up to 0.4.1 |
+| `"single"` | one, learned |
+| `Prior.uniform(lo, hi)` | one, learned on your range |
+
+The default is there because a wrong time scale biases the delay. In
+simulation (a haemodynamic response peaking at 6.5 s, 12 people, 147 s,
+20 datasets), a slow latent of 10 s fitted at a fixed 3 s came out 0.32 s
+early, with 95% intervals that held the truth in 45% of datasets. The
+default was 0.07 s late, with 90%. One learned time scale does as well for
+such a latent, but not when a latent mixes fast and slow activity: with 1 s
+and 10 s parts and 24 people it was 0.16 s early (55%), and the default
+within 0.01 s (75%).
+
+Short records of slow activity remain the hardest case. At 147 s a 10 s
+latent came out 0.19 s late with 6 people and 0.07 to 0.09 s with 12 to
+24, and 0.02 s at 294 s.
+
+A slow latent also says little about a response's shape, so its peak then
+rests partly on the shape you start from. In simulation (12 people, 300 s,
+20 datasets) with a 10 s latent and a pupil response broader than the
+starting one, the pupil peak came out 0.14 s late, with 95% intervals that
+held the truth in 80% of datasets. If you know the response in your
+recordings, pass it as a `Response`.
+
+For the partial model, separate time scales keep the split between shared
+and own activity from being misplaced. With half the variance in each part
+(12 people, 294 s, 20 datasets), a slow shared part and fast own parts gave
+an `idiosyncratic_fraction` of 0.95 with one fixed time scale and 0.59 by
+default, and the reverse 0.04 and 0.49. The fraction is the own part's share
+of total latent variance. `report()` gives the share by frequency band.
+
+`fit.spectrum` holds the fitted `"lengths"` in seconds, their
+`"variances"` (shares), the `"ranges"` they were learned on and the names
+of the `"parts"`. By default the ranges are 0.75 to 3 s and 3 to 24 s, and
+0.75 to 12 s for each part of the partial model. They shift up when the
+fastest sampling interval or a wide Gaussian response cannot resolve such
+short lengths. A length that ends at an edge of its range is marked in
+`summary()` and listed in `fit.search["bounds"]`. Read the two lengths as a
+description of the latent's power, not as two sources. All factors share
+them, and `fit_conditional()` fixes one (`length_scale`, or 3 s).
+
+**Fit time.** Seconds for one fit on one laptop (one factor, one run):
+
+| Recording | `length_scale=3.0` | default |
+| --- | --- | --- |
+| EEG and fMRI, 150 s, 6 people | 6 | 8 |
+| EEG and fMRI, 300 s, 12 people | 9 | 16 |
+| EEG and fMRI, 1200 s, 12 people | 33 | 54 |
+| the same 300 s, `latent="partial"` | 22 | 39 |
+| EEG, skin conductance and fMRI, 300 s, 12 people | 45 | 53 |
+| EEG, pupil, skin conductance and fMRI, 300 s, 12 people | 74 | 93 |
+
+The search runs with one fixed time scale and learns the time scales at the
+end, starting from both the fitted and the initial responses.
 
 **Synchrony cannot identify a source.** A synchronized nuisance alone can
 produce stronger intersubject correlation than a partly shared neural
@@ -977,7 +1027,8 @@ The slow sampling interval must be a whole multiple of the fast one. Use
 a fixed Identity reference and free only onset and common scale in the HRF.
 
 The regression takes each person's first fast principal component and
-filters it using the GP length scale and a noise spectrum estimated from
+filters it using a fixed GP length scale (3 s unless `length_scale` is a
+number; a `Prior` raises) and a noise spectrum estimated from
 the other components. It estimates first-order autocorrelation per person
 and view, filters the predictor through each candidate response and
 normalizes it after whitening. It integrates over independent Gaussian

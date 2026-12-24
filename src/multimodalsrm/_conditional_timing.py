@@ -104,7 +104,7 @@ def _marginal(projections):
     return loss, weight * slopes.sum(0), influence, weight
 
 
-def _conditional_timing(model, data, robust):
+def _conditional_timing(model, data, robust, length):
     """Fit the conditional model on the configured two-view design."""
     problem = model.problem
     ref = model.reference
@@ -148,7 +148,7 @@ def _conditional_timing(model, data, robust):
 
     x, fast = view(ref)
     y, slow = view(other)
-    projections = _predictors(x, y, fast, slow, problem.length_scale, kernel)
+    projections = _predictors(x, y, fast, slow, length, kernel)
     lag, scale = [problem.parameter_priors[model.free[other, key]] for key in ("lag", "peak_scale")]
     if lag.family != "normal" or scale.family != "lognormal":
         raise ValueError("conditional timing requires normal lag and lognormal scale priors")
