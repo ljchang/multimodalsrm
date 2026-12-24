@@ -727,7 +727,9 @@ class _WhittleFit:
                 for link in links.values():
                     link.close()
 
-        with Listener(authkey=authkey) as listener:
+        # Every worker can connect at the same moment, and a connection beyond
+        # the backlog (one by default) can be refused. One more wakes the server.
+        with Listener(authkey=authkey, backlog=len(grid) + 1) as listener:
             server = threading.Thread(target=serve, args=(listener,), daemon=True)
             server.start()
             tasks = [

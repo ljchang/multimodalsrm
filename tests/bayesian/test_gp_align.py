@@ -326,6 +326,26 @@ def test_batched_scan_reports_a_failed_evaluation(monkeypatch):
         GPAlign(noise="white", **spec(design, 1)).fit(data, uncertainty="none")
 
 
+def test_batched_scan_admits_every_worker_at_once(monkeypatch):
+    """With a backlog of one, workers that connected together were refused."""
+    from multimodalsrm.bayesian import whittle
+
+    backlogs, listener = [], whittle.Listener
+
+    def recorded(*args, backlog=1, **kwargs):
+        backlogs.append(backlog)
+        return listener(*args, backlog=backlog, **kwargs)
+
+    data = simulate(gaussian_design(dt=2.0), 15, participants=3, factors=1, duration=120)
+    model = GPAlign(noise="white", **spec(gaussian_design(dt=2.0), 1))._compile(data)
+    monkeypatch.setattr(whittle, "Listener", recorded)
+    monkeypatch.setattr(whittle, "SCAN_PROCESSES", 0)
+    monkeypatch.setattr(whittle, "_accelerated", lambda: True)
+    monkeypatch.setattr(whittle, "worker_count", lambda n_jobs, tasks: tasks)
+    model.fit(data, uncertainty="none")
+    assert backlogs and min(backlogs) > max(len(grid) for grid in model.scans.values())
+
+
 def test_joint_posterior_and_rotation():
     design = gaussian_design()
     data = simulate(design, 6, participants=3, duration=80)
