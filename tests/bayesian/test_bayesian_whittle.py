@@ -533,6 +533,30 @@ def test_gamma_tail_derivatives_match_finite_differences():
         assert float(jax.grad(jax.grad(tail))(shape)) == pytest.approx(second, rel=1e-2)
 
 
+def test_gamma_tail_runs_without_a_loop():
+    """A loop here ran at every evaluation, 0.3 s each on a graphics card."""
+    import jax
+    from scipy.stats import gamma
+
+    from multimodalsrm.bayesian.response_quadrature import gamma_tail
+
+    shapes = np.r_[np.linspace(1.0, 3.0, 9), 5.0, 11.1, 40.0, 300.0, 2000.0]
+    actual = [float(gamma_tail()(a)) for a in shapes]
+    np.testing.assert_allclose(actual, gamma.isf(1e-8, shapes), rtol=1e-12)
+    design = dict(
+        fast=modality(Identity(), 2, 0.30),
+        slow=modality(Gamma(4.0, 1.0, 0.0), 2, 0.40, free=GAMMA, dt=2.0),
+    )
+    data = simulate(design, 1, participants=2, duration=40.0)
+    lik = WhittleEstimator(noise="white", **spec(design))._compile(data).likelihood
+    program = str(
+        jax.make_jaxpr(lambda x: [lik.rq.nodes(x, m) for m in range(lik.M)])(
+            jnp.asarray(lik.problem.initial)
+        )
+    )
+    assert "while" not in program and "scan" not in program
+
+
 def test_mixed_rate_gamma_with_coloured_noise_model_and_bootstrap():
     design = dict(
         fast=modality(Identity(), 5, 0.30),

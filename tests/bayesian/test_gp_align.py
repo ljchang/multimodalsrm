@@ -1947,6 +1947,8 @@ def test_single_learned_length_on_slow_clocks():
 def test_companion_scans_match_in_worker_processes(monkeypatch):
     from multimodalsrm.bayesian import whittle
 
+    if whittle._accelerated():
+        pytest.skip("an accelerator batches its scans instead")
     data, _ = _four_views(0, people=3)
     data = {s: {"run": {m: r["run"][m] for m in ("eeg", "fmri")}} for s, r in data.items()}
     options = dict(n_factors=1, noise="white", responses={"eeg": "identity", "fmri": "hrf"})

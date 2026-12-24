@@ -8,6 +8,7 @@ Quadrature order controls an approximation, not a certified entrywise bound.
 from functools import lru_cache
 
 import numpy as np
+from scipy.stats import gamma, norm
 
 from .. import _bateman
 from ..kernels import BatemanSCR, DilatedDoubleGamma, DoubleGamma, Gamma, Gaussian, Identity
@@ -25,6 +26,10 @@ def validate_order(order):
         raise ValueError("response_quadrature_order must be an integer from 8 to 1024")
 
 
+_TAIL = 1e-8
+_LOG_TAIL, _TAIL_NORMAL = np.log(_TAIL), norm.isf(_TAIL)
+
+
 @lru_cache(None)
 def gamma_tail():
     """Unit-scale gamma 1-1e-8 quantile, with its implicit shape derivative.
@@ -40,24 +45,19 @@ def gamma_tail():
     # Far in the tail (1 + s/x)^(a-1) grows slower than e^s decays.
     nodes, weights = np.polynomial.laguerre.laggauss(64)
 
-    # Compiled once. Called outside a compiled function, a loop whose body is a new
-    # closure is compiled again on every call, which prediction makes once per draw.
-    @jax.jit
-    def bisect(shape):
-        def step(_, bounds):
-            lo, hi = bounds
-            mid = (lo + hi) / 2
-            small = jsp.special.gammaincc(shape, mid) > 1e-8
-            return jnp.where(small, mid, lo), jnp.where(small, hi, mid)
-
-        lo, hi = jax.lax.fori_loop(
-            0, 60, step, (jnp.asarray(0.0), shape + 50 + 20 * jnp.sqrt(shape))
-        )
-        return (lo + hi) / 2
-
     @jax.custom_jvp
     def quantile(shape):
-        return bisect(shape)
+        # Newton steps on log Q, which is concave, from the Wilson-Hilferty
+        # approximation. Q = f times the integral above without its bracket.
+        # A search with the incomplete gamma function runs loops inside a
+        # loop, which took 0.3 s for each evaluation on a graphics card.
+        c = 1 / (9 * shape)
+        x = shape * (1 - c + _TAIL_NORMAL * jnp.sqrt(c)) ** 3
+        for _ in range(6):
+            ratio = jnp.sum(weights * jnp.exp((shape - 1) * jnp.log1p(nodes / x)))
+            log_f = (shape - 1) * jnp.log(x) - x - jsp.special.gammaln(shape)
+            x = x + (log_f + jnp.log(ratio) - _LOG_TAIL) * ratio
+        return x
 
     @quantile.defjvp
     def derivative(primals, tangents):
@@ -205,13 +205,17 @@ class ResponseQuadrature:
                 a, s = p[prefix + "shape"], p[prefix + "scale"]
                 return jnp.exp((a - 1) * jnp.log(u / s) - u / s - jsp.special.gammaln(a)) / s
 
+            def tail(prefix):
+                name = prefix + "shape"
+                if ("filter", self.names[modality], name) in self.indices:
+                    return gamma_tail()(p[name]) * p[prefix + "scale"]
+                # A shape that is not learned is a constant of the model.
+                return float(gamma.isf(_TAIL, float(getattr(kernel, name)))) * p[prefix + "scale"]
+
             if type(kernel) is Gamma:
-                end = gamma_tail()(p["shape"]) * p["scale"]
+                end = tail("")
             else:
-                end = jnp.maximum(
-                    gamma_tail()(p["peak_shape"]) * p["peak_scale"],
-                    gamma_tail()(p["undershoot_shape"]) * p["undershoot_scale"],
-                )
+                end = jnp.maximum(tail("peak_"), tail("undershoot_"))
             u, q = map(jnp.asarray, self.positive_rule)
             u, q = u * end, q * end
             raw = (
@@ -244,6 +248,10 @@ class ResponseQuadrature:
         # is 63 KiB). Repeat the last difference until the partial batch is
         # large enough and drop the repeats.
         count = len(flat)
+        if jax.default_backend() != "cpu":
+            # The stack limit is the CPU's. A card runs batches one after
+            # another, so give it as many separations as fit in 256 MiB.
+            batch = rows = max(1, min(count, 2**28 // (8 * len(u))))
         if 0 < count % batch < rows:
             repeats = jnp.broadcast_to(flat[-1], (rows - count % batch,))
             flat = jnp.concatenate([flat, repeats])
