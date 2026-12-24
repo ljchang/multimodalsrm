@@ -44,7 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Blackwell, an evaluation with EEG and fMRI (300 s, 12 people, 8 features
   each) now takes 1 ms, from 225 ms, and 10 ms on 16 CPU cores. With 1000
   features each, 20 people and 600 s it takes 33 ms, and 2 s on those cores.
-- **The `bayesian` extra now needs JAX 0.12.2** (0.11.2 before), and
+- **The `bayesian` extra now needs JAX 0.12.1** (0.11.2 before), and
   `bayesian-cuda` its matching CUDA build. Estimates agree: in six `GPAlign`
   fits delays moved by less than 0.001 s.
 - **`spectrum=` is deprecated** in favour of `length_scale`.
