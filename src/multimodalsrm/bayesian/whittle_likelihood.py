@@ -60,6 +60,7 @@ from math import lcm
 import numpy as np
 
 from ._backend import compiled, runtime, temporal_values
+from .response_quadrature import MAX_DECAY
 
 NOISE = ("white", "diag_ou", "lowrank_ou")
 TAU2_PRIOR = (np.log(0.1), 3.0)
@@ -382,7 +383,7 @@ class CoherentWhittle:
             if self.rq is not None:
                 for response in problem.responses.values():
                     lo, hi = response.support_envelope()
-                    if np.sqrt(3.0) * (hi - lo) / self.minimum_length > 300:
+                    if np.sqrt(3.0) * (hi - lo) / self.minimum_length > MAX_DECAY:
                         raise ValueError(f"increase length_scale for stable {spectrum} quadrature")
         elif ranges is not None:
             raise ValueError("length ranges apply to the learned spectra only")
@@ -1355,6 +1356,17 @@ class CoherentWhittle:
         the gradient's intermediates per parameter: about 200 GB for 3,900 parameters
         on 27 participants. Blocks of ``HESSIAN_CHUNK`` columns bound that.
         """
+        n = len(v)
+        H = np.zeros((n, n))
+        for start in range(0, n, HESSIAN_CHUNK):
+            index = np.arange(start, min(start + HESSIAN_CHUNK, n))
+            directions = np.zeros((len(index), n))
+            directions[np.arange(len(index)), index] = 1.0
+            H[index] = self.hessian_products(v, data, directions)
+        return H
+
+    def hessian_products(self, v, data, directions):
+        """Hessian in physical coordinates times each row of ``directions``."""
         jax, jnp, _, _ = runtime()
         if self._hessian is None:
             gradient = jax.grad(self.objective_physical)
@@ -1366,18 +1378,17 @@ class CoherentWhittle:
                 return jax.vmap(along)(directions)
 
             self._hessian = compiled(columns)
-        v = jnp.asarray(v)
-        n = len(v)
-        size = min(n, HESSIAN_CHUNK)
-        H = np.zeros((n, n))
-        for start in range(0, n, size):
-            stop = min(start + size, n)
-            # Every block has the same shape, so the function is compiled once.
-            directions = np.zeros((size, n))
-            directions[np.arange(stop - start), np.arange(start, stop)] = 1.0
-            block = np.asarray(self._hessian(v, data, jnp.asarray(directions)))
-            H[start:stop] = block[: stop - start]
-        return H
+        v, out = jnp.asarray(v), np.empty_like(directions, dtype=float)
+        # Two widths, so at most two compiled functions. Large fits hold fewer at once.
+        size = 2 if len(directions) <= 2 else min(len(v), HESSIAN_CHUNK, max(8, 320_000 // len(v)))
+        for start in range(0, len(directions), size):
+            part = directions[start : start + size]
+            padded = np.zeros((size, len(v)))
+            padded[: len(part)] = part
+            out[start : start + size] = np.asarray(self._hessian(v, data, jnp.asarray(padded)))[
+                : len(part)
+            ]
+        return out
 
     def physical(self, u):
         _, jnp, _, _ = runtime()

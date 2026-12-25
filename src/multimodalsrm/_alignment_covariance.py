@@ -88,6 +88,17 @@ class ParticipantHessian:
 
     def solve(self, v, d, rtol):
         common, local = self.blocks(v, d)
+        # Scale to a unit diagonal: a nearly noiseless recording has 1e10 times
+        # the curvature of the others, and would set the cutoff for them all.
+        size = np.empty(len(v))
+        size[self.shared] = common[:, self.shared].diagonal()
+        for j, a in zip(self.local, local):
+            size[j] = a.diagonal()
+        if not np.all(size > 0):
+            raise np.linalg.LinAlgError("negative curvature")
+        size = np.sqrt(size)
+        common = common / size[self.shared, None] / size
+        local = [a / size[j, None] / size[j] for j, a in zip(self.local, local)]
         # As in the dense covariance, certify positive curvature before
         # solving the original, unshifted system. A failed certificate is
         # returned to the caller for the original eigensystem checks.
@@ -114,4 +125,4 @@ class ParticipantHessian:
         result[self.shared] = cho_solve(factor, rhs)
         for j, z in zip(self.local, solutions):
             result[j] = -z @ result[self.shared]
-        return result
+        return result / size[:, None] / size[list(self.model.free.values())]

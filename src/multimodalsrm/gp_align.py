@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from functools import cached_property
 
 import numpy as np
+from scipy.stats import t as t_distribution
 
 from ._alignment_covariance import ParticipantHessian
 from ._alignment_report import alignment_report
@@ -16,10 +17,12 @@ from ._parcel_alignment import ParcelAlignment, fit_alignment, parcel_indices
 from ._projected_pairing import ProjectedPairingResult
 from ._response_pooling import ResponsePool
 from ._spatial_factors import SpatialWhittle
-from .bayesian._backend import runtime
+from .bayesian._backend import runtime, single_threaded
+from .bayesian._curvature import equilibrated
 from .bayesian.fitting import initial_points
 from .bayesian.priors import BayesianPriors, Prior, response_priors
 from .bayesian.whittle import (
+    DENSE_HESSIAN,
     Timing,
     _better,
     _interior,
@@ -30,7 +33,6 @@ from .bayesian.whittle import (
 from .bayesian.whittle_likelihood import CoherentWhittle
 from .data import normalize_data
 from .kernels import Gaussian, Identity, Response
-from .lags import peak_delay
 
 # Without a length_scale: the centre of the learned spectra's ranges, and
 # the range of one learned length (seconds). Both rise where the clocks or
@@ -41,11 +43,6 @@ _LEARNED_RANGE = (0.75, 20.0)
 # length at its centre, then release the learned spectrum from the best of
 # them (GPAlign._companion).
 WARM_START = True
-
-# Across-subject directions are recomputed at the fitted responses until no
-# peak delay moves by more than the tolerance (seconds) between passes.
-_RESCREEN_PASSES = 8
-_RESCREEN_TOLERANCE = 1e-3
 
 
 @dataclass
@@ -181,6 +178,11 @@ class GPAlignResult:
         if self.screen and self.screen.get("reversed"):
             who = ", ".join(f"{person} {m}" for person, m, _ in self.screen["reversed"])
             lines.append(f"maps opposite in sign to the other participants': {who}")
+        agreement = self.search.get("agreement")
+        if agreement is not None and not agreement["shared"].any():
+            lines.append("no evidence that people share this time course: see search['agreement']")
+        for person, m, share in self.search.get("dominant", []):
+            lines.append(f"check {person}: {share:.0%} of the {m} weight on the shared latent")
         for m, timing in self.peak_delay.items():
             line = f"{m} response peak: {timing.value:.2f} s"
             if timing.se is not None and np.isfinite(timing.se):
@@ -445,7 +447,10 @@ class GPAlign(_WhittleFit):
         )
         if self._coupled or o["private"] != {}:
             self.likelihood = SpatialWhittle(
-                self.likelihood, o["private"], self.cross_modal_coupling, self.reference
+                self.likelihood,
+                o["private"],
+                self.cross_modal_coupling,
+                self.reference,
             )
         self._pool = ResponsePool(self) if self.response_delay == "partial" else None
         self.scans = self._scan_grid(2.5, 4)
@@ -675,7 +680,12 @@ class GPAlign(_WhittleFit):
             return None
         cache = self.__dict__.setdefault("_companions", {})
         if id(lik) not in cache:
-            plain = CoherentWhittle(lik.problem, lik.noise, taper=lik.taper, latent=lik.latent)
+            plain = CoherentWhittle(
+                lik.problem,
+                lik.noise,
+                taper=lik.taper,
+                latent=lik.latent,
+            )
             # The same coefficients: no refinement, which would also shorten the taper.
             same = all(
                 plain.struct[run].N == st.N and st.refinement == plain.struct[run].refinement == 1
@@ -826,15 +836,11 @@ class GPAlign(_WhittleFit):
             raise ValueError('uncertainty="robust" requires two or more people')
         runs, objectives = [], {}
         alignment = None if self._alignment is None else fit_alignment(data, *self._alignment)
-        axes, spatial, plain = None, {}, d
+        axes, spatial = None, {}
         if isinstance(lik, SpatialWhittle):
-            d, axes, spatial = lik.spatial_data(data, plain, alignment)
-        model, best = self._candidates(p, d, runs, objectives, axes)
-        if spatial.get("spatial_screen", {}).get("rank") and not best["failed"]:
-            d, best = self._rescreen(
-                data, plain, d, alignment, best, runs, spatial["spatial_screen"]
-            )
-            objectives[self.latent] = best["objective"]
+            d, axes, spatial = lik.spatial_data(data, d, alignment)
+        with single_threaded():
+            model, best = self._candidates(p, d, runs, objectives, axes)
         evaluations = sum(r["evaluations"] + r.get("relative_checks", 0) for r in runs)
         search = dict(
             settled=best["settled"],
@@ -847,6 +853,10 @@ class GPAlign(_WhittleFit):
             relative_updates=best.get("relative_updates", []),
         )
         search.update(spatial)
+        if self.latent == "shared" and self._coupled and search["paired_rank"]:
+            search["agreement"] = self._agreement(
+                data, next(iter(d.values())), search["paired_rank"]
+            )
         result = model._result(p, d, best, search, hessian, robust)
         result.alignment = alignment
         if "spatial_screen" in spatial and result.common_rank:
@@ -862,43 +872,78 @@ class GPAlign(_WhittleFit):
                     timing.status += f" ({warning})"
         return result
 
-    def _rescreen(self, data, plain, d, alignment, best, runs, screen):
-        """Recompute the across-subject directions at the fitted responses until they settle.
+    def _agreement(self, data, row, rank):
+        """How far people share the time course of each linked direction.
 
-        The screen filters each view through the other view's starting
-        response, and the delay is fitted with those directions held fixed,
-        which pulls it toward the starting response. Each pass recomputes the
-        directions at the current fit, with the screened rank, and refits from
-        that fit. The screen's rank and p-value stay those of the starting
-        responses.
+        For each view and factor, the mean correlation of one person's own
+        recording along the map with the mean of the others, and its one-sided
+        p-value over people. The maps come from other people's recordings and
+        assume no common time course, so agreement is not built in. The p-value
+        is approximate: the correlations share the others' recordings.
         """
-        lik, p = self.likelihood, self.problem
+        p = self.problem
+        people = list(dict.fromkeys(s for s, _ in p.groups))
+        lines = np.asarray(row["lines"])
+        out = {}
+        for m in p.modalities:
+            series = []
+            for person in people:
+                index = [i for i, key in enumerate(p.keys) if key[:2] == (person, m)]
+                column = [p.keys[i][2] for i in index]
+                runs = [np.asarray(views[m].values)[:, column] for views in data[person].values()]
+                series.append(
+                    np.concatenate([(x - x.mean(0)) @ lines[index][:, :rank] for x in runs])
+                )
+            z = np.array(series)
+            z = z / np.maximum(z.std(1, keepdims=True), np.finfo(float).tiny)
+            others = z.sum(0) - z
+            others = others / np.maximum(others.std(1, keepdims=True), np.finfo(float).tiny)
+            r = np.clip((z * others).mean(1), -0.999999, 0.999999)
+            score = np.arctanh(r)
+            size = score.std(0, ddof=1) / np.sqrt(len(people))
+            out[m] = dict(
+                correlation=r.mean(0),
+                p_value=t_distribution.sf(score.mean(0) / size, len(people) - 1),
+            )
+        shared = np.all([v["p_value"] < 0.05 for v in out.values()], axis=0)
+        if not shared.any():
+            warnings.warn(
+                "No evidence that people share this time course: along the common maps, their "
+                'recordings do not agree with each other in every modality. latent="shared" '
+                'assumes that they do. Consider latent="idiosyncratic".',
+                stacklevel=3,
+            )
+        return dict(out, shared=shared)
 
-        def responses(fit):
-            x = lik.physical(fit["u"])[: lik.n]
-            kernels = {m: self._kernel(m, x) for m in p.modalities}
-            return kernels, [float(peak_delay(kernels[m])) for m in self.estimated]
+    def _dominant(self, lik, x):
+        """Recordings that hold over half of one modality's weight on the common latent.
 
-        kernels, peaks = responses(best)
-        trace, settled = [peaks], False
-        for _ in range(_RESCREEN_PASSES):
-            trial, _, _ = lik.spatial_data(data, plain, alignment, kernels, screen["rank"])
-            fit = self._solve(lik, trial, best["u"])
-            runs.append(fit)
-            if fit["failed"]:
-                break
-            d, best = trial, fit
-            kernels, peaks = responses(best)
-            trace.append(peaks)
-            if np.abs(np.subtract(trace[-1], trace[-2])).max() < _RESCREEN_TOLERANCE:
-                settled = True
-                break
-        screen["refinement"] = dict(
-            passes=len(trace) - 1,
-            settled=settled,
-            peak_delay={m: [t[i] for t in trace] for i, m in enumerate(self.estimated)},
-        )
-        return d, best
+        A person's weight is their squared loadings over their noise. A broken
+        recording whose features all move together looks free of noise, and
+        sets everybody's common time course alone.
+        """
+        if lik.people < 4:
+            return []
+        p = lik.problem
+        loadings = np.asarray(x[: lik.nk * lik.K]).reshape(lik.nk, lik.K)
+        group = np.array([p.groups.index(key[:2]) for key in p.keys])
+        power = np.bincount(group, (loadings**2).sum(1), minlength=lik.G)
+        noise = np.array([x[p.indices["noise", s, m]] for s, m in p.groups])
+        weight, out = power / noise, []
+        for j, m in enumerate(p.modalities):
+            views = np.flatnonzero(lik.group_modality == j)
+            total = weight[views].sum()
+            if total > 0 and weight[views].max() > 0.5 * total:
+                g = views[np.argmax(weight[views])]
+                out.append((p.groups[g][0], m, float(weight[g] / total)))
+        for person, m, share in out:
+            warnings.warn(
+                f"{person} holds {share:.0%} of the {m} weight on the latent everyone shares. "
+                "Check that recording (features that all move together look free of noise), and "
+                "whether people share a time course at all.",
+                stacklevel=3,
+            )
+        return out
 
     def _leave_ridge(self, d, best, v):
         """Release a fit that stopped between two solutions to both sides.
@@ -908,8 +953,14 @@ class GPAlign(_WhittleFit):
         it. None without a better solution there.
         """
         lik = self.likelihood
-        H = lik.hessian(v, d)
-        direction = np.linalg.eigh((H + H.T) / 2)[1][lik.n :, 0]
+        if len(v) > DENSE_HESSIAN:
+            direction = self._curvature(v, d).lowest()[1]
+        else:
+            H, scale = equilibrated(lik.hessian(v, d))
+            direction = np.linalg.eigh((H + H.T) / 2)[1][:, 0] / scale
+        if direction is None:
+            return None
+        direction = (direction / np.linalg.norm(direction))[lik.n :]
         size = np.linalg.norm(direction)
         if size < 0.5:  # The ridge is not one of these parameters'.
             return None
@@ -930,10 +981,12 @@ class GPAlign(_WhittleFit):
         hits, bounded = self._bounds(x, extras)
 
         def status(m, negative=False):
-            if not best["settled"] or negative:
+            if not best["settled"]:
                 return "not converged"
             if m in bounded or self.reference in bounded:
                 return "at bound"
+            if negative:
+                return "not converged"
             return "untested"
 
         empty = self._coupled and search["paired_rank"] == 0
@@ -955,7 +1008,9 @@ class GPAlign(_WhittleFit):
         elif hessian and not best["failed"]:
             cov, info = self._covariance(v, d, robust=robust)
             if info["negative"]:
-                off = self._leave_ridge(d, best, v) if tries else None
+                # The objective still falls towards a response's bound, so the
+                # curvature there may be negative without another solution.
+                off = self._leave_ridge(d, best, v) if tries and not bounded else None
                 if off is not None:
                     search["objectives"][self.latent] = off["objective"]
                     search.update({k: off[k] for k in ("settled", "stop", "gradient")})
@@ -973,6 +1028,8 @@ class GPAlign(_WhittleFit):
                 "no common direction" if empty else status(m, info["negative"]),
                 df=lik.people - 1 if robust else None,
             )
+        if self.latent != "idiosyncratic" and not best["failed"]:
+            search["dominant"] = self._dominant(lik, x)
         if isinstance(lik, SpatialWhittle):
             row = next(iter(d.values()))
             _, jnp, _, _ = runtime()

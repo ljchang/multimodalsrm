@@ -7,6 +7,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.3] — 2026-12-25
+
+### Fixed
+
+- **Delays with `cross_modal_coupling="across_subject"` no longer lean
+  towards the starting response.** Each person's map came partly from their
+  own recording, where it picked up noise that agreed with the starting
+  response, and the fit then found that response's delay again. Maps now
+  come from the other people alone. We added a known response to real
+  resting fMRI from other people (NATVIEW, 21 or 22 people), a tenth of the
+  variance along one map. True peaks of 3, 5 and 7 s came out at 3.5, 4.7 and
+  6.5 s in 0.4.2, and at 3.1, 5.0 and 7.0 s now. **Refit results that use this
+  coupling.** The repeated recomputation of the directions added in 0.4.1
+  is gone, and with it `report()["spatial_screen"]["refinement"]`.
+- **The across-subject screen finds strong common activity.** It divided each
+  view by its full covariance on both sides, so a common drive that dominated
+  the recordings was divided by its own variance and missed.
+- **Fits with thousands of features finish.** The default interval built the
+  full matrix of second derivatives, 24 GB at 55,000 parameters. Above 5,000
+  parameters it now solves for the few columns it needs. The two agree to
+  eight digits.
+- **One nearly noiseless recording no longer distorts the intervals.** The
+  cutoff for singular directions was set by the largest curvature, so genuine
+  directions of the other recordings were dropped. In one test the standard
+  error was 8% too small.
+- **Wider response bounds work with the learned time scales.** A
+  haemodynamic onset range beyond about ±3 s raised an error.
+- A response at the edge of its range is reported as `at bound` even where
+  the curvature there is negative, without further searches.
+
+### Added
+
+- **A warning when one recording dominates a shared latent.** A broken
+  recording whose features all move together looks free of noise. One of 22
+  such recordings held 97% of the EEG weight or more and replaced the
+  group's time course. `fit.search["dominant"]` lists them.
+- **A warning when people do not share a time course.** With
+  `latent="shared"` and `"across_subject"`, each person's recordings along the
+  maps are compared with the other people's. `fit.search["agreement"]` has the
+  correlation and an approximate p-value for each modality and factor.
+
+### Changed
+
+- **With `"across_subject"` everyone has the same map**, apart from a small
+  leave-one-out difference, and a strength of their own in each modality. Maps
+  used to differ between people. For maps of each person's own, use `"none"`
+  or `"within_subject"`.
+- **The search holds the BLAS libraries to one thread.** Their threads mostly
+  waited for each other. Several fits on one server could take many times as
+  long.
+
 ## [0.4.2] — 2026-12-24
 
 ### Added
@@ -869,7 +920,8 @@ Test evidence belongs to the integration record and corresponding CI run; this
 changelog makes no calibration or recovery claim. Learned FIR responses remain
 deferred.
 
-[Unreleased]: https://github.com/ljchang/multimodalsrm/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/ljchang/multimodalsrm/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/ljchang/multimodalsrm/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/ljchang/multimodalsrm/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/ljchang/multimodalsrm/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/ljchang/multimodalsrm/compare/v0.3.2...v0.4.0

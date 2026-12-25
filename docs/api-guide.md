@@ -493,7 +493,7 @@ assumes the least.
 | --- | --- |
 | `"none"` (default) | Every map is fitted freely. |
 | `"within_subject"` | Within each person, keep pairs of directions (one per modality) that move together more than chance. Features need not match across people. |
-| `"across_subject"` | Keep directions whose cross-modal map repeats across people. Needs the same features in everyone, in every modality, and eight or more people. |
+| `"across_subject"` | Keep directions whose cross-modal map repeats across people. Everyone has the same map, learned from the other people, and a strength of their own. Needs the same features in everyone, in every modality, and eight or more people. |
 
 | `response_delay` | The response of each estimated modality |
 | --- | --- |
@@ -552,9 +552,20 @@ model = GPAlign(
 )
 ```
 
-The screen still uses each person's own recordings, so it does not use
-the time-locking. Anything synchronized across people along the retained
-lines enters the shared drive, including a shared artefact.
+The screen relates each person's modalities to each other, so it does not
+use the time-locking and passes just as well at rest. After the fit, each
+person's recordings along the maps are compared with the other people's.
+`fit.search["agreement"]` gives the mean correlation and an approximate
+p-value for each modality and factor, and a warning says so when people do
+not agree in every modality. Anything synchronized across people along the
+retained lines enters the shared drive, including a shared artefact.
+
+**Check for a dominant recording.** A shared latent weights each recording
+by its loadings over its noise. A broken recording whose features all move
+together looks free of noise, and can set everyone's time course alone.
+`fit.search["dominant"]` lists people who hold over half of one modality's
+weight, and the fit warns about them. Inspect such a recording before you
+interpret the fit.
 
 **Align voxels within parcels first.** The experimental
 `cross_modal_coupling="across_subject"` screen looks for spatial associations that recur

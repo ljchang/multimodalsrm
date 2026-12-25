@@ -6,7 +6,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from multimodalsrm import Identity, TimeSeries
+from multimodalsrm import DilatedDoubleGamma, Identity, Response, TimeSeries
 from multimodalsrm.bayesian import WhittleEstimator, whittle_estimate
 from multimodalsrm.gp_align import GPAlign, evaluate_pairing
 from multimodalsrm.lags import peak_delay
@@ -1491,13 +1491,14 @@ def test_pooled_screen_uses_all_directions_and_predicts_from_other_people():
     screen = _pooled_rank({(0, 1): maps}, 3)
     np.testing.assert_allclose(screen["singular_values"], [1, 0.98, 0.1])
     assert 0.1 < screen["threshold"] < 0.98
-    # No contribution on the held-out person's unique axis. Copying the
-    # template or learning it with this person included would both fail.
+    # The held-out person's own axis must not reach their map: it could hold
+    # nothing but noise that agrees with the starting response.
     maps[1:, 2, 2] = 0
     maps[0] = np.diag([0, 0, 20])
     a, b = next(_pooled_lines({(0, 1): maps}, 2))
-    np.testing.assert_allclose(a, 0, atol=1e-12)
-    np.testing.assert_allclose(b, 0, atol=1e-12)
+    for line in (a, b):
+        np.testing.assert_allclose(line[2], 0, atol=1e-12)
+        np.testing.assert_allclose(np.linalg.norm(line, axis=0), 1)
 
 
 def test_pooled_fit_warns_if_final_kernel_loses_the_pair(monkeypatch):
@@ -1573,7 +1574,7 @@ def test_pooled_fit_keeps_three_unequal_pairs():
 
 
 def test_ridge_spectrum_uses_one_metric_across_runs_and_handles_wide_features():
-    from multimodalsrm._spatial_factors import ridge_spectrum
+    from multimodalsrm._spatial_factors import POWER, ridge_spectrum
 
     rng = np.random.default_rng(52)
     filters = [np.ones(3), np.array([1j, 2j])]
@@ -1582,7 +1583,8 @@ def test_ridge_spectrum_uses_one_metric_across_runs_and_handles_wide_features():
         actual = ridge_spectrum(runs, filters, 12)
         gram = np.concatenate(runs).T @ np.concatenate(runs)
         ridge = np.trace(gram) / 12
-        transform = np.linalg.inv(gram + ridge * np.eye(width))
+        power, axes = np.linalg.eigh(gram + ridge * np.eye(width))
+        transform = (axes * power**-POWER) @ axes.T
         expected = np.concatenate(
             [
                 np.fft.rfft(x @ transform, axis=0)[1 : len(h) + 1] * h[:, None] / np.sqrt(len(x))
@@ -1812,9 +1814,9 @@ def test_connectivity_wide_multirun_screen_matches_explicit_alignment():
 
 def test_across_subject_delay_does_not_depend_on_the_starting_response():
     # The screen filters each view through the other view's starting response
-    # and the directions are then held fixed. Without recomputing them at the
-    # fitted response, this delay sat 0.12 s nearer the default response when
-    # the fit started there than when it started at the truth.
+    # and the directions are then held fixed. Learned from each person's own
+    # recording they carried noise that agreed with that response, and this
+    # delay sat 0.12 s nearer the default when the fit started there.
     from multimodalsrm import DilatedDoubleGamma, Response
     from multimodalsrm.bayesian.whittle import _matern32, _respond
 
@@ -1845,11 +1847,7 @@ def test_across_subject_delay_does_not_depend_on_the_starting_response():
     default, started_at_truth = (f.peak_delay["slow"].value for f in fits)
     assert abs(default - started_at_truth) < 0.01
     screen = fits[0].report()["spatial_screen"]
-    trace = screen["refinement"]["peak_delay"]["slow"]
-    assert screen["refinement"]["settled"] and len(trace) == screen["refinement"]["passes"] + 1
-    # The first pass moves the delay away from the default response's 5 s peak.
-    assert trace[1] - trace[0] > 0.05
-    # Rank and p-value are still those of the prespecified starting responses.
+    # Rank and p-value are those of the prespecified starting responses.
     assert screen["rank"] == 1 and "p_value" in screen and "p_value" not in screen["fitted"]
 
 
@@ -1994,3 +1992,145 @@ def test_fit_leaves_a_ridge_between_two_spectra():
     off = model._leave_ridge(d, start, lik.physical(u))
     assert off["objective"] < start["objective"] - 40
     assert off["u"][-1] - centre == pytest.approx(1.05, abs=0.05)
+
+
+def _coupled_roster(seed=0, features=(40, 30), signal=0.5, people=8, shared=False):
+    """The same maps in everyone, and a second view 6 s later. shared: one drive for all."""
+    rng = np.random.default_rng(seed)
+    maps = [rng.normal(size=f) for f in features]
+    grid = np.arange(-40.0, 210.0, 0.1)
+    kernel = DilatedDoubleGamma(lag=1.0)
+    lags = np.arange(0.0, 35.0, 0.1)
+    response = kernel.evaluate(lags)
+    data = {}
+    drive = rng.normal(size=len(grid))
+    for i in range(people):
+        own = drive if shared else rng.normal(size=len(grid))
+        x = np.convolve(own, np.exp(-lags / 2.0))[: len(grid)]
+        y = np.convolve(x, response)[: len(grid)]
+        views = {}
+        for m, z, a, dt in (("eeg", x, maps[0], 0.7), ("fmri", y, maps[1], 2.1)):
+            t = np.arange(round(210 / dt)) * dt
+            v = np.interp(t, grid, z)
+            noise = rng.normal(size=(len(t), len(a))) * np.sqrt(1 - signal)
+            views[m] = TimeSeries(np.sqrt(signal) * np.outer(v / v.std(), a) + noise, t)
+        data[f"p{i}"] = {"run": views}
+    return data
+
+
+@pytest.mark.parametrize("signal", [0.1, 0.5])
+def test_pooled_screen_finds_a_strong_common_direction(signal):
+    # The full inverse divided the drive's own direction by its variance, so
+    # the screen lost a common map precisely when it dominated the recordings.
+    fit = GPAlign(
+        n_factors=1,
+        responses={"eeg": "identity", "fmri": "hrf"},
+        cross_modal_coupling="across_subject",
+        length_scale=3.0,
+    ).fit(_coupled_roster(signal=signal), uncertainty="none")
+    assert fit.common_rank == 1
+    assert abs(fit.peak_delay["fmri"].value - 6.0) < 0.5
+
+
+def test_a_wider_onset_range_keeps_the_learned_time_scales():
+    responses = {"eeg": "identity", "fmri": Response.hrf(bounds={"lag": (-6.0, 6.0)})}
+    model = GPAlign(n_factors=1, responses=responses)
+    model._ready(_coupled_roster(people=2))
+    assert model.likelihood.spectrum == "two_lengths"
+
+
+@pytest.mark.parametrize("latent", ["idiosyncratic", "shared", "partial"])
+def test_matrix_free_covariance_matches_the_dense_one(monkeypatch, latent):
+    from multimodalsrm.bayesian import whittle
+
+    model = GPAlign(n_factors=2, responses={"eeg": "identity", "fmri": "hrf"}, latent=latent)
+    _, d = model._ready(_coupled_roster(people=3))
+    calls = []
+    covariance = whittle._WhittleFit._covariance
+
+    def both(self, v, d, rtol=1e-9, *, robust=False):
+        out = []
+        for limit in (10**9, 0):
+            monkeypatch.setattr(whittle, "DENSE_HESSIAN", limit)
+            out.append(covariance(self, v, d, rtol, robust=robust))
+        calls.append(out)
+        return out[0]
+
+    monkeypatch.setattr(GPAlign, "_covariance", both)
+    model.fit(_coupled_roster(people=3))
+    (dense, info), (free, other) = calls[-1]
+    assert info["method"] == "autodiff" and other["method"] == "conjugate gradients"
+    assert info["negative"] == other["negative"] == 0
+    np.testing.assert_allclose(free, dense, rtol=1e-5)
+
+
+def test_one_nearly_noiseless_recording_keeps_the_participant_blocks():
+    data = _coupled_roster(people=4)
+    rng = np.random.default_rng(3)
+    t = data["p0"]["run"]["eeg"].times
+    # Next to no noise: far more curvature than in the other recordings.
+    clean = rng.normal(size=(len(t), 1)) @ rng.normal(size=(1, 40))
+    clean = clean + 5e-3 * rng.normal(size=clean.shape)
+    data["p0"]["run"]["eeg"] = TimeSeries(clean, t)
+    fit = GPAlign(n_factors=1, responses={"eeg": "identity", "fmri": "hrf"}, length_scale=3.0).fit(
+        data
+    )
+    assert fit.hessian == dict(method="participant blocks", dropped=0, negative=0)
+    assert np.isfinite(fit.peak_delay["fmri"].se)
+
+
+def test_warns_when_one_recording_sets_the_shared_latent():
+    data = _coupled_roster(signal=0.3, shared=True)
+    t = data["p3"]["run"]["eeg"].times
+    rng = np.random.default_rng(5)
+    # A broken recording: every feature is the same series, next to no noise.
+    broken = np.convolve(rng.normal(size=len(t)), np.ones(5) / 5, "same")[:, None]
+    broken = broken / broken.std() * np.ones((1, 40)) + 1e-2 * rng.normal(size=(len(t), 40))
+    options = dict(
+        n_factors=1, responses={"eeg": "identity", "fmri": "hrf"}, latent="shared", length_scale=3.0
+    )
+    assert GPAlign(**options).fit(data, uncertainty="none").search["dominant"] == []
+    data["p3"]["run"]["eeg"] = TimeSeries(broken, t)
+    with pytest.warns(UserWarning, match="p3 holds"):
+        fit = GPAlign(**options).fit(data, uncertainty="none")
+    assert [d[:2] for d in fit.search["dominant"]] == [("p3", "eeg")]
+    assert "check p3" in fit.summary()
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_warns_when_people_do_not_share_the_time_course(shared):
+    import warnings
+
+    model = GPAlign(
+        n_factors=1,
+        responses={"eeg": "identity", "fmri": "hrf"},
+        latent="shared",
+        cross_modal_coupling="across_subject",
+        length_scale=3.0,
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        fit = model.fit(_coupled_roster(seed=2, shared=shared), uncertainty="none")
+    warned = any("share this time course" in str(w.message) for w in caught)
+    assert warned == (not shared)
+    assert bool(fit.search["agreement"]["shared"].any()) == shared
+    assert ("no evidence that people share" in fit.summary()) == (not shared)
+
+
+def test_search_runs_on_one_blas_thread(monkeypatch):
+    from threadpoolctl import threadpool_info
+
+    seen = []
+    solve = GPAlign._solve
+
+    def spy(self, *args, **kwargs):
+        seen.append([i["num_threads"] for i in threadpool_info() if i["user_api"] == "blas"])
+        return solve(self, *args, **kwargs)
+
+    monkeypatch.setattr(GPAlign, "_solve", spy)
+    before = [i["num_threads"] for i in threadpool_info() if i["user_api"] == "blas"]
+    GPAlign(n_factors=1, responses={"eeg": "identity", "fmri": "hrf"}, length_scale=3.0).fit(
+        _coupled_roster(people=2), uncertainty="none"
+    )
+    assert seen and all(n == 1 for counts in seen for n in counts)
+    assert before == [i["num_threads"] for i in threadpool_info() if i["user_api"] == "blas"]
