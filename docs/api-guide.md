@@ -492,13 +492,28 @@ assumes the least.
 | `cross_modal_coupling` | How the spatial maps tie the modalities together |
 | --- | --- |
 | `"none"` (default) | Every map is fitted freely. |
-| `"within_subject"` | Within each person, keep pairs of directions (one per modality) that move together more than chance. Features need not match across people. |
+| `"within_subject"` | Each person has maps of their own, learned from the other parts of their recordings. Factors that move together more than chance are kept. Features need not match across people. Needs stronger coupling than `"across_subject"`. |
 | `"across_subject"` | Keep directions whose cross-modal map repeats across people. Everyone has the same map, learned from the other people, and a strength of their own. Needs the same features in everyone, in every modality, and eight or more people. |
 
 | `response_delay` | The response of each estimated modality |
 | --- | --- |
 | `"shared"` (default) | One response for the group. |
 | `"partial"` | Each person's lag and scale deviate from the group response, with the spread estimated. |
+
+**Which coupling to use.** If people have the same features and their maps
+plausibly repeat, use `"across_subject"`: it pools the maps and finds much
+weaker coupling. We added a known response to real resting fMRI (NATVIEW, 21
+people). When a quarter of the variance along one map was coupled, the typical
+error was 0.03 s with `"across_subject"` and 0.2 s with `"within_subject"`. At
+5% it was 0.07 s, while `"within_subject"` found the coupling in 10 of 30
+data sets and its delays were unreliable.
+
+`"within_subject"` learns each map from part of a recording and reads out
+another part, so the maps must hold for the whole recording. It keeps the
+activity that best fits a haemodynamic delay near the starting response. If a
+recording holds several related signals, the delay belongs to that one.
+With eight or more people its default intervals come from leaving out one
+person at a time.
 
 `latent="shared"` and `"partial"` go with `cross_modal_coupling="none"`.
 `latent="idiosyncratic"` goes with any coupling. The one further
