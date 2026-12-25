@@ -61,7 +61,8 @@ from ..coupling import (
 from ..data import TimeSeries, normalize_data
 from ..kernels import Gaussian, Identity
 from ..lags import peak_delay
-from ._backend import compiled, runtime
+from ._backend import compiled, runtime, single_threaded
+from ._curvature import Curvature, equilibrated
 from .gp_hyperparameters import LENGTH_SCALE
 from .whittle_likelihood import NOISE, CoherentWhittle
 
@@ -76,6 +77,8 @@ SCAN_MAXITER = None
 # the parent evaluates every scan point in one batched call, which costs about
 # as much there as one point, and the workers only run the optimizers.
 SCAN_PROCESSES = 10_000
+# Parameters above which the covariance is solved from Hessian-vector products.
+DENSE_HESSIAN = 5_000
 OPTIMIZER = dict(maxiter=3000, ftol=1e-12, gtol=1e-6, maxcor=50, maxls=40)
 BOUND_TOLERANCE = 1e-3
 ANCHOR_TOLERANCE = 1e-4  # fraction of the anchor's starting magnitude
@@ -888,31 +891,45 @@ class _WhittleFit:
         basis = basis[:, size > 1e-10 * max(size.max(), 1e-300)]
         return basis if basis.shape[1] else None
 
+    def _curvature(self, v, d):
+        return Curvature(self.likelihood, v, d, held=self._held(v), rotations=self._rotations(v))
+
     def _covariance(self, v, d, rtol=1e-9, *, robust=False):
         """Inverse-Hessian or participant covariance of the free response parameters."""
-        H, method = self._hessian(v, d)
-        H = (H + H.T) / 2
-        held = self._held(v)
-        if len(held):
-            scale = np.trace(H) / len(H)
-            H[held], H[:, held] = 0.0, 0.0
-            H[held, held] = scale
-        Q = self._rotations(v)
-        if Q is not None:
-            H = H + (np.trace(H) / len(H)) * (Q @ Q.T)
         indices = np.array(list(self.free.values()))
-        columns = _cholesky_covariance(H, indices, rtol)
-        info = dict(method=method, dropped=0, negative=0)
-        if columns is None:
-            values, vectors = np.linalg.eigh(H)
-            keep = values > rtol * values[-1]
-            info.update(dropped=int((~keep).sum()), negative=int((values < 0).sum()))
-            rows = vectors[indices][:, keep]
-            if not robust:
-                return (rows / values[keep]) @ rows.T, info
-            if info["dropped"]:
+        held = self._held(v)
+        if len(v) > DENSE_HESSIAN:
+            curvature = self._curvature(v, d)
+            lowest = curvature.lowest()[0]
+            info = dict(method="conjugate gradients", dropped=0, negative=int(lowest < 0))
+            columns = None if info["negative"] else curvature.solve(indices)
+            if columns is None:
                 return np.full((len(indices), len(indices)), np.nan), info
-            columns = vectors @ (rows / values).T
+        else:
+            H, method = self._hessian(v, d)
+            H = (H + H.T) / 2
+            if len(held):
+                scale = np.trace(H) / len(H)
+                H[held], H[:, held] = 0.0, 0.0
+                H[held, held] = scale
+            # Parameters differ in scale by up to 1e10 (a nearly noiseless recording),
+            # so eigenvalues are only comparable after scaling to a unit diagonal.
+            H, size = equilibrated(H)
+            Q = self._rotations(v)
+            if Q is not None:
+                Q = np.linalg.qr(Q * size[:, None])[0]
+                H = H + Q @ Q.T
+            columns = _cholesky_covariance(H, indices, rtol)
+            info = dict(method=method, dropped=0, negative=0)
+            if columns is None:
+                values, vectors = np.linalg.eigh(H)
+                keep = values > rtol * values[-1]
+                info.update(dropped=int((~keep).sum()), negative=int((values < 0).sum()))
+                rows = vectors[indices][:, keep]
+                if robust and info["dropped"]:
+                    return np.full((len(indices), len(indices)), np.nan), info
+                columns = (vectors[:, keep] / values[keep]) @ rows.T
+            columns = columns / size[:, None] / size[indices]
         if not robust:
             return columns[indices], info
         influence = self.likelihood.participant_influence(v, d, columns)
@@ -1336,7 +1353,8 @@ class WhittleEstimator(_WhittleFit):
         started = time.perf_counter()
         lik, p = self.likelihood, self.problem
         x0 = initial_points(problem, 1, seed)[0]
-        best, profiles, runs = self._search(lik, d, x0)
+        with single_threaded():
+            best, profiles, runs = self._search(lik, d, x0)
         searched = time.perf_counter()
         v = lik.physical(best["u"])
         x = v[: lik.n]

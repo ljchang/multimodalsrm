@@ -628,7 +628,7 @@ def test_cholesky_covariance_and_errors_match_eigen_solution(gaussian, monkeypat
 
 @pytest.mark.parametrize(
     "smallest,dropped,negative",
-    [(1.01e-9, 0, 0), (1e-9, 1, 0), (0.0, 1, 0), (-0.1, 1, 1)],
+    [(2.02e-9, 0, 0), (1.98e-9, 1, 0), (0.0, 1, 0), (-0.1, 1, 1)],
 )
 def test_covariance_uses_eigen_cutoff_and_counts(
     gaussian, monkeypatch, smallest, dropped, negative
@@ -638,15 +638,18 @@ def test_covariance_uses_eigen_cutoff_and_counts(
     _, _, estimator, result = gaussian
     H = np.eye(len(result.x))
     first, second = estimator.free.values()
-    H[first, first], H[second, second] = smallest, 0.5
+    # A pair with eigenvalues smallest and 2 - smallest, against a cutoff of
+    # 1e-9 of the largest. One small scale alone must not count as singular.
+    other = next(i for i in range(len(H)) if i not in (first, second))
+    H[first, other] = H[other, first] = 1 - smallest
+    H[second, second] = 1e-10
     monkeypatch.setattr(estimator, "_hessian", lambda v, d: (H, "autodiff"))
     monkeypatch.setattr(estimator, "_rotations", lambda v: None)
     monkeypatch.setattr(whittle, "cho_solve", lambda *a, **kw: pytest.fail("expected eigen path"))
     cov, info = estimator._covariance(result.x, None)
     assert info == dict(method="autodiff", dropped=dropped, negative=negative)
-    expected = np.diag([0.0 if dropped else 1 / smallest, 2.0])
-    np.testing.assert_allclose(cov, expected)
-    np.testing.assert_allclose(np.sqrt(cov.diagonal()), np.sqrt(expected.diagonal()))
+    kept = 0.5 / (2 - smallest) + (0.0 if dropped else 0.5 / smallest)
+    np.testing.assert_allclose(cov, np.diag([kept, 1e10]), rtol=1e-6)
 
 
 def test_worker_processes_reproduce_the_serial_surrogates_and_bootstrap():

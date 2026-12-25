@@ -26,6 +26,9 @@ def validate_order(order):
         raise ValueError("response_quadrature_order must be an integer from 8 to 1024")
 
 
+# Decay lengths across a response's support. Half of it is an exponent in
+# weighted_matern, which overflows beyond 709 and is accurate to 1e-12 up to here.
+MAX_DECAY = 1000
 _TAIL = 1e-8
 _LOG_TAIL, _TAIL_NORMAL = np.log(_TAIL), norm.isf(_TAIL)
 
@@ -162,7 +165,7 @@ class ResponseQuadrature:
                     )
             lo, hi = response.support_envelope()
             shortest = length_scale if minimum_length_scale is None else minimum_length_scale
-            if np.sqrt(3.0) * (hi - lo) / shortest > 300:
+            if np.sqrt(3.0) * (hi - lo) / shortest > MAX_DECAY:
                 raise ValueError("response support/GP timescale exceeds stable quadrature range")
 
     def metadata(self):

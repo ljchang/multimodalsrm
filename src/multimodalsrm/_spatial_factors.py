@@ -4,25 +4,28 @@ from collections.abc import Mapping
 from itertools import combinations
 
 import numpy as np
-from scipy.linalg import solve, svd
+from scipy.linalg import svd
 
 from .bayesian._backend import runtime
 from .bayesian.whittle_likelihood import LENGTH_SCALE_PRIOR_SD, CoherentWhittle
 from .spectral import transfer_function
 
+# Power of the inverse covariance on each side of a cross-modal map. A half is
+# canonical correlation. One, a regression in both directions, divides a strong
+# common activity by its own variance and loses it. In between, the map stays
+# least affected by strong activity of one view alone.
+POWER = 0.75
+
 
 def ridge_spectrum(values, filters, samples):
-    """Filter the ridge inverse applied to the observations, using the smaller system."""
+    """Filter the observations after the ridge metric, in the smaller of the two systems."""
     x = np.concatenate(values)
     ridge = np.sum(x**2) / samples
     if ridge <= 0:
         raise ValueError("spatial factors need varying observations in every view")
-    # (XX' + rI)^-1 X = X (X'X + rI)^-1. Overall gains cancel in the screen.
-    dual = len(x) < x.shape[1]
-    a = x if dual else x.T
-    z = solve(a @ a.T + ridge * np.eye(len(a)), a, assume_a="pos")
-    if not dual:
-        z = z.T
+    # X (X'X + rI)^-p from the thin decomposition. Overall gains cancel in the screen.
+    u, size, vt = svd(x, full_matrices=False)
+    z = (u * (size * (size**2 + ridge) ** -POWER)) @ vt
     spectra = []
     start = 0
     for run, h in zip(values, filters):
@@ -166,13 +169,43 @@ def _centered(person, runs, modality):
     return [x - x.mean(0) for x in values]
 
 
+def _metric(cov, samples, power):
+    """(cov + ridge)^-power, with one average slow-sample share of the variance as ridge."""
+    ridge = np.trace(cov) / samples
+    if ridge <= 0:
+        raise ValueError("spatial factors need varying observations in every view")
+    values, axes = np.linalg.eigh(cov)
+    return (axes * (np.maximum(values, 0) + ridge) ** -power) @ axes.T
+
+
+def _mean_metric(covs, samples, power, *, raw=False):
+    """Apply the average of the people's metrics to columns.
+
+    raw: covs holds observations, not covariances. A wide view then needs no
+    features by features matrix.
+    """
+    if not raw:
+        return np.mean([_metric(cov, samples, power) for cov in covs], 0).__matmul__
+    parts = []
+    for x in covs:
+        _, size, vt = svd(x / np.sqrt(len(x)), full_matrices=False)
+        ridge = np.sum(size**2) / samples
+        parts.append((vt, (size**2 + ridge) ** -power - ridge**-power, ridge**-power))
+
+    def apply(columns):
+        return sum(
+            vt.T @ (gain[:, None] * (vt @ columns)) + rest * columns for vt, gain, rest in parts
+        ) / len(parts)
+
+    return apply
+
+
 def _ridge_moment(views, filters, samples):
     """A regularized within-person map between two feature spaces."""
     covariances, spectra = [], []
     for values, kernels in zip(views, filters):
         raw = np.concatenate(values)
-        cov = raw.T @ raw / len(raw)
-        covariances.append(cov)
+        covariances.append(raw.T @ raw / len(raw))
         spectra.append(
             np.concatenate(
                 [
@@ -182,14 +215,8 @@ def _ridge_moment(views, filters, samples):
             )
         )
     moment = (spectra[0].conj().T @ spectra[1]).real
-    # One average slow-sample share of the total variance. Keep all PCs,
-    # but limit the influence of the dominant within-view modes.
-    for cov in covariances:
-        ridge = np.trace(cov) / samples
-        if ridge <= 0:
-            raise ValueError("spatial factors need varying observations in every view")
-        moment = solve(cov + ridge * np.eye(len(cov)), moment, assume_a="pos").T
-    return covariances, moment
+    first, second = (_metric(c, samples, POWER) for c in covariances)
+    return covariances, first @ moment @ second
 
 
 def _contrast_spectra(maps, weights, limit):
@@ -260,12 +287,13 @@ def _pooled_rank(maps, limit):
 
 
 def _pooled_lines(maps, rank):
-    """Predict each loading from the other views' templates learned on other people.
+    """Each person's map in every view, learned from the other people alone.
 
-    The templates are the leading directions of the matrix that holds every
-    pair of views' map off its diagonal: with two views, the map's singular
-    vectors. A view's personal map is its cross-modal map to each other view
-    applied to that view's template, summed over them.
+    The maps are the leading directions of the matrix that holds every pair of
+    views' map off its diagonal: with two views, the map's singular vectors.
+    A map learned from a person's own recording follows the noise that happens
+    to agree with the starting response, and the fit then finds that response's
+    delay again in the same recording.
     """
     starts = _starts(maps)
     total = {pair: block.sum(0) for pair, block in maps.items()}
@@ -276,15 +304,9 @@ def _pooled_lines(maps, rank):
     basis = np.vstack(templates(total))
     for i in range(len(next(iter(maps.values())))):
         held = templates({pair: total[pair] - block[i] for pair, block in maps.items()})
-        # Align the leave-one-out templates by one joint rotation. No
-        # group loading is added to the personal cross-modal prediction.
+        # Align the leave-one-out templates by one joint rotation.
         left, _, right = np.linalg.svd(np.vstack(held).T @ basis)
-        rotation = left @ right
-        lines = [0.0] * len(held)
-        for (a, b), block in maps.items():
-            lines[a] = lines[a] + block[i] @ held[b] @ rotation
-            lines[b] = lines[b] + block[i].T @ held[a] @ rotation
-        yield tuple(lines)
+        yield tuple(h @ (left @ right) for h in held)
 
 
 def _pooled_moments(data, problem, kernels, alignment=None):
@@ -352,6 +374,16 @@ def _pooled_directions(data, problem, private, limit, alignment=None, kernels=No
     starts = _starts(maps)
     empty = [np.zeros((b - a, 0)) for a, b in zip(starts, starts[1:])]
     lines = _pooled_lines(maps, rank) if rank else (empty for _ in people)
+    if rank:
+        # From the screen's coordinates to weights on the features, with the
+        # average metric so that everyone keeps one map.
+        runs = next(iter(data.values()))
+        count = sum(min(len(run[m].times) for m in problem.modalities) for run in runs.values())
+        back = [
+            _mean_metric([c[j] for c in covs], count, 1 - POWER, raw=alignment is not None)
+            for j in range(len(starts) - 1)
+        ]
+        lines = [tuple(apply(x) for apply, x in zip(back, line)) for line in lines]
     paired, separate = _assemble(
         problem.modalities, people, covs, lines, private, limit, raw=alignment is not None
     )

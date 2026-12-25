@@ -103,3 +103,16 @@ def temporal_values(delta, width_a, width_b, length_scale):
         (1 + rate * d) * jnp.exp(-rate * d),
         normal * mass(wa) * mass(wb),
     )
+
+
+def single_threaded():
+    """Hold the BLAS libraries to one thread while an optimizer runs.
+
+    The optimizer's own vectors are far too small to share out. With the
+    default pool its threads mostly wait for each other, on every core the
+    process may use, and several fits on one machine then slow each other
+    down many times over. The likelihood does not use these libraries.
+    """
+    from threadpoolctl import threadpool_limits
+
+    return threadpool_limits(limits=1, user_api="blas")
