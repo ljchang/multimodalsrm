@@ -512,6 +512,10 @@ data sets and its delays were unreliable.
 another part, so the maps must hold for the whole recording. It keeps the
 activity that best fits a haemodynamic delay near the starting response. If a
 recording holds several related signals, the delay belongs to that one.
+The delay can still lean towards the starting response, and the interval does
+not include this. To check, move one modality in time by a known amount and
+refit: the delay should move by the same amount. In one real movie data set
+(pupil and fMRI), moving the fMRI 2.1 s earlier shortened it by only 1.1 s.
 With eight or more people its default intervals come from leaving out one
 person at a time.
 
