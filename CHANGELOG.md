@@ -7,14 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.4] — 2026-12-25
+
 ### Fixed
 
-- **Delays with `cross_modal_coupling="within_subject"` no longer lean
-  towards the starting response.** Each person's maps were learned from the
+- **Delays with `cross_modal_coupling="within_subject"` lean less towards
+  the starting response.** Each person's maps were learned from the
   recording that was then fitted, so they picked up noise that agreed with the
   starting response. Each quarter of a recording is now read out with maps
   learned from the rest. **Refit results that use this coupling.** Fits with
-  `private` factors still use the earlier maps.
+  `private` factors still use the earlier maps. A lean can remain, and the
+  interval does not include it: in one real movie data set (pupil and fMRI),
+  moving the fMRI 2.1 s earlier shortened the delay by only 1.1 s.
 - **Its intervals cover the true delay more often.** The errors took the
   learned maps as known. With eight or more people they now come from
   leaving out one person at a time. We added a known response to real resting
@@ -942,7 +946,8 @@ Test evidence belongs to the integration record and corresponding CI run; this
 changelog makes no calibration or recovery claim. Learned FIR responses remain
 deferred.
 
-[Unreleased]: https://github.com/ljchang/multimodalsrm/compare/v0.4.3...HEAD
+[Unreleased]: https://github.com/ljchang/multimodalsrm/compare/v0.4.4...HEAD
+[0.4.4]: https://github.com/ljchang/multimodalsrm/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/ljchang/multimodalsrm/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/ljchang/multimodalsrm/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/ljchang/multimodalsrm/compare/v0.4.0...v0.4.1
