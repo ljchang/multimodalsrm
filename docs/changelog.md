@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.5] — 2026-12-26
+
 ### Fixed
 
 - **Delays with `cross_modal_coupling="within_subject"` depend much less on
@@ -25,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   25 and 50% of the variance along one map, the 95% interval held the true
   delay in 84 of 90 data sets. The typical error fell from 0.41 to 0.34 s at
   15% and from 0.17 to 0.12 s at 25%, and stayed at 0.10 s at 50%.
+  There is no interval, and a warning, if the delay moves at least as far as
+  the delay that the maps are learned with.
 
 ### Added
 
@@ -970,7 +974,8 @@ Test evidence belongs to the integration record and corresponding CI run; this
 changelog makes no calibration or recovery claim. Learned FIR responses remain
 deferred.
 
-[Unreleased]: https://github.com/ljchang/multimodalsrm/compare/v0.4.4...HEAD
+[Unreleased]: https://github.com/ljchang/multimodalsrm/compare/v0.4.5...HEAD
+[0.4.5]: https://github.com/ljchang/multimodalsrm/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/ljchang/multimodalsrm/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/ljchang/multimodalsrm/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/ljchang/multimodalsrm/compare/v0.4.1...v0.4.2
