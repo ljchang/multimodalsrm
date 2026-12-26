@@ -17,7 +17,7 @@ from ._parcel_alignment import ParcelAlignment, fit_alignment, parcel_indices
 from ._projected_pairing import ProjectedPairingResult
 from ._response_pooling import ResponsePool
 from ._spatial_factors import SpatialWhittle
-from ._within_person import FEWEST, LEVEL, evidence, project
+from ._within_person import FEWEST, LEVEL, PASSES, SETTLED, evidence, project
 from .bayesian._backend import runtime, single_threaded
 from .bayesian._curvature import equilibrated
 from .bayesian.fitting import initial_points
@@ -34,6 +34,7 @@ from .bayesian.whittle import (
 from .bayesian.whittle_likelihood import CoherentWhittle
 from .data import TimeSeries, normalize_data
 from .kernels import Gaussian, Identity, Response
+from .lags import peak_delay
 
 # Without a length_scale: the centre of the learned spectra's ranges, and
 # the range of one learned length (seconds). Both rise where the clocks or
@@ -298,7 +299,8 @@ class GPAlign(_WhittleFit):
         modality and factor, chosen because their time courses move together
         given the starting responses. Each quarter of a recording is read
         out with maps learned from the rest of that person's recordings.
-        Factors whose held-out coupling is above chance are kept. Features
+        Factors whose held-out coupling is above chance are kept. The maps
+        are then learned again at the fitted delays until these settle. Features
         need not match across people. Needs 16 or more samples of the
         slowest modality in every run, 20 if there is only one, and assumes
         that the maps hold for the whole recording. With private= the
@@ -307,10 +309,7 @@ class GPAlign(_WhittleFit):
         people. Needs the same features in the same order, units and
         polarity in everyone, in every modality, and eight or more people.
         Each person's maps come from their own cross-spectrum applied to
-        templates estimated on the other people. The screen uses the
-        starting responses. The directions are then recomputed at the
-        fitted responses and the fit repeated until the peak delays settle,
-        so the delay does not depend on the starting response.
+        templates estimated on the other people, at the starting responses.
       Either coupling fixes the selected directions and fits each person's
       amplitude along them in every modality, so n_factors is an upper
       bound. If nothing survives the screen the peak delay is NaN with
@@ -842,7 +841,8 @@ class GPAlign(_WhittleFit):
         With cross_modal_coupling="within_subject" and eight or more people,
         the default errors of the peak delays come from leaving out one
         person at a time, with t quantiles. Each refit starts from the full
-        fit, and search["leave_one_out"] has their delays.
+        fit. Leaving a person out also moves the delay that the maps would be
+        learned with, and search["leave_one_out"] has the delays after that.
         """
         hessian, robust = _uncertainty(uncertainty)
         if self.cross_modal_coupling == "within_subject" and not self._options["private"]:
@@ -899,17 +899,24 @@ class GPAlign(_WhittleFit):
         data = self._validate(data, responses)
         names = list(responses)
         kernels = {m: r.initial_kernel() for m, r in responses.items()}
-        series, maps, scores = project(data, names, kernels, o["n_factors"])
+        series, maps, scores, first = project(data, names, kernels, o["n_factors"])
+        # Only here are the responses independent of the recordings: once the
+        # delays are fitted, chance agreement would pass as coupling.
         p_value = evidence(scores)
         kept = np.flatnonzero(p_value <= LEVEL)
         used = kept if len(kept) else np.array([int(np.argmin(p_value))])
-        reduced = {
-            person: {
-                run: {m: TimeSeries(x[:, used], data[person][run][m].times) for m, x in v.items()}
-                for run, v in runs.items()
+
+        def reduced(series):
+            return {
+                person: {
+                    run: {
+                        m: TimeSeries(x[:, used], data[person][run][m].times) for m, x in v.items()
+                    }
+                    for run, v in runs.items()
+                }
+                for person, runs in series.items()
             }
-            for person, runs in series.items()
-        }
+
         model = GPAlign(
             n_factors=len(used),
             responses=responses,
@@ -920,9 +927,23 @@ class GPAlign(_WhittleFit):
             length_scale=o["length_scale"],
             reference=o["reference"],
         )
-        fit = model.fit(reduced, uncertainty=uncertainty if len(kept) else "none")
-        if len(kept) and uncertainty == "hessian" and len(reduced) >= FEWEST:
-            self._leave_one_out(model, reduced, fit)
+        fit = model.fit(reduced(series), uncertainty="none")
+        if len(kept):
+
+            def relearn(shifts):
+                series, maps, *_ = project(data, names, kernels, o["n_factors"], shifts, first)
+                return reduced(series), maps
+
+            step = max(
+                float(np.diff(v.times).mean())
+                for v in next(iter(next(iter(data.values())).values())).values()
+            )
+            fit, series, maps, shifts = model._relearn(
+                relearn, kernels, fit, SETTLED * step, uncertainty
+            )
+            if uncertainty == "hessian" and len(data) >= FEWEST:
+                slope = model._feedback(relearn, fit, shifts, step)
+                self._leave_one_out(model, series, fit, slope)
         fit.search["person_screen"] = dict(
             rank=len(kept),
             p_value=float(p_value.min()),
@@ -938,14 +959,83 @@ class GPAlign(_WhittleFit):
             fit.spectrum["lengths"] = np.full_like(fit.spectrum["lengths"], np.nan)
         return fit
 
+    def _moved(self, kernels, fit):
+        """How far each fitted peak delay is from the starting response's, beside the reference."""
+        by = {m: peak_delay(fit.kernels[m]) - peak_delay(k) for m, k in kernels.items()}
+        return {m: by[m] - by[self.reference] for m in kernels}
+
+    def _continue(self, data, fit):
+        """Fit other series from an earlier fit, without a search or errors."""
+        p, d = self._ready(data)
+        lik = self.likelihood
+        u = np.r_[p.to_unconstrained(_interior(p, fit.x[: lik.n])), fit.x[lik.n :]]
+        with single_threaded():
+            best = self._solve(lik, d, u)
+            return self._result(p, d, best, dict(objectives={}), False, False)
+
+    def _relearn(self, learn, kernels, fit, tolerance, uncertainty):
+        """Learn the maps again at the fitted delays until the delays stay.
+
+        Maps learned with a response keep the activity that fits its delay, so
+        one pass leaves the fit between the starting delay and that of the
+        recordings. The delays alone move: the width of a response also decides
+        which frequencies count, and following it can go back and forth.
+        """
+        shifts = dict.fromkeys(kernels, 0.0)
+        size = dict.fromkeys(kernels, 1.0)
+        last, searched, passes = dict.fromkeys(kernels, 0.0), False, 0
+        while True:
+            goal = self._moved(kernels, fit)
+            gap = {m: goal[m] - shifts[m] for m in kernels}
+            settled = max(map(abs, gap.values())) <= tolerance
+            if searched and (settled or passes >= PASSES):
+                break
+            if not settled and passes < PASSES:
+                for m in kernels:
+                    # Turned back: the delays that agree lie in between.
+                    size[m] *= 0.5 if gap[m] * last[m] < 0 else 1.0
+                    shifts[m] += size[m] * gap[m]
+                last, passes, searched = gap, passes + 1, False
+                data, maps = learn(shifts)
+                fit = self._continue(data, fit)
+            else:
+                if not passes:
+                    data, maps = learn(shifts)
+                fit, searched = self.fit(data, uncertainty=uncertainty), True
+        fit.search["relearned"] = dict(passes=passes, settled=settled, gap=gap)
+        if not settled:
+            warnings.warn(
+                "The peak delays still change when the maps are learned again at them (by "
+                + ", ".join(f"{m} {v:+.2g}" for m, v in gap.items() if v)
+                + ").",
+                stacklevel=4,
+            )
+        return fit, data, maps, shifts
+
+    def _feedback(self, learn, fit, shifts, step):
+        """How much the fitted delays follow the delays that the maps are learned with."""
+        slope = np.zeros((len(fit.peak_delay),) * 2)
+        for j, (m, delay) in enumerate(fit.peak_delay.items()):
+            if m == self.reference:
+                continue
+            by = delay.se if np.isfinite(delay.se) and delay.se > 0 else step / 4
+            ends = []
+            for sign in (1, -1):
+                moved = self._continue(learn(dict(shifts, **{m: shifts[m] + sign * by}))[0], fit)
+                ends.append(np.array([moved.peak_delay[q].value for q in fit.peak_delay]))
+            slope[:, j] = (ends[0] - ends[1]) / (2 * by)
+        return slope
+
     @staticmethod
-    def _leave_one_out(model, data, fit):
+    def _leave_one_out(model, data, fit, slope):
         """Replace the errors of the peak delays by those of a jackknife over people.
 
         The curvature takes the maps as known, and participant scores only
         see small changes of the fit. With learned maps a few people carry
         much of the evidence and leaving one out moves the delay further.
         The maps are each person's own, so only the last fit is repeated.
+        They would also be learned at another delay, which moves the delay
+        further: ``slope`` is the part of a move that comes back.
         """
         people = list(data)
         values = {m: [] for m in fit.peak_delay}
@@ -983,8 +1073,16 @@ class GPAlign(_WhittleFit):
             for m, delay in part.peak_delay.items():
                 values[m].append(delay.value if best["settled"] else np.nan)
         n = len(people)
+        x = np.array(list(values.values()))
+        centre = x.mean(1, keepdims=True)
+        if np.linalg.eigvals(slope).real.max() < 1:
+            x = centre + np.linalg.solve(np.eye(len(x)) - slope, x - centre)
+        else:
+            x = np.full_like(x, np.nan)
+        values = dict(zip(values, x))
+        fit.search["relearned"]["slope"] = slope
         for m, delay in fit.peak_delay.items():
-            x = np.array(values[m])
+            x = values[m]
             delay.se = float(np.sqrt((n - 1) / n * np.sum((x - x.mean()) ** 2)))
             delay.df = n - 1
         fit.search["leave_one_out"] = {m: dict(zip(people, x)) for m, x in values.items()}

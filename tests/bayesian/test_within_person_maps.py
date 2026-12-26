@@ -104,9 +104,13 @@ def test_errors_come_from_leaving_people_out():
     assert list(left) == list(data) and delay.df == len(data) - 1
     x = np.array(list(left.values()))
     assert delay.se == pytest.approx(np.sqrt(7 / 8 * np.sum((x - x.mean()) ** 2)))
-    # A warm refit reaches the solution of a separate fit of the same series.
+    # Undo the share of each move that comes back through the maps. A warm refit
+    # then reaches the solution of a separate fit of the same series.
+    slope = fit.search["relearned"]["slope"][0, 0]
+    left = {s: x.mean() + (v - x.mean()) * (1 - slope) for s, v in left.items()}
     names, kernels = ["eeg", "fmri"], {"eeg": Identity(), "fmri": DilatedDoubleGamma()}
-    series = project(data, names, kernels, 1)[0]
+    shift = delay.value - peak_delay(kernels["fmri"])
+    series = project(data, names, kernels, 1, {"fmri": shift})[0]
     for s in ("s0", "s5"):  # s0 holds the sign anchor
         rest = {
             q: {"run": {m: TimeSeries(x, data[q]["run"][m].times) for m, x in v["run"].items()}}
@@ -116,4 +120,25 @@ def test_errors_come_from_leaving_people_out():
         alone = GPAlign(n_factors=1, responses={m: NAMED[m] for m in names}).fit(
             rest, uncertainty="none"
         )
-        assert left[s] == pytest.approx(alone.peak_delay["fmri"].value, abs=0.01)
+        assert left[s] == pytest.approx(alone.peak_delay["fmri"].value, abs=0.02)
+
+
+def test_moving_a_recording_moves_the_delay_as_far():
+    """Maps learned once at the starting response hold the delay back near it."""
+    data = recordings(5, share=0.25)
+
+    def moved(by):
+        return {
+            s: {
+                "run": dict(
+                    v["run"], fmri=TimeSeries(v["run"]["fmri"].values, v["run"]["fmri"].times + by)
+                )
+            }
+            for s, v in data.items()
+        }
+
+    # Times are exact here, so only the starting response stays behind.
+    fits = [model(n_factors=1).fit(moved(by), uncertainty="none") for by in (-2.0, 0.0)]
+    assert all(f.search["relearned"]["settled"] for f in fits)
+    early, late = (f.peak_delay["fmri"].value for f in fits)
+    assert late - early == pytest.approx(2.0, abs=0.1)
