@@ -9,6 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Delays with `cross_modal_coupling="within_subject"` depend much less on
+  the starting response.** The maps were learned once, at the starting
+  response, and held the delay back near it. They are now learned again at the
+  fitted delays until these settle. We moved the fMRI by 2.1 s in real
+  recordings (NATVIEW). With EEG, pupil and fMRI during a checkerboard the
+  delay used to move by 1.2 s and now moves by 1.6 to 1.8 s, with a standard
+  error of 0.5 to 0.8 s. With pupil and fMRI during a movie, moving the fMRI
+  earlier shortened it by 1.1 s and now by 2.0 s. **Refit results that use this
+  coupling.** The fits take about 1.7 times as long.
+- The intervals include that leaving a person out also moves the delay at which
+  the maps are learned. With a known response added to real resting fMRI at 15,
+  25 and 50% of the variance along one map, the 95% interval held the true
+  delay in 84 of 90 data sets. The typical error fell from 0.41 to 0.34 s at
+  15% and from 0.17 to 0.12 s at 25%, and stayed at 0.10 s at 50%.
+
+### Added
+
+- `fit.search["relearned"]` has the number of passes, whether the delays
+  settled and what still changed. A warning says so if they did not settle.
+
 ## [0.4.4] — 2026-12-25
 
 ### Fixed

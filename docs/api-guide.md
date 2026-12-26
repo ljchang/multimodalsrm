@@ -504,18 +504,17 @@ assumes the least.
 plausibly repeat, use `"across_subject"`: it pools the maps and finds much
 weaker coupling. We added a known response to real resting fMRI (NATVIEW, 21
 people). When a quarter of the variance along one map was coupled, the typical
-error was 0.03 s with `"across_subject"` and 0.2 s with `"within_subject"`. At
+error was 0.03 s with `"across_subject"` and 0.1 s with `"within_subject"`. At
 5% it was 0.07 s, while `"within_subject"` found the coupling in 10 of 30
 data sets and its delays were unreliable.
 
 `"within_subject"` learns each map from part of a recording and reads out
-another part, so the maps must hold for the whole recording. It keeps the
-activity that best fits a haemodynamic delay near the starting response. If a
-recording holds several related signals, the delay belongs to that one.
-The delay can still lean towards the starting response, and the interval does
-not include this. To check, move one modality in time by a known amount and
-refit: the delay should move by the same amount. In one real movie data set
-(pupil and fMRI), moving the fMRI 2.1 s earlier shortened it by only 1.1 s.
+another part, so the maps must hold for the whole recording. They are learned
+at the starting response first, then again at the fitted delays until these
+settle. If a recording holds several related signals, the delay belongs to the
+one reached from the starting response. To check a delay, move one modality in
+time by a known amount and refit: the delay should move by the same amount,
+within its interval. `fit.search["relearned"]` tells whether the delays settled.
 With eight or more people its default intervals come from leaving out one
 person at a time.
 

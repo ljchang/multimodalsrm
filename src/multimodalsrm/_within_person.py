@@ -13,6 +13,8 @@ SHORTEST = 8  # samples of the slowest clock in a stretch
 LEVEL = 0.01
 FLIPS = 999
 FEWEST = 8  # people for errors from leaving one out
+PASSES = 20  # times that the maps are learned again at the fitted delays
+SETTLED = 0.01  # change of a delay between passes, in samples of the slowest clock
 
 
 class _Stretch:
@@ -39,7 +41,12 @@ def _clocks(runs, names):
     return out
 
 
-def _moments(stretches, names, step, kernels, readouts):
+def _delayed(kernel, by):
+    """The transfer function of a response moved ``by`` seconds."""
+    return lambda omega: transfer_function(kernel, omega) * np.exp(-1j * omega * by)
+
+
+def _moments(stretches, names, step, responses, readouts):
     """Cross-moments between the views after a linear readout, over positive frequencies.
 
     Each view passes through the other view's response, so that activity
@@ -49,7 +56,7 @@ def _moments(stretches, names, step, kernels, readouts):
     out = {pair: 0.0 for pair in combinations(range(len(names)), 2)}
     for s in stretches:
         omega = 2 * np.pi * np.arange(1, (s.samples + 1) // 2) / (s.samples * step)
-        gain = [transfer_function(kernels[m], omega) for m in names]
+        gain = [response(omega) for response in responses]
         spectra = [
             np.fft.rfft(read(x), axis=0)[1 : len(omega) + 1]
             * np.exp(-1j * omega * t0)[:, None]
@@ -62,7 +69,7 @@ def _moments(stretches, names, step, kernels, readouts):
     return out
 
 
-def _learn(stretches, names, step, kernels, count):
+def _learn(stretches, names, step, responses, count):
     """Leading canonical pairs: per view the feature mean and unit-variance weights."""
     samples = sum(s.samples for s in stretches)
     means, bases, scales, readouts = [], [], [], []
@@ -81,7 +88,7 @@ def _learn(stretches, names, step, kernels, count):
         bases.append(vt)
         scales.append(scale)
         readouts.append(lambda y, m=mean, v=vt, d=scale: ((y - m) @ v.T) * d)
-    blocks = _moments(stretches, names, step, kernels, readouts)
+    blocks = _moments(stretches, names, step, responses, readouts)
     if len(names) > 2:
         # Each pair counts alike, whatever its gain and number of frequencies.
         blocks = {k: b / max(np.linalg.norm(b), np.finfo(float).tiny) for k, b in blocks.items()}
@@ -111,7 +118,7 @@ def _match(stretches, means, weights, reference):
     return [w[:, order] * sign for w in weights]
 
 
-def project(data, names, kernels, count):
+def project(data, names, kernels, count, shifts=None, first=None):
     """Reduce each person's recordings to ``count`` series per view.
 
     Every stretch of a recording is read out with maps learned from the rest
@@ -119,11 +126,17 @@ def project(data, names, kernels, count):
     the noise in which the views happen to agree with the starting response:
     without any coupling, they find that response's delay.
 
+    shifts moves the responses that the maps are learned with, in seconds by
+    view. first holds the weights of an earlier call, whose order and signs
+    the pairs then keep.
+
     Returns the series by person, run and view, the maps by person and view,
-    and the evidence: for each pair the held-out cross-moment by person and
-    stretch.
+    the evidence (for each pair the held-out cross-moment by person and
+    stretch) and the weights learned from whole recordings.
     """
-    series, maps, scores = {}, {}, {}
+    series, maps, scores, learned = {}, {}, {}, {}
+    shifts = shifts or {}
+    responses = [_delayed(kernels[m], shifts.get(m, 0.0)) for m in names]
     for person, runs in data.items():
         clocks = _clocks(runs, names)
         pieces = []
@@ -134,9 +147,12 @@ def project(data, names, kernels, count):
             edges = np.linspace(0, n, folds + 1).astype(int)
             pieces += [(key, int(a), int(b)) for a, b in zip(edges, edges[1:])]
         step = max(c[2] for c in clocks.values())
-        reach = max(float(kernels[m].support[1]) for m in names)
+        reach = max(float(kernels[m].support[1]) + shifts.get(m, 0.0) for m in names)
         whole = [_Stretch(runs[key], names, r, 0, n) for key, (r, n, _) in clocks.items()]
-        reference = _learn(whole, names, step, kernels, count)
+        reference = _learn(whole, names, step, responses, count)
+        if first is not None:
+            reference = reference[0], _match(whole, *reference, first[person])
+        learned[person] = reference
         series[person] = {
             key: {m: np.zeros((len(runs[key][m].times), count)) for m in names} for key in runs
         }
@@ -156,7 +172,7 @@ def project(data, names, kernels, count):
                 ]
             if not rest:
                 raise ValueError("within_subject maps need 20 or more slow samples in a single run")
-            means, weights = _learn(rest, names, step, kernels, count)
+            means, weights = _learn(rest, names, step, responses, count)
             weights = _match(rest, means, weights, reference)
             ratios = clocks[key][0]
             for m, r, mean, w in zip(names, ratios, means, weights):
@@ -167,7 +183,7 @@ def project(data, names, kernels, count):
                 lambda x, m=mean, w=w: (lambda z: z - z.mean(0))((x - m) @ w)
                 for mean, w in zip(means, weights)
             ]
-            blocks = _moments([here], names, step, kernels, readouts)
+            blocks = _moments([here], names, step, responses, readouts)
             held.append(sum(np.diag(block) for block in blocks.values()))
         scores[person] = np.array(held)
         # How the activity appears in the features, from the whole recording.
@@ -176,7 +192,7 @@ def project(data, names, kernels, count):
             x = np.concatenate([s.values[j] for s in whole])
             x = x - x.mean(0)
             maps[person][m] = x.T @ (x @ reference[1][j]) / len(x)
-    return series, maps, scores
+    return series, maps, scores, learned
 
 
 def evidence(scores):
