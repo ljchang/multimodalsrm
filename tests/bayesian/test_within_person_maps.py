@@ -145,19 +145,29 @@ def test_moving_a_recording_moves_the_delay_as_far():
 
 
 def test_one_unsettled_refit_is_named_alone(monkeypatch):
-    data, solve, refits = recordings(4), GPAlign._solve, []
+    data = recordings(4)
+    ready, solve, calls = GPAlign._ready, GPAlign._solve, []
 
-    def third_fails(self, lik, *args, **kwargs):
+    def refit(self, series):
+        if len(series) == len(data) - 1:
+            calls.append(0)
+        return ready(self, series)
+
+    def unsettled(self, lik, *args, **kwargs):
         best = solve(self, lik, *args, **kwargs)
         if lik.people == len(data) - 1:
-            refits.append(None)
-            if len(refits) == 3:
+            calls[-1] += 1
+            if len(calls) == 1 and calls[-1] == 1:
+                best.update(settled=False, stop="converged")  # goes on from there
+            if len(calls) == 3:
                 best.update(settled=False, stop="budget")
         return best
 
-    monkeypatch.setattr(GPAlign, "_solve", third_fails)
+    monkeypatch.setattr(GPAlign, "_ready", refit)
+    monkeypatch.setattr(GPAlign, "_solve", unsettled)
     with pytest.warns(UserWarning, match="the fit without s2 did not converge"):
         fit = model(n_factors=1).fit(data)
+    assert len(calls) == len(data) and calls[0] == 2 and calls[2] == 1
     left = fit.search["leave_one_out"]["fmri"]
     assert [s for s, x in left.items() if np.isnan(x)] == ["s2"]
     assert np.isnan(fit.peak_delay["fmri"].se)
