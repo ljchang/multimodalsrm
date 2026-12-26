@@ -112,7 +112,11 @@ def alignment_report(fit, lik, runs, bands):
         for (s, _, _), w in zip(fit.keys, fit.loadings):
             energy[names.index(s)] += np.outer(w, w)
         axes, spectra = _individual_spectra(
-            runs, frequencies, energy, fit.common_rank, pooled="spatial_screen" in fit.search
+            runs,
+            frequencies,
+            energy,
+            fit.common_rank if fit._patterns is None else None,
+            pooled="spatial_screen" in fit.search,
         )
         rotation = dict(zip(names, axes))
     else:

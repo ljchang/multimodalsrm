@@ -1,0 +1,119 @@
+"""Maps of each person's own, read out from recordings they were not learned from."""
+
+import numpy as np
+import pytest
+
+from multimodalsrm import DilatedDoubleGamma, Gamma, Identity, TimeSeries
+from multimodalsrm._within_person import evidence, project
+from multimodalsrm.bayesian.whittle import _matern32, _respond
+from multimodalsrm.gp_align import GPAlign
+from multimodalsrm.lags import peak_delay
+
+FMRI = DilatedDoubleGamma(lag=1.5)  # peaks at 6.5 s, away from the 5 s template
+NAMED = {"eeg": "identity", "pupil": "pupil", "fmri": "hrf"}
+
+
+def recordings(seed, *, people=8, share=0.5, duration=240, views=("eeg", "fmri")):
+    """People with maps of their own. ``share`` of each view's activity is coupled."""
+    kernels = {
+        "eeg": (Identity(), 0.5, 12),
+        "pupil": (Gamma(6.0, 0.2, 0.0), 0.5, 3),
+        "fmri": (FMRI, 2.0, 15),
+    }
+    rng = np.random.default_rng(seed)
+    grid = np.arange(-40, duration + 10, 0.05)
+    data = {}
+    for i in range(people):
+        latent = _matern32(rng, grid, 3.0, 1)
+        data[f"s{i}"] = {"run": {}}
+        for m in views:
+            kernel, dt, n = kernels[m]
+            times = np.arange(round(duration / dt)) * dt
+            common = _respond(kernel, latent, grid, times)
+            own = _matern32(rng, times, 3.0, 1)
+            x = np.sqrt(share) * common / common.std() * rng.normal(size=n)
+            x = x + np.sqrt(1 - share) * own / own.std() * rng.normal(size=n)
+            x = x + rng.normal(size=(len(times), n))
+            data[f"s{i}"]["run"][m] = TimeSeries(x, times)
+    return data
+
+
+def model(views=("eeg", "fmri"), **options):
+    responses = {m: NAMED[m] for m in views}
+    return GPAlign(responses=responses, cross_modal_coupling="within_subject", **options)
+
+
+def test_recovers_a_delay_away_from_the_starting_response():
+    data = recordings(0)
+    fit = model(n_factors=1).fit(data)
+    delay = fit.peak_delay["fmri"]
+    assert fit.common_rank == 1
+    assert abs(delay.value - peak_delay(FMRI)) < 0.4
+    # Maps are given in the features, one per person.
+    assert fit.maps["s0"]["eeg"].shape == (12, 1) and fit.maps["s0"]["fmri"].shape == (15, 1)
+    assert fit.search["person_screen"]["rank"] == 1
+
+
+def test_no_direction_without_coupling():
+    fits = [model(n_factors=1).fit(recordings(s, share=0.0), uncertainty="none") for s in range(4)]
+    assert [f.common_rank for f in fits] == [0] * 4
+    for fit in fits:
+        assert np.isnan(fit.peak_delay["fmri"].value)
+        assert fit.peak_delay["fmri"].status == "no common direction"
+        assert "no common direction" in fit.summary()
+
+
+def test_three_modalities():
+    views = ("eeg", "pupil", "fmri")
+    fit = model(views, n_factors=1).fit(recordings(1, views=views))
+    assert fit.common_rank == 1
+    assert abs(fit.peak_delay["fmri"].value - peak_delay(FMRI)) < 0.4
+    assert abs(fit.peak_delay["pupil"].value - peak_delay(Gamma(6.0, 0.2, 0.0))) < 0.3
+
+
+def test_a_stretch_does_not_shape_its_own_readout():
+    """Changing the first quarter of a recording changes the maps of the others, not its own."""
+    data = recordings(2, people=1)
+    views = data["s0"]["run"]
+    kernels = {"eeg": Identity(), "fmri": DilatedDoubleGamma()}
+    names, first = ["eeg", "fmri"], slice(0, 30)
+    before = project(data, names, kernels, 1)[0]["s0"]["run"]["fmri"][first, 0]
+    x = np.array(views["fmri"].values)
+    x[first] *= 3
+    changed = {"s0": {"run": dict(views, fmri=TimeSeries(x, views["fmri"].times))}}
+    after = project(changed, names, kernels, 1)[0]["s0"]["run"]["fmri"][first, 0]
+    assert abs(np.corrcoef(before, after)[0, 1]) > 1 - 1e-10
+
+
+def test_evidence_counts_people():
+    same = {f"s{i}": np.full((4, 1), 1.0) for i in range(12)}
+    split = {f"s{i}": np.full((4, 1), (-1.0) ** i) for i in range(12)}
+    assert evidence(same)[0] < 0.01 < 0.2 < evidence(split)[0]
+
+
+def test_short_recordings_are_refused():
+    with pytest.raises(ValueError, match="slow samples"):
+        model(n_factors=1).fit(recordings(3, duration=24))
+
+
+def test_errors_come_from_leaving_people_out():
+    data = recordings(4)
+    fit = model(n_factors=1).fit(data)
+    delay = fit.peak_delay["fmri"]
+    left = fit.search["leave_one_out"]["fmri"]
+    assert list(left) == list(data) and delay.df == len(data) - 1
+    x = np.array(list(left.values()))
+    assert delay.se == pytest.approx(np.sqrt(7 / 8 * np.sum((x - x.mean()) ** 2)))
+    # A warm refit reaches the solution of a separate fit of the same series.
+    names, kernels = ["eeg", "fmri"], {"eeg": Identity(), "fmri": DilatedDoubleGamma()}
+    series = project(data, names, kernels, 1)[0]
+    for s in ("s0", "s5"):  # s0 holds the sign anchor
+        rest = {
+            q: {"run": {m: TimeSeries(x, data[q]["run"][m].times) for m, x in v["run"].items()}}
+            for q, v in series.items()
+            if q != s
+        }
+        alone = GPAlign(n_factors=1, responses={m: NAMED[m] for m in names}).fit(
+            rest, uncertainty="none"
+        )
+        assert left[s] == pytest.approx(alone.peak_delay["fmri"].value, abs=0.01)

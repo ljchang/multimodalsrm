@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Delays with `cross_modal_coupling="within_subject"` no longer lean
+  towards the starting response.** Each person's maps were learned from the
+  recording that was then fitted, so they picked up noise that agreed with the
+  starting response. Each quarter of a recording is now read out with maps
+  learned from the rest. **Refit results that use this coupling.** Fits with
+  `private` factors still use the earlier maps.
+- **Its intervals cover the true delay more often.** The errors took the
+  learned maps as known. With eight or more people they now come from
+  leaving out one person at a time. We added a known response to real resting
+  fMRI (NATVIEW, 21 people), at 15, 25 and 50% of the variance along one map.
+  The 95% interval held the true delay in 85 of 90 new data sets built from the same people. These fits
+  take about three times as long. `uncertainty="none"` skips the interval.
+
+### Changed
+
+- `"within_subject"` tests whether the held-out coupling is above chance across
+  people, or across parts of the recordings with fewer than eight. It needs 16 or
+  more samples of the slowest modality in every run, 20 if there is only one.
+  `fit.screen` has the p-values.
+
 ## [0.4.3] — 2026-12-25
 
 ### Fixed

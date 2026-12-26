@@ -17,6 +17,7 @@ from ._parcel_alignment import ParcelAlignment, fit_alignment, parcel_indices
 from ._projected_pairing import ProjectedPairingResult
 from ._response_pooling import ResponsePool
 from ._spatial_factors import SpatialWhittle
+from ._within_person import FEWEST, LEVEL, evidence, project
 from .bayesian._backend import runtime, single_threaded
 from .bayesian._curvature import equilibrated
 from .bayesian.fitting import initial_points
@@ -31,7 +32,7 @@ from .bayesian.whittle import (
     _WhittleFit,
 )
 from .bayesian.whittle_likelihood import CoherentWhittle
-from .data import normalize_data
+from .data import TimeSeries, normalize_data
 from .kernels import Gaussian, Identity, Response
 
 # Without a length_scale: the centre of the learned spectra's ranges, and
@@ -99,6 +100,7 @@ class GPAlignResult:
     private_loadings: dict = field(default_factory=dict)
     private_lengths: dict = field(default_factory=dict)
     alignment: ParcelAlignment | None = field(default=None, repr=False)
+    _patterns: dict | None = field(default=None, repr=False)
 
     @cached_property
     def _posterior(self):
@@ -135,7 +137,13 @@ class GPAlignResult:
         out = {}
         for (person, modality, _), row in zip(self.keys, np.asarray(self.loadings)):
             out.setdefault(person, {}).setdefault(modality, []).append(row)
-        return {s: {m: np.array(rows) for m, rows in views.items()} for s, views in out.items()}
+        out = {s: {m: np.array(rows) for m, rows in views.items()} for s, views in out.items()}
+        if self._patterns is None:
+            return out
+        # The fit's features are the series that these maps read out.
+        return {
+            s: {m: self._patterns[s][m] @ w for m, w in views.items()} for s, views in out.items()
+        }
 
     @property
     def time_courses(self):
@@ -157,7 +165,7 @@ class GPAlignResult:
     @property
     def screen(self):
         """Outcome of the cross-modal screen, or None when maps are not coupled."""
-        return self.search.get("spatial_screen")
+        return self.search.get("spatial_screen", self.search.get("person_screen"))
 
     def summary(self):
         """A short plain-text description of the fit."""
@@ -286,10 +294,15 @@ class GPAlign(_WhittleFit):
 
     cross_modal_coupling: how the spatial maps tie the modalities together.
       "none" (default): every map is fitted freely.
-      "within_subject": within each person, keep pairs of directions (one per
-        modality) whose time courses move together more than in 99 phase
-        rotations, by spectral CCA on leading PCs filtered by the other
-        views' initial responses. Features need not match across people.
+      "within_subject": each person has maps of their own, one direction per
+        modality and factor, chosen because their time courses move together
+        given the starting responses. Each quarter of a recording is read
+        out with maps learned from the rest of that person's recordings.
+        Factors whose held-out coupling is above chance are kept. Features
+        need not match across people. Needs 16 or more samples of the
+        slowest modality in every run, 20 if there is only one, and assumes
+        that the maps hold for the whole recording. With private= the
+        directions come from each whole recording instead.
       "across_subject": keep directions whose cross-modal map repeats across
         people. Needs the same features in the same order, units and
         polarity in everyone, in every modality, and eight or more people.
@@ -825,8 +838,15 @@ class GPAlign(_WhittleFit):
         and can be expensive. "robust" uses participant influences and t
         quantiles, conditional on the recording, and needs two or more people.
         "none" skips uncertainty, for very large exploratory fits.
+
+        With cross_modal_coupling="within_subject" and eight or more people,
+        the default errors of the peak delays come from leaving out one
+        person at a time, with t quantiles. Each refit starts from the full
+        fit, and search["leave_one_out"] has their delays.
         """
         hessian, robust = _uncertainty(uncertainty)
+        if self.cross_modal_coupling == "within_subject" and not self._options["private"]:
+            return self._fit_within(data, uncertainty)
         p, d = self._ready(data)
         lik = self.likelihood
         data = self._validated(data)
@@ -871,6 +891,110 @@ class GPAlign(_WhittleFit):
                 for timing in result.peak_delay.values():
                     timing.status += f" ({warning})"
         return result
+
+    def _fit_within(self, data, uncertainty):
+        """Fit the series that each person's own maps read out of their recordings."""
+        o = self._options
+        responses = o["responses"]
+        data = self._validate(data, responses)
+        names = list(responses)
+        kernels = {m: r.initial_kernel() for m, r in responses.items()}
+        series, maps, scores = project(data, names, kernels, o["n_factors"])
+        p_value = evidence(scores)
+        kept = np.flatnonzero(p_value <= LEVEL)
+        used = kept if len(kept) else np.array([int(np.argmin(p_value))])
+        reduced = {
+            person: {
+                run: {m: TimeSeries(x[:, used], data[person][run][m].times) for m, x in v.items()}
+                for run, v in runs.items()
+            }
+            for person, runs in series.items()
+        }
+        model = GPAlign(
+            n_factors=len(used),
+            responses=responses,
+            priors=o["priors"],
+            latent=self.latent,
+            response_delay=self.response_delay,
+            noise=o["noise"],
+            length_scale=o["length_scale"],
+            reference=o["reference"],
+        )
+        fit = model.fit(reduced, uncertainty=uncertainty if len(kept) else "none")
+        if len(kept) and uncertainty == "hessian" and len(reduced) >= FEWEST:
+            self._leave_one_out(model, reduced, fit)
+        fit.search["person_screen"] = dict(
+            rank=len(kept),
+            p_value=float(p_value.min()),
+            p_values=p_value,
+            templates={m: k.metadata for m, k in kernels.items()},
+        )
+        fit.common_rank = len(kept)
+        fit._patterns = {s: {m: x[:, used] for m, x in v.items()} for s, v in maps.items()}
+        if not len(kept):
+            for m in fit.peak_delay:
+                fit.peak_delay[m] = Timing(np.nan, np.nan, "no common direction")
+            fit.loadings = np.zeros_like(fit.loadings)
+            fit.spectrum["lengths"] = np.full_like(fit.spectrum["lengths"], np.nan)
+        return fit
+
+    @staticmethod
+    def _leave_one_out(model, data, fit):
+        """Replace the errors of the peak delays by those of a jackknife over people.
+
+        The curvature takes the maps as known, and participant scores only
+        see small changes of the fit. With learned maps a few people carry
+        much of the evidence and leaving one out moves the delay further.
+        The maps are each person's own, so only the last fit is repeated.
+        """
+        people = list(data)
+        values = {m: [] for m in fit.peak_delay}
+        whole, tail = model.problem, fit.x[model.likelihood.n :]
+        slices = model.likelihood.slices
+        for left in people:
+            rest = [s for s in people if s != left]
+            # Equal names keep the compiled model where the clocks agree.
+            names = {f"p{i}": s for i, s in enumerate(rest)}
+            p, d = model._ready({new: data[s] for new, s in names.items()})
+            lik = model.likelihood
+            # Start from the fit of everybody, without this person's own terms.
+            x = np.array(
+                [
+                    fit.x[whole.indices[(n[0], names[n[1]], *n[2:])]]
+                    if n[0] in ("loading", "offset", "noise")
+                    else fit.x[whole.indices[n]]
+                    for n in p.names
+                ]
+            )
+            if lik.K == 1 and x[p.indices["loading", *p.anchor]] < 0:
+                first = [i for i, n in enumerate(p.names) if n[:2] == ("loading", p.anchor[0])]
+                x[first] *= -1
+            extra = lik.start_extras()
+            for name, part in slices.items():
+                own = whole.groups if name == "tau2" else whole.keys if name == "V" else None
+                keep = slice(None) if own is None else [k[0] != left for k in own]
+                extra[lik.slices[name]] = tail[part][keep]
+            with single_threaded():
+                best = model._solve(lik, d, np.r_[p.to_unconstrained(_interior(p, x)), extra])
+                if best["stop"] == "converged" and not best["settled"]:
+                    # Stopped by a tiny decrease with a slope left: go on from there.
+                    best = model._solve(lik, d, best["u"])
+                part = model._result(p, d, best, dict(objectives={}), False, False)
+            for m, delay in part.peak_delay.items():
+                values[m].append(delay.value if best["settled"] else np.nan)
+        n = len(people)
+        for m, delay in fit.peak_delay.items():
+            x = np.array(values[m])
+            delay.se = float(np.sqrt((n - 1) / n * np.sum((x - x.mean()) ** 2)))
+            delay.df = n - 1
+        fit.search["leave_one_out"] = {m: dict(zip(people, x)) for m, x in values.items()}
+        lost = [s for i, s in enumerate(people) if any(np.isnan(x[i]) for x in values.values())]
+        if lost:
+            warnings.warn(
+                f"No interval for the peak delays: the fit without {', '.join(map(str, lost))} "
+                "did not converge.",
+                stacklevel=4,
+            )
 
     def _agreement(self, data, row, rank):
         """How far people share the time course of each linked direction.

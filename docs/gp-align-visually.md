@@ -110,7 +110,7 @@ Each cell shows three people (P1 to P3), one factor's time course and its map ov
 Repeating maps need the same features in everyone, in every modality, and eight or more people. Each person then has the group's map, learned from the other people, at a strength of their own. Further options sit between the cells:
 
 - `latent="partial"` sums a shared and an idiosyncratic time course with the same maps and responses. Each part has its own time scale.
-- `cross_modal_coupling="within_subject"` keeps, in each person, pairs of directions that move together across modalities more than chance. Features need not match across people.
+- `cross_modal_coupling="within_subject"` gives each person maps of their own, learned from the other parts of their recordings, and keeps those that move together across modalities more than chance. Features need not match across people.
 - `response_delay="partial"` lets each person's response deviate from the group's and estimates the spread.
 
 With idiosyncratic time courses, synchrony across people is not assumed. It is measured after fitting and returned by `fit.report()`, by factor and frequency band.
