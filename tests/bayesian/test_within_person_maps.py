@@ -142,3 +142,30 @@ def test_moving_a_recording_moves_the_delay_as_far():
     assert all(f.search["relearned"]["settled"] for f in fits)
     early, late = (f.peak_delay["fmri"].value for f in fits)
     assert late - early == pytest.approx(2.0, abs=0.1)
+
+
+def test_one_unsettled_refit_is_named_alone(monkeypatch):
+    data, solve, refits = recordings(4), GPAlign._solve, []
+
+    def third_fails(self, lik, *args, **kwargs):
+        best = solve(self, lik, *args, **kwargs)
+        if lik.people == len(data) - 1:
+            refits.append(None)
+            if len(refits) == 3:
+                best.update(settled=False, stop="budget")
+        return best
+
+    monkeypatch.setattr(GPAlign, "_solve", third_fails)
+    with pytest.warns(UserWarning, match="the fit without s2 did not converge"):
+        fit = model(n_factors=1).fit(data)
+    left = fit.search["leave_one_out"]["fmri"]
+    assert [s for s, x in left.items() if np.isnan(x)] == ["s2"]
+    assert np.isnan(fit.peak_delay["fmri"].se)
+
+
+def test_no_interval_when_the_delay_follows_the_maps(monkeypatch):
+    monkeypatch.setattr(GPAlign, "_feedback", lambda *args: np.array([[1.2]]))
+    with pytest.warns(UserWarning, match="as far as the delay that the maps are learned with"):
+        fit = model(n_factors=1).fit(recordings(4))
+    assert np.isfinite(list(fit.search["leave_one_out"]["fmri"].values())).all()
+    assert np.isnan(fit.peak_delay["fmri"].se)

@@ -1074,23 +1074,27 @@ class GPAlign(_WhittleFit):
                 values[m].append(delay.value if best["settled"] else np.nan)
         n = len(people)
         x = np.array(list(values.values()))
-        centre = x.mean(1, keepdims=True)
-        if np.linalg.eigvals(slope).real.max() < 1:
-            x = centre + np.linalg.solve(np.eye(len(x)) - slope, x - centre)
-        else:
-            x = np.full_like(x, np.nan)
-        values = dict(zip(values, x))
+        kept = np.isfinite(x).all(0)
+        damped = np.linalg.eigvals(slope).real.max() < 1
+        if damped and kept.any():
+            centre = x[:, kept].mean(1, keepdims=True)
+            x[:, kept] = centre + np.linalg.solve(np.eye(len(x)) - slope, x[:, kept] - centre)
         fit.search["relearned"]["slope"] = slope
-        for m, delay in fit.peak_delay.items():
-            x = values[m]
-            delay.se = float(np.sqrt((n - 1) / n * np.sum((x - x.mean()) ** 2)))
+        fit.search["leave_one_out"] = {m: dict(zip(people, row)) for m, row in zip(values, x)}
+        for delay, row in zip(fit.peak_delay.values(), x):
+            delay.se = float(np.sqrt((n - 1) / n * np.sum((row - row.mean()) ** 2)))
+            delay.se = delay.se if damped else np.nan
             delay.df = n - 1
-        fit.search["leave_one_out"] = {m: dict(zip(people, x)) for m, x in values.items()}
-        lost = [s for i, s in enumerate(people) if any(np.isnan(x[i]) for x in values.values())]
-        if lost:
+        if not kept.all():
+            lost = ", ".join(str(s) for s, k in zip(people, kept) if not k)
             warnings.warn(
-                f"No interval for the peak delays: the fit without {', '.join(map(str, lost))} "
-                "did not converge.",
+                f"No interval for the peak delays: the fit without {lost} did not converge.",
+                stacklevel=4,
+            )
+        if not damped:
+            warnings.warn(
+                "No interval for the peak delays: they move at least as far as the delay that the "
+                "maps are learned with, so the recordings do not determine them.",
                 stacklevel=4,
             )
 
