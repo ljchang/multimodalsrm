@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.6] — 2026-12-27
+
 ### Added
 
 - **`fit.mean_delay`, the average delay of each response with its own
@@ -17,9 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a 10 s latent and 12 people. The 95% intervals of the pupil's average delay
   held the truth in 109 of 120 datasets with `"within_subject"` maps, 134 of
   140 with `"across_subject"` maps and 57 of 60 without coupling. Those of its
-  peak did in 63, 99 and 44. For skin conductance and fMRI the two do equally
-  well. **Report the average delay of a pupil response unless the activity is
-  fast.** Fitted responses and peak delays have not changed.
+  peak did in 63, 99 and 44. For skin conductance and fMRI the intervals of the
+  two do about equally well, but with a latent of 1 or 3 s the average delay of
+  skin conductance has a larger error than its peak. **Report the average delay
+  of a pupil response unless the activity is fast.** Fitted responses and peak delays have not changed.
 - `mean_delay(kernel)` gives the average delay of any response.
 
 ### Changed
@@ -993,7 +996,8 @@ Test evidence belongs to the integration record and corresponding CI run; this
 changelog makes no calibration or recovery claim. Learned FIR responses remain
 deferred.
 
-[Unreleased]: https://github.com/ljchang/multimodalsrm/compare/v0.4.5...HEAD
+[Unreleased]: https://github.com/ljchang/multimodalsrm/compare/v0.4.6...HEAD
+[0.4.6]: https://github.com/ljchang/multimodalsrm/compare/v0.4.5...v0.4.6
 [0.4.5]: https://github.com/ljchang/multimodalsrm/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/ljchang/multimodalsrm/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/ljchang/multimodalsrm/compare/v0.4.2...v0.4.3
