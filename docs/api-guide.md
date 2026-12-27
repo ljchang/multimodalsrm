@@ -469,9 +469,10 @@ response, its centre of mass over time (`mean_delay(kernel)`), and
 `fit.peak_delay` the time of its peak. Both are relative to the reference and
 have an interval. Report the average delay unless you need the peak itself: a
 slow latent determines the average delay, and the peak only through the shape
-of the response. The two differ for any skewed response, so compare like with
-like. The built-in pupil response peaks at 0.93 s and has an average delay of
-1.02 s. The haemodynamic response peaks at 5 s and its undershoot brings the
+of the response. For skin conductance with faster latents the peak was the more
+accurate of the two in simulations. The two differ for any skewed response, so
+compare like with like. The built-in pupil response peaks at 0.93 s and has an
+average delay of 1.02 s. The haemodynamic response peaks at 5 s and its undershoot brings the
 average delay forward to 4 s. A response with a parameter at a bound
 (`fit.search["bounds"]`) has no interval for its peak, and keeps the one for
 its average delay if its onset is not at a bound and another parameter is
