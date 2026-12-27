@@ -18,7 +18,7 @@ from .kernels import (
     Response,
     SampledKernel,
 )
-from .lags import LagScan, peak_delay, scan_lags
+from .lags import LagScan, mean_delay, peak_delay, scan_lags
 from .posterior_results import PosteriorSeriesResult
 from .results import SeriesResult
 from .selection import (
@@ -53,6 +53,7 @@ __all__ = [
     "KernelEstimate",
     "scan_lags",
     "LagScan",
+    "mean_delay",
     "peak_delay",
     "evaluate_coupling",
     "CouplingResult",

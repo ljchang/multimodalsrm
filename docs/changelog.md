@@ -9,6 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`fit.mean_delay`, the average delay of each response with its own
+  interval**, beside `fit.peak_delay`. It is the centre of mass of the response
+  relative to the reference's, and `summary()` lists it first. A slow latent
+  determines the average delay, and the peak only through the shape of the
+  response. We simulated EEG, pupil and skin conductance, some with fMRI, with
+  a 10 s latent and 12 people. The 95% intervals of the pupil's average delay
+  held the truth in 109 of 120 datasets with `"within_subject"` maps, 134 of
+  140 with `"across_subject"` maps and 57 of 60 without coupling. Those of its
+  peak did in 63, 99 and 44. For skin conductance and fMRI the two do equally
+  well. **Report the average delay of a pupil response unless the activity is
+  fast.** Fitted responses and peak delays have not changed.
+- `mean_delay(kernel)` gives the average delay of any response.
+
+### Changed
+
+- A response with a parameter at a bound has no interval for its peak, which
+  was far too narrow there. Its average delay keeps an interval unless the
+  onset is at a bound or no other parameter is free.
+
 ## [0.4.5] — 2026-12-26
 
 ### Fixed

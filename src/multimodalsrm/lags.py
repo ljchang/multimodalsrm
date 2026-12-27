@@ -59,6 +59,34 @@ def peak_delay(kernel):
     return float(grid[i])
 
 
+def mean_delay(kernel):
+    """Average delay of a response: its centre of mass over time, in timestamp units.
+
+    A slow time course shows this delay and little of a response's shape, so
+    it is better determined than the peak when fast activity is weak. The two
+    are equal only for symmetric responses; an undershoot moves it earlier.
+    """
+    if not isinstance(kernel, Kernel):
+        raise ValueError("mean_delay requires a response kernel")
+    if isinstance(kernel, Identity):
+        return 0.0
+    if isinstance(kernel, Gaussian):
+        return float(kernel.lag)
+    if type(kernel) is Gamma:
+        return float(kernel.lag + kernel.shape * kernel.scale)
+    if isinstance(kernel, SampledKernel):
+        t, h = kernel.lags, kernel.values
+        # Exact for the piecewise-linear curve.
+        step, a, b = np.diff(t), h[:-1], h[1:]
+        area = np.sum(step * (a + b) / 2)
+        moment = np.sum(step * (t[:-1] * (2 * a + b) + t[1:] * (a + 2 * b)) / 6)
+    else:
+        grid = np.linspace(*kernel.support, 8193)
+        values = kernel.evaluate(grid)
+        area, moment = values.sum(), values @ grid
+    return float(moment / area) if area > 0 else np.nan
+
+
 def _has_free_lag(response):
     return "lag" in response.free_parameters
 

@@ -34,7 +34,7 @@ from .bayesian.whittle import (
 from .bayesian.whittle_likelihood import CoherentWhittle
 from .data import TimeSeries, normalize_data
 from .kernels import Gaussian, Identity, Response
-from .lags import peak_delay
+from .lags import mean_delay, peak_delay
 
 # Without a length_scale: the centre of the learned spectra's ranges, and
 # the range of one learned length (seconds). Both rise where the clocks or
@@ -56,7 +56,12 @@ class GPAlignResult:
     summary() describes the fit in a few lines and screen holds the outcome
     of the cross-modal screen. The remaining fields are the details.
     The fitted loadings follow keys in participant, modality, feature order.
-    Use peak_delay[modality].interval(0.95) for conditional intervals. The
+    mean_delay[modality] is the average delay of a response (its centre of
+    mass) and peak_delay[modality] the delay of its peak, both relative to the
+    reference. Use interval(0.95) of either for conditional intervals. A slow
+    latent determines the average delay better than the peak, which also
+    depends on the response's shape. A response with a parameter at a bound
+    has no interval for its peak. The
     idiosyncratic_fraction is a model parameter, fixed at one for idiosyncratic
     latents. Use report() for measured synchrony. The spectrum records the
     family, the names of its parts, their lengths in seconds, their shares of
@@ -95,6 +100,7 @@ class GPAlignResult:
     _noise: str = field(repr=False)
     individual_kernels: dict = field(default_factory=dict)
     individual_peak_delay: dict = field(default_factory=dict)
+    mean_delay: dict = field(default_factory=dict)
     spread: dict = field(default_factory=dict)
     zero_probability: dict = field(default_factory=dict)
     common_rank: int | None = None
@@ -192,12 +198,13 @@ class GPAlignResult:
             lines.append("no evidence that people share this time course: see search['agreement']")
         for person, m, share in self.search.get("dominant", []):
             lines.append(f"check {person}: {share:.0%} of the {m} weight on the shared latent")
-        for m, timing in self.peak_delay.items():
-            line = f"{m} response peak: {timing.value:.2f} s"
-            if timing.se is not None and np.isfinite(timing.se):
-                lo, hi = timing.interval(0.95)
-                line += f" (95% interval {lo:.2f} to {hi:.2f})"
-            lines.append(f"{line}; {timing.status}")
+        for m, peak in self.peak_delay.items():
+            for name, timing in (("average delay", self.mean_delay[m]), ("response peak", peak)):
+                line = f"{m} {name}: {timing.value:.2f} s"
+                if timing.se is not None and np.isfinite(timing.se):
+                    lo, hi = timing.interval(0.95)
+                    line += f" (95% interval {lo:.2f} to {hi:.2f})"
+                lines.append(f"{line}; {timing.status}")
         if self.individual_peak_delay:
             lines.append(
                 "response delays vary by participant: see individual_peak_delay and spread"
@@ -888,9 +895,32 @@ class GPAlign(_WhittleFit):
                 if not fitted["rank"]:
                     warning = "no common direction at fitted response"
                 screen["warning"] = warning
-                for timing in result.peak_delay.values():
+                for timing in (*result.peak_delay.values(), *result.mean_delay.values()):
                     timing.status += f" ({warning})"
+        self._withhold(result)
         return result
+
+    def _withhold(self, fit):
+        """Remove the intervals that a response at a bound does not support.
+
+        A parameter held at a bound no longer varies between data sets, so the
+        error of the peak comes out far too small. With a shape at a bound the
+        other parameters still move the response as a whole, and the mean delay
+        keeps its interval. It loses it with the lag at a bound, where the
+        response can only move by changing its shape, or with nothing free.
+        """
+        hits = {hit.partition("=")[0] for hit in fit.search["bounds"]}
+        responses = fit._problem.responses
+
+        def at_bound(m):
+            return [f"{m}.{q}" in hits for q in responses[m].free_parameters]
+
+        fixed = any(at_bound(self.reference))
+        for m, peak in fit.peak_delay.items():
+            if fixed or any(at_bound(m)):
+                peak.se = np.nan
+            if fixed or all(at_bound(m)) or f"{m}.lag" in hits:
+                fit.mean_delay[m].se = np.nan
 
     def _fit_within(self, data, uncertainty):
         """Fit the series that each person's own maps read out of their recordings."""
@@ -943,7 +973,7 @@ class GPAlign(_WhittleFit):
             )
             if uncertainty == "hessian" and len(data) >= FEWEST:
                 slope = model._feedback(relearn, fit, shifts, step)
-                self._leave_one_out(model, series, fit, slope)
+                self._leave_one_out(model, series, fit, *slope)
         fit.search["person_screen"] = dict(
             rank=len(kept),
             p_value=float(p_value.min()),
@@ -952,9 +982,11 @@ class GPAlign(_WhittleFit):
         )
         fit.common_rank = len(kept)
         fit._patterns = {s: {m: x[:, used] for m, x in v.items()} for s, v in maps.items()}
+        model._withhold(fit)
         if not len(kept):
             for m in fit.peak_delay:
                 fit.peak_delay[m] = Timing(np.nan, np.nan, "no common direction")
+                fit.mean_delay[m] = Timing(np.nan, np.nan, "no common direction")
             fit.loadings = np.zeros_like(fit.loadings)
             fit.spectrum["lengths"] = np.full_like(fit.spectrum["lengths"], np.nan)
         return fit
@@ -1013,32 +1045,36 @@ class GPAlign(_WhittleFit):
         return fit, data, maps, shifts
 
     def _feedback(self, learn, fit, shifts, step):
-        """How much the fitted delays follow the delays that the maps are learned with."""
-        slope = np.zeros((len(fit.peak_delay),) * 2)
+        """How much the fitted peak and mean delays follow the delays of the maps."""
+        slope, mean_slope = np.zeros((2, *(len(fit.peak_delay),) * 2))
         for j, (m, delay) in enumerate(fit.peak_delay.items()):
             if m == self.reference:
                 continue
             by = delay.se if np.isfinite(delay.se) and delay.se > 0 else step / 4
-            ends = []
+            ends, means = [], []
             for sign in (1, -1):
                 moved = self._continue(learn(dict(shifts, **{m: shifts[m] + sign * by}))[0], fit)
                 ends.append(np.array([moved.peak_delay[q].value for q in fit.peak_delay]))
+                means.append(np.array([moved.mean_delay[q].value for q in fit.peak_delay]))
             slope[:, j] = (ends[0] - ends[1]) / (2 * by)
-        return slope
+            mean_slope[:, j] = (means[0] - means[1]) / (2 * by)
+        return slope, mean_slope
 
     @staticmethod
-    def _leave_one_out(model, data, fit, slope):
-        """Replace the errors of the peak delays by those of a jackknife over people.
+    def _leave_one_out(model, data, fit, slope, mean_slope):
+        """Replace the errors of the delays by those of a jackknife over people.
 
         The curvature takes the maps as known, and participant scores only
         see small changes of the fit. With learned maps a few people carry
         much of the evidence and leaving one out moves the delay further.
         The maps are each person's own, so only the last fit is repeated.
         They would also be learned at another delay, which moves the delay
-        further: ``slope`` is the part of a move that comes back.
+        further: ``slope`` is the part of a move that comes back. The maps
+        follow the peak delays, and ``mean_slope`` is what the mean delays
+        make of that.
         """
         people = list(data)
-        values = {m: [] for m in fit.peak_delay}
+        values, means = ({m: [] for m in fit.peak_delay} for _ in range(2))
         whole, tail = model.problem, fit.x[model.likelihood.n :]
         slices = model.likelihood.slices
         for left in people:
@@ -1072,28 +1108,32 @@ class GPAlign(_WhittleFit):
                 part = model._result(p, d, best, dict(objectives={}), False, False)
             for m, delay in part.peak_delay.items():
                 values[m].append(delay.value if best["settled"] else np.nan)
+                means[m].append(part.mean_delay[m].value if best["settled"] else np.nan)
         n = len(people)
-        x = np.array(list(values.values()))
+        x, y = np.array(list(values.values())), np.array(list(means.values()))
         kept = np.isfinite(x).all(0)
         damped = np.linalg.eigvals(slope).real.max() < 1
         if damped and kept.any():
             centre = x[:, kept].mean(1, keepdims=True)
-            x[:, kept] = centre + np.linalg.solve(np.eye(len(x)) - slope, x[:, kept] - centre)
+            moved = np.linalg.solve(np.eye(len(x)) - slope, x[:, kept] - centre)
+            x[:, kept] = centre + moved
+            y[:, kept] += mean_slope @ moved
         fit.search["relearned"]["slope"] = slope
         fit.search["leave_one_out"] = {m: dict(zip(people, row)) for m, row in zip(values, x)}
-        for delay, row in zip(fit.peak_delay.values(), x):
+        fit.search["leave_one_out_mean"] = {m: dict(zip(people, row)) for m, row in zip(means, y)}
+        for delay, row in zip([*fit.peak_delay.values(), *fit.mean_delay.values()], [*x, *y]):
             delay.se = float(np.sqrt((n - 1) / n * np.sum((row - row.mean()) ** 2)))
             delay.se = delay.se if damped else np.nan
             delay.df = n - 1
         if not kept.all():
             lost = ", ".join(str(s) for s, k in zip(people, kept) if not k)
             warnings.warn(
-                f"No interval for the peak delays: the fit without {lost} did not converge.",
+                f"No interval for the delays: the fit without {lost} did not converge.",
                 stacklevel=4,
             )
         if not damped:
             warnings.warn(
-                "No interval for the peak delays: they move at least as far as the delay that the "
+                "No interval for the delays: they move at least as far as the delay that the "
                 "maps are learned with, so the recordings do not determine them.",
                 stacklevel=4,
             )
@@ -1199,6 +1239,23 @@ class GPAlign(_WhittleFit):
                 found = trial
         return None if found is best else found
 
+    def _mean_delays(self, x, cov):
+        """Mean delay of each estimated response beside the reference, delta-method errors."""
+
+        def quantities(x):
+            origin = mean_delay(self._kernel(self.reference, x))
+            return np.array([mean_delay(self._kernel(m, x)) - origin for m in self.estimated])
+
+        gradient = np.zeros((len(self.estimated), len(self.free)))
+        for j, i in enumerate(self.free.values()):
+            lo, hi = self.problem.bounds[i]
+            h = min(1e-4 * max(1.0, abs(x[i])), 0.49 * (hi - lo))
+            above, below = np.array(x), np.array(x)
+            above[i], below[i] = min(x[i] + h, hi), max(x[i] - h, lo)
+            gradient[:, j] = (quantities(above) - quantities(below)) / (above[i] - below[i])
+        variance = np.einsum("qi,ij,qj->q", gradient, cov, gradient)
+        return quantities(x), np.sqrt(np.clip(variance, 0, None))
+
     def _result(self, p, d, best, search, hessian, robust, tries=2):
         lik = self.likelihood
         v = lik.physical(best["u"])
@@ -1246,8 +1303,15 @@ class GPAlign(_WhittleFit):
             cov = np.full((len(self.free), len(self.free)), np.nan)
             info = dict(method="none", negative=0, dropped=0)
         values, se, _ = self._derived(x, cov)
-        timing = {}
+        timing, average = {}, {}
+        means, mean_se = self._mean_delays(x, cov)
         for i, m in enumerate(self.estimated):
+            average[m] = Timing(
+                np.nan if empty else means[i],
+                mean_se[i],
+                "no common direction" if empty else status(m, info["negative"]),
+                df=lik.people - 1 if robust else None,
+            )
             timing[m] = Timing(
                 np.nan if empty else values[2 * i],
                 se[2 * i],
@@ -1287,6 +1351,7 @@ class GPAlign(_WhittleFit):
                 ranges=ranges,
             ),
             peak_delay=timing,
+            mean_delay=average,
             kernels={m: self._kernel(m, x) for m in p.modalities},
             loadings=v[: lik.nk * lik.K].reshape(lik.nk, lik.K),
             keys=list(p.keys),
