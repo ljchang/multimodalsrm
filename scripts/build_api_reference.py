@@ -35,6 +35,7 @@ PAGES = {
             "scan_lags",
             "LagScan",
             "peak_delay",
+            "mean_delay",
             "hrf_priors",
             "response_priors",
             "lag_priors",

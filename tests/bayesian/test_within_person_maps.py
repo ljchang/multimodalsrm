@@ -3,11 +3,11 @@
 import numpy as np
 import pytest
 
-from multimodalsrm import DilatedDoubleGamma, Gamma, Identity, TimeSeries
+from multimodalsrm import DilatedDoubleGamma, Gamma, Identity, Response, TimeSeries
 from multimodalsrm._within_person import evidence, project
 from multimodalsrm.bayesian.whittle import _matern32, _respond
 from multimodalsrm.gp_align import GPAlign
-from multimodalsrm.lags import peak_delay
+from multimodalsrm.lags import mean_delay, peak_delay
 
 FMRI = DilatedDoubleGamma(lag=1.5)  # peaks at 6.5 s, away from the 5 s template
 NAMED = {"eeg": "identity", "pupil": "pupil", "fmri": "hrf"}
@@ -49,6 +49,7 @@ def test_recovers_a_delay_away_from_the_starting_response():
     delay = fit.peak_delay["fmri"]
     assert fit.common_rank == 1
     assert abs(delay.value - peak_delay(FMRI)) < 0.4
+    assert abs(fit.mean_delay["fmri"].value - mean_delay(FMRI)) < 0.4
     # Maps are given in the features, one per person.
     assert fit.maps["s0"]["eeg"].shape == (12, 1) and fit.maps["s0"]["fmri"].shape == (15, 1)
     assert fit.search["person_screen"]["rank"] == 1
@@ -60,6 +61,8 @@ def test_no_direction_without_coupling():
     for fit in fits:
         assert np.isnan(fit.peak_delay["fmri"].value)
         assert fit.peak_delay["fmri"].status == "no common direction"
+        assert np.isnan(fit.mean_delay["fmri"].value)
+        assert fit.mean_delay["fmri"].status == "no common direction"
         assert "no common direction" in fit.summary()
 
 
@@ -104,6 +107,10 @@ def test_errors_come_from_leaving_people_out():
     assert list(left) == list(data) and delay.df == len(data) - 1
     x = np.array(list(left.values()))
     assert delay.se == pytest.approx(np.sqrt(7 / 8 * np.sum((x - x.mean()) ** 2)))
+    average = fit.mean_delay["fmri"]
+    y = np.array(list(fit.search["leave_one_out_mean"]["fmri"].values()))
+    assert average.df == len(data) - 1
+    assert average.se == pytest.approx(np.sqrt(7 / 8 * np.sum((y - y.mean()) ** 2)))
     # Undo the share of each move that comes back through the maps. A warm refit
     # then reaches the solution of a separate fit of the same series.
     slope = fit.search["relearned"]["slope"][0, 0]
@@ -170,12 +177,43 @@ def test_one_unsettled_refit_is_named_alone(monkeypatch):
     assert len(calls) == len(data) and calls[0] == 2 and calls[2] == 1
     left = fit.search["leave_one_out"]["fmri"]
     assert [s for s, x in left.items() if np.isnan(x)] == ["s2"]
-    assert np.isnan(fit.peak_delay["fmri"].se)
+    assert np.isnan(fit.peak_delay["fmri"].se) and np.isnan(fit.mean_delay["fmri"].se)
 
 
 def test_no_interval_when_the_delay_follows_the_maps(monkeypatch):
-    monkeypatch.setattr(GPAlign, "_feedback", lambda *args: np.array([[1.2]]))
+    monkeypatch.setattr(GPAlign, "_feedback", lambda *args: np.full((2, 1, 1), 1.2))
     with pytest.warns(UserWarning, match="as far as the delay that the maps are learned with"):
         fit = model(n_factors=1).fit(recordings(4))
     assert np.isfinite(list(fit.search["leave_one_out"]["fmri"].values())).all()
-    assert np.isnan(fit.peak_delay["fmri"].se)
+    assert np.isnan(fit.peak_delay["fmri"].se) and np.isnan(fit.mean_delay["fmri"].se)
+
+
+def test_a_response_at_a_bound_keeps_the_interval_of_its_average_delay():
+    """The peak has no interval there, and the other modality keeps both of its own."""
+    views = ("eeg", "pupil", "fmri")
+    # The simulated pupil has shape 6, outside of these bounds.
+    pupil = Response(
+        Gamma(12.0, 0.1), fixed={"lag": 0.0}, bounds={"shape": (11.0, 40.0), "scale": (0.02, 1.0)}
+    )
+    responses = {"eeg": "identity", "pupil": pupil, "fmri": "hrf"}
+    data = recordings(1, views=views)
+    for coupling in ("within_subject", "none"):
+        fit = GPAlign(n_factors=1, responses=responses, cross_modal_coupling=coupling).fit(data)
+        assert [hit.partition("=")[0] for hit in fit.search["bounds"]] == ["pupil.shape"]
+        assert fit.peak_delay["pupil"].status == "at bound"
+        assert np.isnan(fit.peak_delay["pupil"].se)
+        average = fit.mean_delay["pupil"]
+        assert average.se > 0 and abs(average.value - 1.2) < 0.3
+        assert fit.peak_delay["fmri"].se > 0 and fit.mean_delay["fmri"].se > 0
+        average, peak = (line for line in fit.summary().splitlines() if line.startswith("pupil "))
+        assert "interval" in average and "interval" not in peak
+
+
+def test_no_interval_with_the_onset_at_a_bound():
+    """The response could then only move by changing its shape."""
+    late = Response(DilatedDoubleGamma(), bounds={"lag": (-1.0, 0.5), "peak_scale": (0.7, 1.5)})
+    responses = {"eeg": "identity", "fmri": late}  # simulated with an onset of 1.5 s
+    fit = GPAlign(n_factors=1, responses=responses).fit(recordings(0))
+    assert any(hit.startswith("fmri.lag=") for hit in fit.search["bounds"])
+    assert np.isfinite(fit.mean_delay["fmri"].value)
+    assert np.isnan(fit.mean_delay["fmri"].se) and np.isnan(fit.peak_delay["fmri"].se)

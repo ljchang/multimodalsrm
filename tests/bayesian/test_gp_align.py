@@ -56,6 +56,7 @@ def test_named_responses_default_priors_and_result_views():
     assert fit.screen is None
     text = fit.summary()
     assert "3 participants, 2 factors, idiosyncratic" in text and "fmri response peak" in text
+    assert "fmri average delay" in text
 
     with pytest.raises(ValueError, match="must be a Response or one of"):
         GPAlign(n_factors=2, responses={"eeg": "identity", "fmri": "gamma"})._compile(data)

@@ -450,8 +450,8 @@ print(fit.summary())
 maps = fit.maps["sub-01"]["fmri"]  # features by factors
 latent = fit.time_courses["run-01"]["sub-01"]  # times by factors
 times = fit.times["run-01"]
-timing = fit.peak_delay["fmri"]
-interval = timing.interval(0.95)
+delay = fit.mean_delay["fmri"]  # average delay; fit.peak_delay for the peak
+interval = delay.interval(0.95)
 report = fit.report(bands={"slow": (0, 0.05), "faster": (0.05, 0.15)})
 ```
 
@@ -463,6 +463,19 @@ Name each modality's response, for two or more modalities:
 | `"hrf"` | Haemodynamic response (`Response.hrf()`) | onset and time scale |
 | `"pupil"` | Pupil dilation (`Response.pupil()`), starting from Hoeks and Levelt (1993): a gamma shape peaking at 0.93 s | shape and scale |
 | `"eda"` | Skin conductance (`Response.eda()`), starting from the time constants of Benedek and Kaernbach (2010), 0.75 and 2 s, with an onset of 1.5 s | onset and decay |
+
+**Average and peak delay.** `fit.mean_delay` holds the average delay of each
+response, its centre of mass over time (`mean_delay(kernel)`), and
+`fit.peak_delay` the time of its peak. Both are relative to the reference and
+have an interval. Report the average delay unless you need the peak itself: a
+slow latent determines the average delay, and the peak only through the shape
+of the response. The two differ for any skewed response, so compare like with
+like. The built-in pupil response peaks at 0.93 s and has an average delay of
+1.02 s. The haemodynamic response peaks at 5 s and its undershoot brings the
+average delay forward to 4 s. A response with a parameter at a bound
+(`fit.search["bounds"]`) has no interval for its peak, and keeps the one for
+its average delay if its onset is not at a bound and another parameter is
+free.
 
 Pass a `Response` for anything else. Without `priors`, the noise variance
 gets a lognormal(0, 1) prior and each learned response parameter gets a
@@ -877,8 +890,9 @@ A slow latent also says little about a response's shape, so its peak then
 rests partly on the shape you start from. In simulation (12 people, 300 s,
 20 datasets) with a 10 s latent and a pupil response broader than the
 starting one, the pupil peak came out 0.14 s late, with 95% intervals that
-held the truth in 80% of datasets. If you know the response in your
-recordings, pass it as a `Response`.
+held the truth in 80% of datasets. The average delay hardly depends on that shape: in
+60 such datasets it came out 0.01 s late, and its intervals held the truth in
+95%. If you know the response in your recordings, pass it as a `Response`.
 
 For the partial model, separate time scales keep the split between shared
 and own activity from being misplaced. With half the variance in each part

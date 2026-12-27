@@ -420,7 +420,7 @@ set all scales from their measurement units and prior predictive checks.
 
 ## scan_lags
 
-`from multimodalsrm import scan_lags` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/lags.py#L202)
+`from multimodalsrm import scan_lags` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/lags.py#L230)
 
 ```python
 scan_lags(data, *, max_lag=15.0, step=0.25, components=2, modalities=None)
@@ -444,7 +444,7 @@ timestamp units, and at least half of each run must overlap at every
 scanned lag, so `max_lag` should stay well below half a run.
 ## LagScan
 
-`from multimodalsrm import LagScan` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/lags.py#L67)
+`from multimodalsrm import LagScan` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/lags.py#L95)
 
 ```python
 LagScan(delays, pairwise, closure_error, max_lag, step, components, notes=tuple())
@@ -515,6 +515,19 @@ This is the timing quantity to compare across response families. For
 causal families the `lag` parameter is the onset, which trades off
 against the shape parameters; the peak is far better determined.
 Identity is an impulse at zero.
+## mean_delay
+
+`from multimodalsrm import mean_delay` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/lags.py#L62)
+
+```python
+mean_delay(kernel)
+```
+
+Average delay of a response: its centre of mass over time, in timestamp units.
+
+A slow time course shows this delay and little of a response's shape, so
+it is better determined than the peak when fast activity is weak. The two
+are equal only for symmetric responses; an undershoot moves it earlier.
 ## hrf_priors
 
 `from multimodalsrm.bayesian import hrf_priors` · [Source](https://github.com/ljchang/multimodalsrm/blob/main/src/multimodalsrm/bayesian/priors.py#L162)

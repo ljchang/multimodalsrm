@@ -17,6 +17,7 @@ from multimodalsrm import (
     Response,
     SampledKernel,
     TimeSeries,
+    mean_delay,
     peak_delay,
     scan_lags,
 )
@@ -91,6 +92,25 @@ def test_peak_delay_by_family():
     assert peak_delay(sampled) == 0.5
     with pytest.raises(ValueError, match="kernel"):
         peak_delay("gaussian")
+
+
+def test_mean_delay_by_family():
+    assert mean_delay(Identity()) == 0.0
+    assert mean_delay(Gaussian(0.7, -1.3)) == -1.3
+    assert mean_delay(Gamma(3.0, 1.5, 0.4)) == pytest.approx(0.4 + 3 * 1.5)
+    # The centre of mass of a difference of exponentials is the sum of its time constants.
+    assert mean_delay(BatemanSCR(0.7, 3.0, 1.0)) == pytest.approx(1.0 + 0.7 + 3.0, rel=1e-3)
+    # An undershoot moves it before the peak, and a lag moves it as far.
+    assert mean_delay(DoubleGamma()) < peak_delay(DoubleGamma())
+    assert mean_delay(DoubleGamma(lag=0.5)) == pytest.approx(mean_delay(DoubleGamma()) + 0.5)
+    triangle = SampledKernel(np.array([0.0, 1.0, 3.0]), np.array([0.0, 1.0, 0.0]))
+    assert mean_delay(triangle) == pytest.approx(4 / 3)
+    # Without a positive area there is no such delay.
+    assert np.isnan(
+        mean_delay(SampledKernel(np.array([0.0, 1.0, 9.0]), np.array([0.0, 1.0, -3.0])))
+    )
+    with pytest.raises(ValueError, match="kernel"):
+        mean_delay("gaussian")
 
 
 @pytest.mark.parametrize("seed", [0, 1, 2])

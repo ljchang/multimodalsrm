@@ -125,6 +125,6 @@ fit = model.fit(data, uncertainty="robust")
 print(fit.summary())
 ```
 
-The fit follows the sections above. It transforms each series (section 2), holds each estimated response's timing at several values across its bounds while fitting everything else, and then releases all parameters from the best of those (sections 3 and 4). The result reports the peak delay of each estimated modality relative to the reference, with an interval.
+The fit follows the sections above. It transforms each series (section 2), holds each estimated response's timing at several values across its bounds while fitting everything else, and then releases all parameters from the best of those (sections 3 and 4). The result reports the average delay and the peak delay of each estimated modality relative to the reference, each with an interval.
 
 A supported delay shows that the recordings track each other with that timing. It does not show why. A slow signal common to both instruments can produce the same pattern; see [checking for a shared nuisance](api-guide.md#checking-for-a-shared-nuisance) before interpreting a delay as a physiological response.
