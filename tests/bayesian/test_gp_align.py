@@ -2049,11 +2049,11 @@ def test_matrix_free_covariance_matches_the_dense_one(monkeypatch, latent):
     calls = []
     covariance = whittle._WhittleFit._covariance
 
-    def both(self, v, d, rtol=1e-9, *, robust=False):
+    def both(self, v, d, rtol=1e-9, *, robust=False, fixed=()):
         out = []
         for limit in (10**9, 0):
             monkeypatch.setattr(whittle, "DENSE_HESSIAN", limit)
-            out.append(covariance(self, v, d, rtol, robust=robust))
+            out.append(covariance(self, v, d, rtol, robust=robust, fixed=fixed))
         calls.append(out)
         return out[0]
 

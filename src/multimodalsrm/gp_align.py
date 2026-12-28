@@ -23,6 +23,7 @@ from .bayesian._curvature import equilibrated
 from .bayesian.fitting import initial_points
 from .bayesian.priors import BayesianPriors, Prior, response_priors
 from .bayesian.whittle import (
+    BOUND_TOLERANCE,
     DENSE_HESSIAN,
     Timing,
     _better,
@@ -61,7 +62,9 @@ class GPAlignResult:
     reference. Use interval(0.95) of either for conditional intervals. A slow
     latent determines the average delay better than the peak, which also
     depends on the response's shape. A response with a parameter at a bound
-    has no interval for its peak. The
+    has no interval for its peak. hessian["held"], when present, names the
+    parameters held at their bound for the errors of the other responses.
+    Their own responses have no intervals. The
     idiosyncratic_fraction is a model parameter, fixed at one for idiosyncratic
     latents. Use report() for measured synchrony. The spectrum records the
     family, the names of its parts, their lengths in seconds, their shares of
@@ -597,15 +600,15 @@ class GPAlign(_WhittleFit):
     def _participant_hessian(self):
         return ParticipantHessian(self)
 
-    def _covariance(self, v, d, rtol=1e-9, *, robust=False):
+    def _covariance(self, v, d, rtol=1e-9, *, robust=False, fixed=()):
         lik = self.likelihood
         if self.latent != "idiosyncratic" or lik.people == 1:
-            return super()._covariance(v, d, rtol, robust=robust)
+            return super()._covariance(v, d, rtol, robust=robust, fixed=fixed)
         try:
-            columns = self._participant_hessian.solve(v, d, rtol)
+            columns = self._participant_hessian.solve(v, d, rtol, fixed)
         except np.linalg.LinAlgError:
             # Retain the original eigensystem checks at singular solutions.
-            return super()._covariance(v, d, rtol, robust=robust)
+            return super()._covariance(v, d, rtol, robust=robust, fixed=fixed)
         if robust:
             scores = lik.participant_influence(v, d, columns)
             scores = scores - scores.mean(axis=0)
@@ -907,9 +910,11 @@ class GPAlign(_WhittleFit):
         error of the peak comes out far too small. With a shape at a bound the
         other parameters still move the response as a whole, and the mean delay
         keeps its interval. It loses it with the lag at a bound, where the
-        response can only move by changing its shape, or with nothing free.
+        response can only move by changing its shape, with nothing free, or
+        with a parameter held there because the curvature along it was negative.
         """
         hits = {hit.partition("=")[0] for hit in fit.search["bounds"]}
+        held = {name.partition(".")[0] for name in fit.hessian.get("held", [])}
         responses = fit._problem.responses
 
         def at_bound(m):
@@ -919,7 +924,7 @@ class GPAlign(_WhittleFit):
         for m, peak in fit.peak_delay.items():
             if fixed or any(at_bound(m)):
                 peak.se = np.nan
-            if fixed or all(at_bound(m)) or f"{m}.lag" in hits:
+            if fixed or m in held or all(at_bound(m)) or f"{m}.lag" in hits:
                 fit.mean_delay[m].se = np.nan
 
     def _fit_within(self, data, uncertainty):
@@ -1239,6 +1244,22 @@ class GPAlign(_WhittleFit):
                 found = trial
         return None if found is best else found
 
+    def _pressed(self, v, d):
+        """Response parameters at a bound that the objective still falls towards.
+
+        The bounded transform is flat at a bound, so a search can also rest
+        there with the objective falling back inside. Those are left out.
+        """
+        jax, jnp, _, _ = runtime()
+        slope = np.asarray(jax.grad(self.likelihood.objective_physical)(jnp.asarray(v), d))
+        out = {}
+        for key, i in self.free.items():
+            lo, hi = self.problem.bounds[i]
+            near = BOUND_TOLERANCE * (hi - lo)
+            if (v[i] - lo < near and slope[i] > 0) or (hi - v[i] < near and slope[i] < 0):
+                out[key] = i
+        return out
+
     def _mean_delays(self, x, cov):
         """Mean delay of each estimated response beside the reference, delta-method errors."""
 
@@ -1290,9 +1311,17 @@ class GPAlign(_WhittleFit):
                 info["method"] = "none"
         elif hessian and not best["failed"]:
             cov, info = self._covariance(v, d, robust=robust)
+            if info["negative"] and bounded and best["settled"]:
+                # A minimum only within the bounds: the curvature along a
+                # parameter pressed against one says nothing. Hold it there.
+                pressed = self._pressed(v, d)
+                if pressed:
+                    fixed = list(pressed.values())
+                    cov, info = self._covariance(v, d, robust=robust, fixed=fixed)
+                    info["held"] = [".".join(key) for key in pressed]
+                    at = [list(self.free).index(key) for key in pressed]
+                    cov[at], cov[:, at] = 0.0, 0.0
             if info["negative"]:
-                # The objective still falls towards a response's bound, so the
-                # curvature there may be negative without another solution.
                 off = self._leave_ridge(d, best, v) if tries and not bounded else None
                 if off is not None:
                     search["objectives"][self.latent] = off["objective"]
