@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A response at a bound no longer removes the intervals of the other
+  modalities.** When the recordings kept pulling one of its parameters past the
+  bound, every delay lost its interval and those of the other modalities read
+  "not converged", although the fit had converged. That parameter is now held at its bound for
+  the errors, and `fit.hessian["held"]` names it. The response itself reads "at
+  bound" and has no interval. Estimates do not change, nor do the intervals of
+  other fits. In simulations with EEG, pupil and fMRI, the 95% interval of the
+  fMRI's average delay held the truth in 85 of the 91 fits that needed this.
+
 ## [0.4.6] — 2026-12-27
 
 ### Added

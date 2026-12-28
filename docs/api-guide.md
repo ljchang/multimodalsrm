@@ -477,6 +477,11 @@ average delay forward to 4 s. A response with a parameter at a bound
 (`fit.search["bounds"]`) has no interval for its peak, and keeps the one for
 its average delay if its onset is not at a bound and another parameter is
 free.
+If the recordings keep pulling a parameter past its bound, the errors
+may exist only with that parameter held there. `fit.hessian["held"]` then
+names it, its response has no interval at all, and the other modalities keep
+theirs. Those take the held response as right, so treat a bound that is
+reached as a sign that the response does not describe that modality.
 
 Pass a `Response` for anything else. Without `priors`, the noise variance
 gets a lognormal(0, 1) prior and each learned response parameter gets a

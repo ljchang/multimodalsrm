@@ -891,15 +891,19 @@ class _WhittleFit:
         basis = basis[:, size > 1e-10 * max(size.max(), 1e-300)]
         return basis if basis.shape[1] else None
 
-    def _curvature(self, v, d):
-        return Curvature(self.likelihood, v, d, held=self._held(v), rotations=self._rotations(v))
+    def _curvature(self, v, d, fixed=()):
+        held = [*self._held(v), *fixed]
+        return Curvature(self.likelihood, v, d, held=held, rotations=self._rotations(v))
 
-    def _covariance(self, v, d, rtol=1e-9, *, robust=False):
-        """Inverse-Hessian or participant covariance of the free response parameters."""
+    def _covariance(self, v, d, rtol=1e-9, *, robust=False, fixed=()):
+        """Inverse-Hessian or participant covariance of the free response parameters.
+
+        ``fixed`` has the positions of parameters to hold at their values.
+        """
         indices = np.array(list(self.free.values()))
-        held = self._held(v)
+        held = [*self._held(v), *fixed]
         if len(v) > DENSE_HESSIAN:
-            curvature = self._curvature(v, d)
+            curvature = self._curvature(v, d, fixed)
             lowest = curvature.lowest()[0]
             info = dict(method="conjugate gradients", dropped=0, negative=int(lowest < 0))
             columns = None if info["negative"] else curvature.solve(indices)

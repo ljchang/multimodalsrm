@@ -53,7 +53,7 @@ class ParticipantHessian:
 
         return compiled(columns)
 
-    def blocks(self, v, d):
+    def blocks(self, v, d, fixed=()):
         local = [np.empty((len(i), len(i))) for i in self.local]
         common = np.empty((len(self.shared), len(v)))
         for start in range(0, self.width, self.batch):
@@ -73,7 +73,7 @@ class ParticipantHessian:
             common[start : start + len(cols)] = np.asarray(self._products(v, d, directions))[
                 : len(cols)
             ]
-        held = self.model._held(v)
+        held = [*self.model._held(v), *fixed]
         if len(held):
             row = np.searchsorted(self.shared, held)
             scale = abs(common[:, self.shared].diagonal()).mean()
@@ -86,8 +86,8 @@ class ParticipantHessian:
                 a += scale * (q[j] @ q[j].T)
         return common, [(a + a.T) * 0.5 for a in local]
 
-    def solve(self, v, d, rtol):
-        common, local = self.blocks(v, d)
+    def solve(self, v, d, rtol, fixed=()):
+        common, local = self.blocks(v, d, fixed)
         # Scale to a unit diagonal: a nearly noiseless recording has 1e10 times
         # the curvature of the others, and would set the cutoff for them all.
         size = np.empty(len(v))

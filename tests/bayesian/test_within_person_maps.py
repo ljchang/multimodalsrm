@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from multimodalsrm import DilatedDoubleGamma, Gamma, Identity, Response, TimeSeries
+from multimodalsrm import DilatedDoubleGamma, Gamma, Gaussian, Identity, Response, TimeSeries
 from multimodalsrm._within_person import evidence, project
 from multimodalsrm.bayesian.whittle import _matern32, _respond
 from multimodalsrm.gp_align import GPAlign
@@ -217,3 +217,42 @@ def test_no_interval_with_the_onset_at_a_bound():
     assert any(hit.startswith("fmri.lag=") for hit in fit.search["bounds"])
     assert np.isfinite(fit.mean_delay["fmri"].value)
     assert np.isnan(fit.mean_delay["fmri"].se) and np.isnan(fit.peak_delay["fmri"].se)
+
+
+@pytest.mark.parametrize("route", ["participant blocks", "autodiff", "conjugate gradients"])
+def test_a_response_pressed_against_a_bound_leaves_the_others_their_intervals(monkeypatch, route):
+    """The curvature is negative along it. The others' errors are those with it fixed there."""
+    from multimodalsrm.bayesian import whittle
+
+    latent = "idiosyncratic" if route == "participant blocks" else "shared"
+    if route == "conjugate gradients":
+        monkeypatch.setattr(whittle, "DENSE_HESSIAN", 0)
+    # The simulated pupil peaks at 1 s, well before these bounds.
+    late = Gaussian(width=0.5, lag=4.0)
+    free = Response(late, fixed={"width": 0.5}, bounds={"lag": (3.0, 6.0)})
+    fixed = Response(late.with_parameters(lag=3.0), estimate=False)
+    data = recordings(0, views=("eeg", "pupil", "fmri"))
+
+    def fitted(pupil, **options):
+        responses = {"eeg": "identity", "pupil": pupil, "fmri": "hrf"}
+        model = GPAlign(n_factors=1, responses=responses, latent=latent, length_scale=3.0)
+        return model, model.fit(data, **options)
+
+    for options in ({}, {"uncertainty": "robust"}):
+        model, fit = fitted(free, **options)
+        _, reference = fitted(fixed, **options)
+        assert fit.hessian["method"] == route
+        assert fit.hessian["held"] == ["pupil.lag"] and fit.hessian["negative"] == 0
+        for delays, expected in (
+            (fit.mean_delay, reference.mean_delay),
+            (fit.peak_delay, reference.peak_delay),
+        ):
+            assert delays["pupil"].status == "at bound" and np.isnan(delays["pupil"].se)
+            assert delays["fmri"].status == "untested"
+            assert delays["fmri"].value == pytest.approx(expected["fmri"].value, abs=0.02)
+            assert delays["fmri"].se == pytest.approx(expected["fmri"].se, rel=0.03)
+
+    # At a bound with the objective falling back inside: not a minimum, so not held.
+    v = fit.x.copy()
+    v[model.free["fmri", "lag"]] = model.problem.bounds[model.free["fmri", "lag"]][1]
+    assert list(model._pressed(v, model._ready(data)[1])) == [("pupil", "lag")]
