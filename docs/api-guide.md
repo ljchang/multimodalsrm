@@ -483,6 +483,13 @@ names it, its response has no interval at all, and the other modalities keep
 theirs. Those take the held response as right, so treat a bound that is
 reached as a sign that the response does not describe that modality.
 
+**The 95% intervals are slightly too narrow.** In simulations with 12 people,
+those of the fMRI's average delay held the truth about 91% of the time: in 219
+of 240 datasets with EEG, pupil and fMRI (10 s latent, no coupling), and in 216
+of 240 with EEG and fMRI (1, 3 and 10 s), both without coupling and with
+`"across_subject"` maps on the same data. Read an interval that only just
+excludes a value with that in mind.
+
 Pass a `Response` for anything else. Without `priors`, the noise variance
 gets a lognormal(0, 1) prior and each learned response parameter gets a
 weak prior centred on the response you gave (`response_priors`). The
