@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.7] — 2026-12-28
+
 ### Fixed
 
 - **A response at a bound no longer removes the intervals of the other
@@ -19,6 +21,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bound" and has no interval. Estimates do not change, nor do the intervals of
   other fits. In simulations with EEG, pupil and fMRI, the 95% interval of the
   fMRI's average delay held the truth in 85 of the 91 fits that needed this.
+
+### Documentation
+
+- The guide now says that the 95% intervals of `GPAlign` delays are slightly
+  too narrow: in simulations with 12 people, those of the fMRI's average delay
+  held the truth about 91% of the time, both without coupling and with
+  `"across_subject"` maps.
 
 ## [0.4.6] — 2026-12-27
 
@@ -1009,7 +1018,8 @@ Test evidence belongs to the integration record and corresponding CI run; this
 changelog makes no calibration or recovery claim. Learned FIR responses remain
 deferred.
 
-[Unreleased]: https://github.com/ljchang/multimodalsrm/compare/v0.4.6...HEAD
+[Unreleased]: https://github.com/ljchang/multimodalsrm/compare/v0.4.7...HEAD
+[0.4.7]: https://github.com/ljchang/multimodalsrm/compare/v0.4.6...v0.4.7
 [0.4.6]: https://github.com/ljchang/multimodalsrm/compare/v0.4.5...v0.4.6
 [0.4.5]: https://github.com/ljchang/multimodalsrm/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/ljchang/multimodalsrm/compare/v0.4.3...v0.4.4
