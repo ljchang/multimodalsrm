@@ -17,9 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   There is nothing to set. Each participant needs two or more modalities
   recorded together in at least one run. `summary()` and
   `fit.search["recordings"]` give the number of participants with each modality
-  and the share of samples missing. `"within_subject"` and `"across_subject"`
-  maps, `private=` and `response_delay="partial"` still need complete
-  recordings and say so.
+  and the share of samples missing. `"across_subject"` maps are learned from
+  the people who have each pair of modalities and need eight or more people
+  with each modality. `"within_subject"` maps link the modalities that a person
+  has. `private=` and `response_delay="partial"` still need complete recordings
+  and say so.
   In simulations with 20% of the fMRI volumes missing in bursts, filling the
   gaps by a straight line made the fMRI's average delay 0.05 to 0.23 s too
   early. Leaving them out kept it within 0.05 s.

@@ -165,7 +165,7 @@ def _filters(runs, problem, kernels=None):
 
 
 def _centered(person, runs, modality):
-    values = [person[key][modality].values for key in runs]
+    values = [person[key][modality].values for key in runs if modality in person.get(key, {})]
     return [x - x.mean(0) for x in values]
 
 
@@ -219,12 +219,15 @@ def _ridge_moment(views, filters, samples):
     return covariances, first @ moment @ second
 
 
-def _contrast_spectra(maps, weights, limit):
+def _contrast_spectra(maps, weights, limit, scale=None):
     starts = _starts(maps)
     scores = []
     for batch in np.array_split(weights, 10):  # Bound temporary storage.
         blocks = {
-            pair: np.tensordot(batch / len(block), block, axes=1) for pair, block in maps.items()
+            pair: np.tensordot(
+                (batch if scale is None else batch * scale[pair]) / len(block), block, axes=1
+            )
+            for pair, block in maps.items()
         }
         scores.extend(_block_eigenvalues(blocks, starts, limit))
     return np.asarray(scores)
@@ -239,10 +242,18 @@ def _starts(maps):
 
 
 def _pooled_rank(maps, limit):
-    """Screen for any association, then compare extra directions to noise contrasts."""
+    """Screen for any association, then compare extra directions to noise contrasts.
+
+    A pair of views that a person was not recorded in together has a map of
+    zeros. Each pair so counts by the number of people who have it.
+    """
     count = len(next(iter(maps.values())))
-    if count < 8:
-        raise ValueError("pooled spatial factors require at least eight participants")
+    has = {pair: np.any(block != 0, axis=(1, 2)) for pair, block in maps.items()}
+    for view in {v for pair in maps for v in pair}:
+        if np.any([h for pair, h in has.items() if view in pair], axis=0).sum() < 8:
+            raise ValueError(
+                "pooled spatial factors require at least eight participants with each modality"
+            )
     # Global reversal is redundant. Sample 99 distinct nonidentity patterns
     # with the first sign fixed, preserving each person's whole recording.
     rng = np.random.default_rng(0)
@@ -264,13 +275,22 @@ def _pooled_rank(maps, limit):
         # mean. Match the variance of the sample mean under iid noise.
         # With eight people only 35 balanced contrasts exist up to sign.
         extra = threshold
-        if count > 8:
-            pattern = [1, -1] * (count // 2)
-            if count % 2:
-                pattern.append(0)
-            contrasts = np.array([rng.permutation(pattern) for _ in range(99)])
-            contrasts = contrasts * np.sqrt(count / np.count_nonzero(pattern))
-            extra = float(_contrast_spectra(maps, contrasts, 1).max())
+        # They balance among people with the same pairs, so in every pair.
+        kinds = np.unique(np.array(list(has.values())), axis=1, return_inverse=True)[1].ravel()
+        groups = [np.flatnonzero(kinds == k) for k in range(kinds.max() + 1)]
+        patterns = [[1, -1] * (len(g) // 2) + [0] * (len(g) % 2) for g in groups]
+        used = np.zeros(count)
+        for g, pattern in zip(groups, patterns):
+            used[g] = np.abs(pattern).mean()
+        size = {pair: (h.sum(), used[h].sum()) for pair, h in has.items() if h.any()}
+        if count > 8 and all(2 * kept >= people for people, kept in size.values()):
+            contrasts = np.zeros((99, count))
+            for row in contrasts:
+                for g, pattern in zip(groups, patterns):
+                    row[g] = rng.permutation(pattern)
+            scale = {pair: 1.0 for pair in maps}
+            scale.update({pair: np.sqrt(people / kept) for pair, (people, kept) in size.items()})
+            extra = float(_contrast_spectra(maps, contrasts, 1, scale).max())
         # Identical maps can have zero contrast and roundoff-sized
         # eigenvalues in the Gram matrix of the mean.
         size = max(count, *(n for block in maps.values() for n in block.shape))
@@ -309,46 +329,73 @@ def _pooled_lines(maps, rank):
         yield tuple(h @ (left @ right) for h in held)
 
 
+def _all_runs(data, names):
+    """Every run with a recording of each modality, for the clocks."""
+    out = {}
+    for own in data.values():
+        for run, views in own.items():
+            for m, y in views.items():
+                out.setdefault(run, {}).setdefault(m, y)
+    return {run: {m: views[m] for m in names} for run, views in out.items()}
+
+
 def _pooled_moments(data, problem, kernels, alignment=None):
     """Each person's covariances, and their map between every pair of views at unit norm.
 
     Unit norm frees each pair from its features' units, its responses' gains
-    and its number of common frequencies.
+    and its number of common frequencies. The map is zero for a pair that the
+    person was not recorded in together, and the covariance of a view that
+    they lack is None.
     """
-    runs = next(iter(data.values()))
+    runs = _all_runs(data, problem.modalities)
     names = problem.modalities
     filters = _filters(runs, problem, kernels)
     pairs = list(combinations(range(len(names)), 2))
-    samples = {
-        (a, b): sum(
-            min(len(run[names[a]].times), len(run[names[b]].times)) for run in runs.values()
-        )
-        for a, b in pairs
-    }
+    count = {m: next(iter(runs.values()))[m].values.shape[1] for m in names}
+    if any(
+        y.values.shape[1] != count[m]
+        for own in data.values()
+        for views in own.values()
+        for m, y in views.items()
+    ):
+        raise ValueError("pooled spatial factors need matching feature counts across people")
     people = sorted(data, key=repr)
     covs, maps = [], {pair: [] for pair in pairs}
     for person in people:
-        views = [_centered(data[person], runs, m) for m in names]
+        own = data[person]
+        has = [[m in own.get(run, {}) for run in runs] for m in names]
+        views = [_centered(own, runs, m) for m in names]
         if alignment is not None:
             j = names.index(alignment.view)
             views[j] = [alignment.to_aligned(person, x) for x in views[j]]
+        # By run, with None where the person has no recording.
+        views = [[next(v) if h else None for h in row] for v, row in zip(map(iter, views), has)]
         cov = [None] * len(names)
         for a, b in pairs:
-            pair, filtered = (views[a], views[b]), (filters[a][b], filters[b][a])
+            both = [i for i in range(len(runs)) if has[a][i] and has[b][i]]
+            if not both:
+                maps[a, b].append(np.zeros((count[names[a]], count[names[b]])))
+                continue
+            pair = [[views[j][i] for i in both] for j in (a, b)]
+            filtered = [[filters[j][k][i] for i in both] for j, k in ((a, b), (b, a))]
+            samples = sum(min(len(x), len(y)) for x, y in zip(*pair))
             if alignment is None:
-                (cov[a], cov[b]), moment = _ridge_moment(pair, filtered, samples[a, b])
+                (cov[a], cov[b]), moment = _ridge_moment(pair, filtered, samples)
             else:
                 # Same trace ridge, using sample-space solves for wide views.
-                x, y = [ridge_spectrum(v, h, samples[a, b]) for v, h in zip(pair, filtered)]
+                x, y = [ridge_spectrum(v, h, samples) for v, h in zip(pair, filtered)]
                 moment = (x.conj().T @ y).real
-                cov[a], cov[b] = np.concatenate(views[a]), np.concatenate(views[b])
+                cov[a], cov[b] = map(np.concatenate, pair)
             norm = np.linalg.norm(moment)
             if norm == 0:
                 raise ValueError("need energy in the common passband")
             maps[a, b].append(moment / norm)
+        for j, values in enumerate(views):
+            if cov[j] is None and any(has[j]):
+                # Never recorded together with another view.
+                x = np.concatenate([v for v in values if v is not None])
+                cov[j] = x.T @ x / len(x) if alignment is None else x
         covs.append(cov)
-    if any(m.shape != block[0].shape for block in maps.values() for m in block):
-        raise ValueError("pooled spatial factors need matching feature counts across people")
     return people, covs, {pair: np.stack(block) for pair, block in maps.items()}
 
 
@@ -377,10 +424,15 @@ def _pooled_directions(data, problem, private, limit, alignment=None, kernels=No
     if rank:
         # From the screen's coordinates to weights on the features, with the
         # average metric so that everyone keeps one map.
-        runs = next(iter(data.values()))
+        runs = _all_runs(data, problem.modalities)
         count = sum(min(len(run[m].times) for m in problem.modalities) for run in runs.values())
         back = [
-            _mean_metric([c[j] for c in covs], count, 1 - POWER, raw=alignment is not None)
+            _mean_metric(
+                [c[j] for c in covs if c[j] is not None],
+                count,
+                1 - POWER,
+                raw=alignment is not None,
+            )
             for j in range(len(starts) - 1)
         ]
         lines = [tuple(apply(x) for apply, x in zip(back, line)) for line in lines]
@@ -392,6 +444,8 @@ def _pooled_directions(data, problem, private, limit, alignment=None, kernels=No
         # likelihood, posterior and reporting paths see the original data.
         for person in people:
             key = person, alignment.view
+            if key not in paired:
+                continue
             paired[key] = alignment.to_native(person, paired[key])
             if key in separate:
                 separate[key] = alignment.to_native(person, separate[key])
@@ -429,6 +483,8 @@ def _assemble(names, people, covs, directions, private, limit, *, raw=False):
     paired, separate = {}, {}
     for person, blocks, axes in zip(people, covs, directions):
         for m, cov, lines in zip(names, blocks, axes):
+            if cov is None:
+                continue
             r = private.get(m, 0)
             if r + limit > cov.shape[1]:
                 raise ValueError("common and private ranks exceed the feature count")
@@ -497,13 +553,13 @@ class SpatialWhittle(CoherentWhittle):
         group = {key: i for i, key in enumerate(self.problem.groups)}
         self.row_group = np.array([group[k[:2]] for k in self.problem.keys])
         self.row_owner = self.owner[self.row_group]
-        # Each person's row group for the reference view, whose sign orients the person.
-        self.anchor_group = np.array(
-            [
-                group[person, reference]
-                for person in dict.fromkeys(k[0] for k in self.problem.groups)
-            ]
-        )
+        # Each person's row group for the view whose sign orients the person:
+        # the reference, or the first one of a person who lacks it.
+        first = {}
+        for person, m in self.problem.groups:
+            if person not in first or m == reference:
+                first[person] = m
+        self.anchor_group = np.array([group[key] for key in first.items()])
         self.parts = {}
         for m, r in self.private.items():
             self.parts[m] = slice(self.n_extra, self.n_extra + self.people * r)
@@ -587,7 +643,7 @@ class SpatialWhittle(CoherentWhittle):
     def reversed_views(self, x, data):
         """(participant, modality, factor) whose fitted map opposes the pooled orientation.
 
-        Relative to the reference view, whose sign orients each person.
+        Relative to the view whose sign orients each person, the reference if they have it.
         """
         w = np.asarray(x)[: self.nk * self.K].reshape(self.nk, self.K)
         coeff = np.zeros((len(self.problem.groups), self.K))

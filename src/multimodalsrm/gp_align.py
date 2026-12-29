@@ -15,10 +15,10 @@ from ._conditional_timing import ConditionalTiming, _conditional_timing
 from ._pairing import PairingResult, evaluate_pairing
 from ._parcel_alignment import ParcelAlignment, fit_alignment, parcel_indices
 from ._projected_pairing import ProjectedPairingResult
-from ._recordings import check_recordings, coverage, require_complete
+from ._recordings import bridged, check_recordings, coverage, require_complete
 from ._response_pooling import ResponsePool
 from ._spatial_factors import SpatialWhittle
-from ._within_person import FEWEST, LEVEL, PASSES, SETTLED, evidence, project
+from ._within_person import FEWEST, LEVEL, PASSES, SETTLED, evidence, paired, project
 from .bayesian._backend import runtime, single_threaded
 from .bayesian._curvature import equilibrated
 from .bayesian.fitting import initial_points
@@ -209,7 +209,10 @@ class GPAlignResult:
                     lo, hi = timing.interval(0.95)
                     line += f" (95% interval {lo:.2f} to {hi:.2f})"
                 lines.append(f"{line}; {timing.status}")
-        lines.extend(_recording_lines(self.search.get("recordings", {}), self.peak_delay))
+        scores = "leave_one_out" not in self.search and any(
+            timing.df is not None for timing in self.peak_delay.values()
+        )
+        lines.extend(_recording_lines(self.search.get("recordings", {}), scores))
         if self.individual_peak_delay:
             lines.append(
                 "response delays vary by participant: see individual_peak_delay and spread"
@@ -295,8 +298,8 @@ class GPAlign(_WhittleFit):
     run, and a TimeSeries mask marks missing samples. Each participant needs
     two or more modalities recorded together in at least one run, each run
     every modality from somebody. With missing samples the default intervals
-    come from participant scores, as with uncertainty="robust". Coupled maps,
-    private= and response_delay="partial" need complete recordings.
+    come from participant scores, as with uncertainty="robust". private= and
+    response_delay="partial" need complete recordings.
 
     A response is a name or a Response. "identity" is fixed with no delay.
     "hrf", "pupil" and "eda" learn a haemodynamic, pupil dilation or skin
@@ -329,14 +332,16 @@ class GPAlign(_WhittleFit):
         directions come from each whole recording instead.
       "across_subject": keep directions whose cross-modal map repeats across
         people. Needs the same features in the same order, units and
-        polarity in everyone, in every modality, and eight or more people.
+        polarity in everyone, in every modality, and eight or more people
+        with each modality.
         Each person's maps come from their own cross-spectrum applied to
         templates estimated on the other people, at the starting responses.
       Either coupling fixes the selected directions and fits each person's
       amplitude along them in every modality, so n_factors is an upper
       bound. If nothing survives the screen the peak delay is NaN with
       status "no common direction". Any number of modalities, white or
-      diag_ou noise.
+      diag_ou noise. Gaps are bridged by a straight line to learn the maps,
+      and left out when the responses are fitted along them.
 
     response_delay: the response of each estimated modality.
       "shared" (default): one response for the group.
@@ -540,8 +545,6 @@ class GPAlign(_WhittleFit):
     @property
     def _needs_complete(self):
         """The option that needs complete recordings, or None."""
-        if self._coupled:
-            return f'cross_modal_coupling="{self.cross_modal_coupling}"'
         if self._options["private"]:
             return "private="
         if self.response_delay == "partial":
@@ -868,7 +871,8 @@ class GPAlign(_WhittleFit):
         where the Hessian gives intervals that are too narrow.
         "none" skips uncertainty, for very large exploratory fits.
 
-        With cross_modal_coupling="within_subject" and eight or more people,
+        With cross_modal_coupling="within_subject" and eight or more people
+        with each modality,
         the default errors of the peak delays come from leaving out one
         person at a time, with t quantiles. Each refit starts from the full
         fit. Leaving a person out also moves the delay that the maps would be
@@ -890,9 +894,12 @@ class GPAlign(_WhittleFit):
         # The curvature understates the errors when samples are missing.
         robust = robust or (hessian and lik.missing > 0 and fewest > 1)
         runs, objectives = [], {}
-        alignment = None if self._alignment is None else fit_alignment(data, *self._alignment)
-        axes, spatial = None, {}
+        axes, spatial, alignment = None, {}, None
         if isinstance(lik, SpatialWhittle):
+            # The maps need every sample. The timing is fitted to those recorded.
+            data = bridged(data)[0]
+            if self._alignment is not None:
+                alignment = fit_alignment(data, *self._alignment)
             d, axes, spatial = lik.spatial_data(data, d, alignment)
         with single_threaded():
             model, best = self._candidates(p, d, runs, objectives, axes)
@@ -958,6 +965,8 @@ class GPAlign(_WhittleFit):
         o = self._options
         responses = o["responses"]
         data = self._validate(data, responses, self._needs_complete)
+        recordings = coverage(data)
+        data, seen = bridged(paired(data))
         names = list(responses)
         kernels = {m: r.initial_kernel() for m, r in responses.items()}
         series, maps, scores, first = project(data, names, kernels, o["n_factors"])
@@ -968,10 +977,16 @@ class GPAlign(_WhittleFit):
         used = kept if len(kept) else np.array([int(np.argmin(p_value))])
 
         def reduced(series):
+            # The maps are learned across the gaps, but the fit leaves them out.
             return {
                 person: {
                     run: {
-                        m: TimeSeries(x[:, used], data[person][run][m].times) for m, x in v.items()
+                        m: TimeSeries(
+                            x[:, used],
+                            data[person][run][m].times,
+                            np.repeat(seen[person][run][m][:, None], len(used), axis=1),
+                        )
+                        for m, x in v.items()
                     }
                     for run, v in runs.items()
                 }
@@ -997,14 +1012,18 @@ class GPAlign(_WhittleFit):
 
             step = max(
                 float(np.diff(v.times).mean())
-                for v in next(iter(next(iter(data.values())).values())).values()
+                for runs in data.values()
+                for views in runs.values()
+                for v in views.values()
             )
             fit, series, maps, shifts = model._relearn(
                 relearn, kernels, fit, SETTLED * step, uncertainty
             )
-            if uncertainty == "hessian" and len(data) >= FEWEST:
+            fewest = min(row["people"] for row in coverage(data).values())
+            if uncertainty == "hessian" and fewest >= FEWEST:
                 slope = model._feedback(relearn, fit, shifts, step)
                 self._leave_one_out(model, series, fit, *slope)
+        fit.search["recordings"] = recordings
         fit.search["person_screen"] = dict(
             rank=len(kept),
             p_value=float(p_value.min()),
@@ -1128,8 +1147,14 @@ class GPAlign(_WhittleFit):
                 x[first] *= -1
             extra = lik.start_extras()
             for name, part in slices.items():
-                own = whole.groups if name == "tau2" else whole.keys if name == "V" else None
-                keep = slice(None) if own is None else [k[0] != left for k in own]
+                keep = slice(None)
+                if name in ("tau2", "V"):
+                    # By name: without this person the modalities can change order.
+                    own, now = (
+                        getattr(q, "groups" if name == "tau2" else "keys") for q in (whole, p)
+                    )
+                    at = {key: i for i, key in enumerate(own)}
+                    keep = [at[names[k[0]], *k[1:]] for k in now]
                 extra[lik.slices[name]] = tail[part][keep]
             with single_threaded():
                 best = model._solve(lik, d, np.r_[p.to_unconstrained(_interior(p, x)), extra])
@@ -1152,10 +1177,13 @@ class GPAlign(_WhittleFit):
         fit.search["relearned"]["slope"] = slope
         fit.search["leave_one_out"] = {m: dict(zip(people, row)) for m, row in zip(values, x)}
         fit.search["leave_one_out_mean"] = {m: dict(zip(people, row)) for m, row in zip(means, y)}
-        for delay, row in zip([*fit.peak_delay.values(), *fit.mean_delay.values()], [*x, *y]):
+        having = {m: sum(group[1] == m for group in whole.groups) for m in fit.peak_delay}
+        delays = [(m, d) for by in (fit.peak_delay, fit.mean_delay) for m, d in by.items()]
+        for (m, delay), row in zip(delays, [*x, *y]):
             delay.se = float(np.sqrt((n - 1) / n * np.sum((row - row.mean()) ** 2)))
             delay.se = delay.se if damped else np.nan
-            delay.df = n - 1
+            # A person without this modality says little about its delay.
+            delay.df = having[m] - 1
         if not kept.all():
             lost = ", ".join(str(s) for s, k in zip(people, kept) if not k)
             warnings.warn(
@@ -1183,24 +1211,44 @@ class GPAlign(_WhittleFit):
         lines = np.asarray(row["lines"])
         out = {}
         for m in p.modalities:
-            series = []
-            for person in people:
+            having = [person for person in people if (person, m) in p.groups]
+            length = {
+                run: len(views[m].times)
+                for runs in data.values()
+                for run, views in runs.items()
+                if m in views
+            }
+            series, present = [], []
+            for person in having:
                 index = [i for i, key in enumerate(p.keys) if key[:2] == (person, m)]
                 column = [p.keys[i][2] for i in index]
-                runs = [np.asarray(views[m].values)[:, column] for views in data[person].values()]
-                series.append(
-                    np.concatenate([(x - x.mean(0)) @ lines[index][:, :rank] for x in runs])
-                )
-            z = np.array(series)
-            z = z / np.maximum(z.std(1, keepdims=True), np.finfo(float).tiny)
-            others = z.sum(0) - z
-            others = others / np.maximum(others.std(1, keepdims=True), np.finfo(float).tiny)
-            r = np.clip((z * others).mean(1), -0.999999, 0.999999)
+                own, there = [], []
+                for run, n in length.items():
+                    recorded = m in data[person].get(run, {})
+                    x = np.zeros((n, rank))
+                    if recorded:
+                        x = np.asarray(data[person][run][m].values)[:, column]
+                        x = (x - x.mean(0)) @ lines[index][:, :rank]
+                    own.append(x)
+                    there.append(np.full((n, 1), recorded))
+                series.append(np.concatenate(own))
+                present.append(np.concatenate(there))
+            # Each run has mean zero. Runs that a person lacks do not count.
+            z, present = np.array(series), np.array(present)
+            total = present.sum(1)
+
+            def scaled(x):
+                size = np.sqrt((x**2).sum(1) / total)
+                return x / np.maximum(size, np.finfo(float).tiny)[:, None]
+
+            z = scaled(z)
+            others = scaled((z.sum(0) - z) * present)
+            r = np.clip((z * others).sum(1) / total, -0.999999, 0.999999)
             score = np.arctanh(r)
-            size = score.std(0, ddof=1) / np.sqrt(len(people))
+            size = score.std(0, ddof=1) / np.sqrt(len(having))
             out[m] = dict(
                 correlation=r.mean(0),
-                p_value=t_distribution.sf(score.mean(0) / size, len(people) - 1),
+                p_value=t_distribution.sf(score.mean(0) / size, len(having) - 1),
             )
         shared = np.all([v["p_value"] < 0.05 for v in out.values()], axis=0)
         if not shared.any():
@@ -1448,7 +1496,7 @@ class GPAlign(_WhittleFit):
         )
 
 
-def _recording_lines(recordings, delays):
+def _recording_lines(recordings, scores):
     """What was not recorded, for the summary."""
     lines = []
     if len({row["people"] for row in recordings.values()}) > 1:
@@ -1457,7 +1505,7 @@ def _recording_lines(recordings, delays):
     gaps = [f"{m} {row['missing']:.1%}" for m, row in recordings.items() if row["missing"]]
     if gaps:
         line = f"missing samples left out: {', '.join(gaps)}"
-        if any(timing.df is not None for timing in delays.values()):
+        if scores:
             line += "; intervals from participant scores"
         lines.append(line)
     return lines

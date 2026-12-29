@@ -13,8 +13,8 @@ FMRI = DilatedDoubleGamma(lag=1.5)  # peaks at 6.5 s, away from the 5 s template
 NAMED = {"eeg": "identity", "pupil": "pupil", "fmri": "hrf"}
 
 
-def recordings(seed, *, people=8, share=0.5, duration=240, views=("eeg", "fmri")):
-    """People with maps of their own. ``share`` of each view's activity is coupled."""
+def recordings(seed, *, people=8, share=0.5, duration=240, views=("eeg", "fmri"), common=False):
+    """People with maps of their own, or one in common. ``share`` of each view's activity is coupled."""
     kernels = {
         "eeg": (Identity(), 0.5, 12),
         "pupil": (Gamma(6.0, 0.2, 0.0), 0.5, 3),
@@ -22,16 +22,19 @@ def recordings(seed, *, people=8, share=0.5, duration=240, views=("eeg", "fmri")
     }
     rng = np.random.default_rng(seed)
     grid = np.arange(-40, duration + 10, 0.05)
-    data = {}
+    data, first = {}, {}
     for i in range(people):
         latent = _matern32(rng, grid, 3.0, 1)
         data[f"s{i}"] = {"run": {}}
         for m in views:
             kernel, dt, n = kernels[m]
             times = np.arange(round(duration / dt)) * dt
-            common = _respond(kernel, latent, grid, times)
+            drive = _respond(kernel, latent, grid, times)
             own = _matern32(rng, times, 3.0, 1)
-            x = np.sqrt(share) * common / common.std() * rng.normal(size=n)
+            weights = rng.normal(size=n)
+            if common:
+                weights = first.setdefault(m, weights)
+            x = np.sqrt(share) * drive / drive.std() * weights
             x = x + np.sqrt(1 - share) * own / own.std() * rng.normal(size=n)
             x = x + rng.normal(size=(len(times), n))
             data[f"s{i}"]["run"][m] = TimeSeries(x, times)
