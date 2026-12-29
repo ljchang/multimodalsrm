@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.8] — 2026-12-29
+
 ### Added
 
 - **`GPAlign` accepts incomplete recordings.** Leave out what was not recorded:
@@ -23,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   In simulations with 20% of the fMRI volumes missing in bursts, filling the
   gaps by a straight line made the fMRI's average delay 0.05 to 0.23 s too
   early. Leaving them out kept it within 0.05 s.
+  With such gaps the pupil's peak delay is unreliable, so report its average
+  delay, and fits take 4 to 6 times as long.
 
 ### Changed
 
@@ -1043,7 +1047,8 @@ Test evidence belongs to the integration record and corresponding CI run; this
 changelog makes no calibration or recovery claim. Learned FIR responses remain
 deferred.
 
-[Unreleased]: https://github.com/ljchang/multimodalsrm/compare/v0.4.7...HEAD
+[Unreleased]: https://github.com/ljchang/multimodalsrm/compare/v0.4.8...HEAD
+[0.4.8]: https://github.com/ljchang/multimodalsrm/compare/v0.4.7...v0.4.8
 [0.4.7]: https://github.com/ljchang/multimodalsrm/compare/v0.4.6...v0.4.7
 [0.4.6]: https://github.com/ljchang/multimodalsrm/compare/v0.4.5...v0.4.6
 [0.4.5]: https://github.com/ljchang/multimodalsrm/compare/v0.4.4...v0.4.5

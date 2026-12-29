@@ -546,7 +546,7 @@ data = {
   people lacking pupil or a run.
 - **The pupil's peak needs complete recordings.** In the same simulations with
   20% of the samples missing, it came out 0.11 to 0.13 s late, and its 95%
-  intervals held the truth in only about 70% of datasets (80 to 90% with
+  intervals held the truth in only 63 to 69% of datasets (82 to 90% with
   complete recordings). Report its average delay.
 
 `private=` and `response_delay="partial"` need complete recordings.
