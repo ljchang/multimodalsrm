@@ -18,26 +18,37 @@ SETTLED = 0.01  # change of a delay between passes, in samples of the slowest cl
 
 
 class _Stretch:
-    """One uninterrupted piece of a run in every modality."""
+    """One uninterrupted piece of a run, with None for a modality that the run lacks."""
 
     def __init__(self, views, names, ratios, start, stop):
         self.values = [
-            np.asarray(views[m].values)[start * r : stop * r] for m, r in zip(names, ratios)
+            np.asarray(views[m].values)[start * r : stop * r] if m in views else None
+            for m, r in zip(names, ratios)
         ]
-        self.origin = [float(views[m].times[start * r]) for m, r in zip(names, ratios)]
+        self.origin = [
+            float(views[m].times[start * r]) if m in views else None for m, r in zip(names, ratios)
+        ]
         self.samples = stop - start
 
 
 def _clocks(runs, names):
     """Samples of each modality per slowest sample, by run, and the slowest interval."""
+    steps = {
+        key: {m: float(np.diff(views[m].times).mean()) for m in names if m in views}
+        for key, views in runs.items()
+    }
+    longest = {m: max(own[m] for own in steps.values() if m in own) for m in names}
+    slowest = max(longest, key=longest.get)
     out = {}
-    for key, views in runs.items():
-        steps = np.array([float(np.diff(views[m].times).mean()) for m in names])
-        ratios = np.rint(steps.max() / steps).astype(int)
-        counts = np.array([len(views[m].times) for m in names]) / ratios
-        if not np.allclose(counts, counts[0]) or counts[0] != int(counts[0]):
+    for key, own in steps.items():
+        # A run without the slowest modality is still cut on that clock.
+        step = max(own.values()) if slowest in own else longest[slowest]
+        ratios = [int(np.rint(step / own[m])) if m in own else 0 for m in names]
+        counts = np.array([len(runs[key][m].times) / r for m, r in zip(names, ratios) if r])
+        whole = slowest not in own or counts[0] == int(counts[0])
+        if not np.allclose(counts, counts[0]) or not whole:
             raise ValueError("spatial factors need equal FFT periods in every modality")
-        out[key] = ratios, int(counts[0]), float(steps.max())
+        out[key] = ratios, int(counts[0]), step
     return out
 
 
@@ -61,9 +72,13 @@ def _moments(stretches, names, step, responses, readouts):
             np.fft.rfft(read(x), axis=0)[1 : len(omega) + 1]
             * np.exp(-1j * omega * t0)[:, None]
             / np.sqrt(len(x))
+            if x is not None
+            else None
             for read, x, t0 in zip(readouts, s.values, s.origin)
         ]
         for a, b in out:
+            if spectra[a] is None or spectra[b] is None:
+                continue
             left, right = spectra[a] * gain[b][:, None], spectra[b] * gain[a][:, None]
             out[a, b] = out[a, b] + (left.conj().T @ right).real
     return out
@@ -71,10 +86,13 @@ def _moments(stretches, names, step, responses, readouts):
 
 def _learn(stretches, names, step, responses, count):
     """Leading canonical pairs: per view the feature mean and unit-variance weights."""
-    samples = sum(s.samples for s in stretches)
     means, bases, scales, readouts = [], [], [], []
     for j in range(len(names)):
-        x = np.concatenate([s.values[j] for s in stretches])
+        own = [s for s in stretches if s.values[j] is not None]
+        if not own:
+            raise ValueError("within_subject maps need 20 or more slow samples in a single run")
+        samples = sum(s.samples for s in own)
+        x = np.concatenate([s.values[j] for s in own])
         mean = x.mean(0)
         # Work in the span of the observations: a wide view needs no more.
         _, size, vt = np.linalg.svd((x - mean) / np.sqrt(len(x)), full_matrices=False)
@@ -89,6 +107,9 @@ def _learn(stretches, names, step, responses, count):
         scales.append(scale)
         readouts.append(lambda y, m=mean, v=vt, d=scale: ((y - m) @ v.T) * d)
     blocks = _moments(stretches, names, step, responses, readouts)
+    for (a, b), block in blocks.items():
+        if np.ndim(block) == 0:  # Never recorded together.
+            blocks[a, b] = np.zeros((len(scales[a]), len(scales[b])))
     if len(names) > 2:
         # Each pair counts alike, whatever its gain and number of frequencies.
         blocks = {k: b / max(np.linalg.norm(b), np.finfo(float).tiny) for k, b in blocks.items()}
@@ -99,7 +120,9 @@ def _learn(stretches, names, step, responses, count):
         w = vt.T @ (scale[:, None] * u)
         full = np.zeros((len(w), count))
         full[:, : w.shape[1]] = w
-        x = np.concatenate([(s.values[j] - means[j]) @ full for s in stretches])
+        x = np.concatenate(
+            [(s.values[j] - means[j]) @ full for s in stretches if s.values[j] is not None]
+        )
         weights.append(full / np.maximum(x.std(0), np.finfo(float).tiny))
     return means, weights
 
@@ -108,7 +131,7 @@ def _match(stretches, means, weights, reference):
     """Order and joint sign of the pairs that best repeat the whole recording's pairs."""
     agree = 0.0
     for j, (mean, w) in enumerate(zip(means, weights)):
-        x = np.concatenate([s.values[j] - mean for s in stretches])
+        x = np.concatenate([s.values[j] - mean for s in stretches if s.values[j] is not None])
         a, b = x @ w, x @ reference[1][j]
         a, b = a - a.mean(0), b - b.mean(0)
         size = np.linalg.norm(a, axis=0)[:, None] * np.linalg.norm(b, axis=0)
@@ -118,6 +141,14 @@ def _match(stretches, means, weights, reference):
     return [w[:, order] * sign for w in weights]
 
 
+def paired(data):
+    """The runs in which a person has two or more views: one view alone has no pair to read out."""
+    return {
+        person: {run: views for run, views in runs.items() if len(views) > 1}
+        for person, runs in data.items()
+    }
+
+
 def project(data, names, kernels, count, shifts=None, first=None):
     """Reduce each person's recordings to ``count`` series per view.
 
@@ -125,6 +156,9 @@ def project(data, names, kernels, count, shifts=None, first=None):
     of that person's recordings. Maps learned from the same stretch follow
     the noise in which the views happen to agree with the starting response:
     without any coupling, they find that response's delay.
+
+    A person can lack views, in some runs or altogether, but has at least
+    two in every run given. Their maps cover the views that they have.
 
     shifts moves the responses that the maps are learned with, in seconds by
     view. first holds the weights of an earlier call, whose order and signs
@@ -136,8 +170,10 @@ def project(data, names, kernels, count, shifts=None, first=None):
     """
     series, maps, scores, learned = {}, {}, {}, {}
     shifts = shifts or {}
-    responses = [_delayed(kernels[m], shifts.get(m, 0.0)) for m in names]
+    order = names
     for person, runs in data.items():
+        names = [m for m in order if any(m in views for views in runs.values())]
+        responses = [_delayed(kernels[m], shifts.get(m, 0.0)) for m in names]
         clocks = _clocks(runs, names)
         pieces = []
         for key, (_, n, step) in clocks.items():
@@ -154,7 +190,8 @@ def project(data, names, kernels, count, shifts=None, first=None):
             reference = reference[0], _match(whole, *reference, first[person])
         learned[person] = reference
         series[person] = {
-            key: {m: np.zeros((len(runs[key][m].times), count)) for m in names} for key in runs
+            key: {m: np.zeros((len(views[m].times), count)) for m in names if m in views}
+            for key, views in runs.items()
         }
         held = []
         for key, a, b in pieces:
@@ -176,7 +213,9 @@ def project(data, names, kernels, count, shifts=None, first=None):
             weights = _match(rest, means, weights, reference)
             ratios = clocks[key][0]
             for m, r, mean, w in zip(names, ratios, means, weights):
-                part = slice(a * r, b * r)
+                if m not in runs[key]:
+                    continue
+                part = slice(a * r, b * r if b < clocks[key][1] else None)
                 series[person][key][m][part] = (np.asarray(runs[key][m].values)[part] - mean) @ w
             here = _Stretch(runs[key], names, ratios, a, b)
             readouts = [
@@ -184,12 +223,12 @@ def project(data, names, kernels, count, shifts=None, first=None):
                 for mean, w in zip(means, weights)
             ]
             blocks = _moments([here], names, step, responses, readouts)
-            held.append(sum(np.diag(block) for block in blocks.values()))
+            held.append(sum(np.diag(block) for block in blocks.values() if np.ndim(block)))
         scores[person] = np.array(held)
         # How the activity appears in the features, from the whole recording.
         maps[person] = {}
         for j, m in enumerate(names):
-            x = np.concatenate([s.values[j] for s in whole])
+            x = np.concatenate([s.values[j] for s in whole if s.values[j] is not None])
             x = x - x.mean(0)
             maps[person][m] = x.T @ (x @ reference[1][j]) / len(x)
     return series, maps, scores, learned

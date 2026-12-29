@@ -535,9 +535,21 @@ data = {
   and a slow latent (10 s), the fMRI's average delay came out 0.12 s too early
   with the gap left out and 0.18 s with it filled. If all modalities stop at the
   same time, split the recording into two runs there.
+- **Linked maps.** `"across_subject"` learns the common map from the people who
+  have each pair of modalities, and needs eight or more people with each
+  modality. `"within_subject"` links the modalities that a person has, in the
+  runs where two or more were recorded together. The maps need an unbroken
+  series, so gaps are bridged by a straight line to learn them, and left out
+  again when the delays are fitted.
+  In simulations with 12 people, average delays stayed within 0.03 s of the
+  truth on average with 20% of the pupil and fMRI samples missing, or with 4
+  people lacking pupil or a run.
+- **The pupil's peak needs complete recordings.** In the same simulations with
+  20% of the samples missing, it came out 0.11 to 0.13 s late, and its 95%
+  intervals held the truth in only about 70% of datasets (80 to 90% with
+  complete recordings). Report its average delay.
 
-`"within_subject"` and `"across_subject"` maps, `private=` and
-`response_delay="partial"` need complete recordings.
+`private=` and `response_delay="partial"` need complete recordings.
 
 Three options say what people have in common. Each has a default that
 assumes the least.
@@ -552,7 +564,7 @@ assumes the least.
 | --- | --- |
 | `"none"` (default) | Every map is fitted freely. |
 | `"within_subject"` | Each person has maps of their own, learned from the other parts of their recordings. Factors that move together more than chance are kept. Features need not match across people. Needs stronger coupling than `"across_subject"`. |
-| `"across_subject"` | Keep directions whose cross-modal map repeats across people. Everyone has the same map, learned from the other people, and a strength of their own. Needs the same features in everyone, in every modality, and eight or more people. |
+| `"across_subject"` | Keep directions whose cross-modal map repeats across people. Everyone has the same map, learned from the other people, and a strength of their own. Needs the same features in everyone, in every modality, and eight or more people with each modality. |
 
 | `response_delay` | The response of each estimated modality |
 | --- | --- |
@@ -574,7 +586,7 @@ settle. If a recording holds several related signals, the delay belongs to the
 one reached from the starting response. To check a delay, move one modality in
 time by a known amount and refit: the delay should move by the same amount,
 within its interval. `fit.search["relearned"]` tells whether the delays settled.
-With eight or more people its default intervals come from leaving out one
+With eight or more people with each modality its default intervals come from leaving out one
 person at a time.
 
 `latent="shared"` and `"partial"` go with `cross_modal_coupling="none"`.

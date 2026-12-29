@@ -16,9 +16,9 @@ def parcel_indices(data, align):
     indices = {}
     sizes = None
     for person in sorted(data, key=repr):
-        run = next(iter(data[person].values()))
-        if view not in run:
-            raise ValueError("within_modality_alignment must name a recorded modality")
+        run = next((run for run in data[person].values() if view in run), None)
+        if run is None:
+            continue
         a = np.asarray(labels[person] if isinstance(labels, Mapping) else labels)
         if a.shape != (run[view].values.shape[1],):
             raise ValueError("expected one parcel label per feature of the aligned view")
@@ -32,11 +32,13 @@ def parcel_indices(data, align):
             )
         sizes = counts
         indices[person] = blocks
+    if not indices:
+        raise ValueError("within_modality_alignment must name a recorded modality")
     return view, indices
 
 
 def _profiles(runs, view, blocks):
-    values = [run[view].values for run in runs.values()]
+    values = [run[view].values for run in runs.values() if view in run]
     x = np.concatenate([v - v.mean(0) for v in values])
     means = np.column_stack([x[:, idx].mean(1) for idx in blocks.values()])
     scale = means.std(0)
@@ -85,7 +87,9 @@ def fit_alignment(data, view, indices):
     """Estimate square maps from within-view profiles, independently in each parcel."""
     people = list(indices)
     if len(people) < 8:
-        raise ValueError("pooled spatial factors require at least eight participants")
+        raise ValueError(
+            "pooled spatial factors require at least eight participants with each modality"
+        )
     profiles = {s: _profiles(data[s], view, indices[s]) for s in people}
     iterations = 4
     transforms = {s: {} for s in people}
