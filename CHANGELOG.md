@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`GPAlign` accepts incomplete recordings.** Leave out what was not recorded:
+  a participant can lack a modality or a whole run, and a `TimeSeries` mask (or
+  a left-out time) marks missing samples, which no longer have to be filled in.
+  There is nothing to set. Each participant needs two or more modalities
+  recorded together in at least one run. `summary()` and
+  `fit.search["recordings"]` give the number of participants with each modality
+  and the share of samples missing. `"within_subject"` and `"across_subject"`
+  maps, `private=` and `response_delay="partial"` still need complete
+  recordings and say so.
+  In simulations with 20% of the fMRI volumes missing in bursts, filling the
+  gaps by a straight line made the fMRI's average delay 0.05 to 0.23 s too
+  early. Leaving them out kept it within 0.05 s.
+
+### Changed
+
+- With missing samples the default intervals of `GPAlign` come from participant
+  scores, as with `uncertainty="robust"`, when two or more people have each
+  modality. The Hessian's were too narrow there: they held the truth in 86% of
+  simulated datasets with idiosyncratic latents, against 94% for the
+  participant scores.
+- Robust intervals of a modality that some participants lack count only the
+  participants who have it.
+
 ## [0.4.7] — 2026-12-28
 
 ### Fixed

@@ -15,6 +15,7 @@ from ._conditional_timing import ConditionalTiming, _conditional_timing
 from ._pairing import PairingResult, evaluate_pairing
 from ._parcel_alignment import ParcelAlignment, fit_alignment, parcel_indices
 from ._projected_pairing import ProjectedPairingResult
+from ._recordings import check_recordings, coverage, require_complete
 from ._response_pooling import ResponsePool
 from ._spatial_factors import SpatialWhittle
 from ._within_person import FEWEST, LEVEL, PASSES, SETTLED, evidence, project
@@ -208,6 +209,7 @@ class GPAlignResult:
                     lo, hi = timing.interval(0.95)
                     line += f" (95% interval {lo:.2f} to {hi:.2f})"
                 lines.append(f"{line}; {timing.status}")
+        lines.extend(_recording_lines(self.search.get("recordings", {}), self.peak_delay))
         if self.individual_peak_delay:
             lines.append(
                 "response delays vary by participant: see individual_peak_delay and spread"
@@ -220,7 +222,8 @@ class GPAlignResult:
 
         Arrays contain the common factors only, time by factor on the
         internal fine grid in fitted loading coordinates. Add the shared
-        and idiosyncratic means to get a total latent.
+        and idiosyncratic means to get a total latent. Each run lists the
+        participants recorded in it.
         Interpolation above an observation's Nyquist frequency relies on the GP.
         """
         lik, runs = self._posterior
@@ -232,7 +235,9 @@ class GPAlignResult:
             out[run] = dict(
                 times=st.origin + st.dt0 * np.arange(st.N),
                 shared=means[:, 0],
-                idiosyncratic={name: means[:, j + 1] for j, name in enumerate(names)},
+                idiosyncratic={
+                    names[j]: means[:, j + 1] for j in np.unique(lik.owner[st.key_group])
+                },
             )
         return out
 
@@ -283,9 +288,16 @@ class GPAlign(_WhittleFit):
     """Experimental Whittle alignment of simultaneous multimodal data.
 
     Describe the model here and pass the recordings to fit(data).
-    Each run needs all participants and modalities, simultaneous on a common
-    time axis, with complete observations. n_factors, responses,
-    priors, noise and reference follow WhittleEstimator.
+    The modalities of a run are simultaneous on a common time axis.
+    n_factors, responses, priors, noise and reference follow WhittleEstimator.
+
+    Leave out what was not recorded: a participant can lack a modality or a
+    run, and a TimeSeries mask marks missing samples. Each participant needs
+    two or more modalities recorded together in at least one run, each run
+    every modality from somebody. With missing samples the default intervals
+    come from participant scores, as with uncertainty="robust". Coupled maps,
+    private= and response_delay="partial" need complete recordings.
+
     A response is a name or a Response. "identity" is fixed with no delay.
     "hrf", "pupil" and "eda" learn a haemodynamic, pupil dilation or skin
     conductance response from a published starting shape. Without priors,
@@ -441,7 +453,7 @@ class GPAlign(_WhittleFit):
         # Compiled helpers of an earlier layout no longer apply.
         for name in ("_endpoints", "_participant_hessian", "_companions"):
             self.__dict__.pop(name, None)
-        self._data = self._validate(data, o["responses"])
+        self._data = self._validate(data, o["responses"], self._needs_complete)
         # What a worker process needs to rebuild this estimator.
         self._token = uuid.uuid4().hex
         self._init = dict(
@@ -525,26 +537,27 @@ class GPAlign(_WhittleFit):
     def _coupled(self):
         return self.cross_modal_coupling != "none"
 
+    @property
+    def _needs_complete(self):
+        """The option that needs complete recordings, or None."""
+        if self._coupled:
+            return f'cross_modal_coupling="{self.cross_modal_coupling}"'
+        if self._options["private"]:
+            return "private="
+        if self.response_delay == "partial":
+            return 'response_delay="partial"'
+        return None
+
     @staticmethod
-    def _validate(data, responses):
+    def _validate(data, responses, complete=None):
+        """Check the recordings. ``complete`` names what needs them without gaps, if anything."""
         data = normalize_data(data)
         if len(responses) < 2:
             raise ValueError("need simultaneous recordings of at least two modalities")
-        runs = set(next(iter(data.values())))
-        for person in data.values():
-            if not runs or set(person) != runs:
-                raise ValueError("all participants must have the same runs")
-            for views in person.values():
-                if views.keys() != responses.keys():
-                    raise ValueError("all participants need every modality in each run")
-                if max(v.times[0] for v in views.values()) >= min(
-                    v.times[-1] for v in views.values()
-                ):
-                    raise ValueError("modalities must overlap in time")
-                if any(not np.all(v.mask) for v in views.values()):
-                    raise ValueError(
-                        "GPAlign requires complete observations without missing samples"
-                    )
+        if complete is None:
+            check_recordings(data, responses)
+        else:
+            require_complete(data, responses, complete)
         return data
 
     def select_rank(self, data) -> CommonRank:
@@ -554,6 +567,7 @@ class GPAlign(_WhittleFit):
         reference. This exploratory score neither tests pairing nor changes
         the fitted model. Choose n_factors explicitly when fitting.
         """
+        require_complete(normalize_data(data), self._options["responses"], "select_rank()")
         p, _ = self._ready(data)
         runs = self.likelihood.struct if p is self.problem else self.likelihood._runs(p)
         return common_rank(self, p, list(runs.values()))
@@ -572,6 +586,7 @@ class GPAlign(_WhittleFit):
         uncertainty="robust" use participant scores and a t interval. Both intervals
         condition on the estimated reference and noise model.
         """
+        require_complete(normalize_data(data), self._options["responses"], "fit_conditional()")
         self._ready(data)
         if isinstance(self.likelihood, SpatialWhittle):
             raise ValueError("conditional timing does not use spatial factors")
@@ -814,6 +829,7 @@ class GPAlign(_WhittleFit):
         clocks. After participant-specific regression use templates (a fixed
         kernel per target) and designs as in evaluate_pairing.
         """
+        require_complete(normalize_data(data), self._options["responses"], "test_pairing()")
         self._ready(data)
         data = self._validated(data)
         targets = [m for m in self.estimated if m != self.reference]
@@ -831,7 +847,9 @@ class GPAlign(_WhittleFit):
 
     def _validated(self, data):
         """The checked form of data that the compiled model accepts."""
-        return self._data if self._same else self._validate(data, self.problem.responses)
+        if self._same:
+            return self._data
+        return self._validate(data, self.problem.responses, self._needs_complete)
 
     def fit(self, data, *, uncertainty="hessian"):
         """Fit the recordings.
@@ -845,7 +863,9 @@ class GPAlign(_WhittleFit):
         idiosyncratic latents the Hessian solve exploits the participant
         blocks. The original dense checks remain the fallback at singular fits
         and can be expensive. "robust" uses participant influences and t
-        quantiles, conditional on the recording, and needs two or more people.
+        quantiles, conditional on the recording, and needs two or more people
+        with each modality. It replaces the default when samples are missing,
+        where the Hessian gives intervals that are too narrow.
         "none" skips uncertainty, for very large exploratory fits.
 
         With cross_modal_coupling="within_subject" and eight or more people,
@@ -860,10 +880,15 @@ class GPAlign(_WhittleFit):
         p, d = self._ready(data)
         lik = self.likelihood
         data = self._validated(data)
-        if lik.missing:
-            raise ValueError("GPAlign requires regular clocks without missing samples")
-        if robust and lik.people < 2:
-            raise ValueError('uncertainty="robust" requires two or more people')
+        recordings = coverage(data)
+        fewest = min(row["people"] for row in recordings.values())
+        if robust and fewest < 2:
+            raise ValueError(
+                'uncertainty="robust" requires two or more people'
+                + (" with each modality" if lik.people > 1 else "")
+            )
+        # The curvature understates the errors when samples are missing.
+        robust = robust or (hessian and lik.missing > 0 and fewest > 1)
         runs, objectives = [], {}
         alignment = None if self._alignment is None else fit_alignment(data, *self._alignment)
         axes, spatial = None, {}
@@ -881,6 +906,7 @@ class GPAlign(_WhittleFit):
             requested=self.latent,
             anchor_restarts=best.get("anchor_restarts", 0),
             relative_updates=best.get("relative_updates", []),
+            recordings=recordings,
         )
         search.update(spatial)
         if self.latent == "shared" and self._coupled and search["paired_rank"]:
@@ -931,7 +957,7 @@ class GPAlign(_WhittleFit):
         """Fit the series that each person's own maps read out of their recordings."""
         o = self._options
         responses = o["responses"]
-        data = self._validate(data, responses)
+        data = self._validate(data, responses, self._needs_complete)
         names = list(responses)
         kernels = {m: r.initial_kernel() for m, r in responses.items()}
         series, maps, scores, first = project(data, names, kernels, o["n_factors"])
@@ -1335,17 +1361,19 @@ class GPAlign(_WhittleFit):
         timing, average = {}, {}
         means, mean_se = self._mean_delays(x, cov)
         for i, m in enumerate(self.estimated):
+            # A person without this modality says little about its delay.
+            df = sum(group[1] == m for group in p.groups) - 1 if robust else None
             average[m] = Timing(
                 np.nan if empty else means[i],
                 mean_se[i],
                 "no common direction" if empty else status(m, info["negative"]),
-                df=lik.people - 1 if robust else None,
+                df=df,
             )
             timing[m] = Timing(
                 np.nan if empty else values[2 * i],
                 se[2 * i],
                 "no common direction" if empty else status(m, info["negative"]),
-                df=lik.people - 1 if robust else None,
+                df=df,
             )
         if self.latent != "idiosyncratic" and not best["failed"]:
             search["dominant"] = self._dominant(lik, x)
@@ -1418,6 +1446,21 @@ class GPAlign(_WhittleFit):
                 zero_probability={m: dict(zip(labels, zero))},
             ),
         )
+
+
+def _recording_lines(recordings, delays):
+    """What was not recorded, for the summary."""
+    lines = []
+    if len({row["people"] for row in recordings.values()}) > 1:
+        counts = ", ".join(f"{m} {row['people']}" for m, row in recordings.items())
+        lines.append(f"participants with each modality: {counts}")
+    gaps = [f"{m} {row['missing']:.1%}" for m, row in recordings.items() if row["missing"]]
+    if gaps:
+        line = f"missing samples left out: {', '.join(gaps)}"
+        if any(timing.df is not None for timing in delays.values()):
+            line += "; intervals from participant scores"
+        lines.append(line)
+    return lines
 
 
 _FAMILY_NAMES = {

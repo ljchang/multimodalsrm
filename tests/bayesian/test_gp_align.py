@@ -192,32 +192,6 @@ def test_pooled_templates_of_two_views_are_the_maps_singular_vectors():
     np.testing.assert_allclose(abs(vectors[1]) * np.sqrt(2), abs(vt[:2].T))
 
 
-def test_require_complete_simultaneous_runs():
-    design = gaussian_design()
-    data = simulate(design, 1, duration=40)
-    views = data["s0"]["run"]
-    slow = views.pop("slow")
-    with pytest.raises(ValueError, match="every modality"):
-        GPAlign(**spec(design))._compile(data)
-    views["slow"] = TimeSeries(slow.values, slow.times + 100)
-    with pytest.raises(ValueError, match="overlap"):
-        GPAlign(**spec(design))._compile(data)
-    mask = np.ones_like(slow.values, bool)
-    mask[5:20] = False
-    views["slow"] = TimeSeries(slow.values, slow.times, mask)
-    with pytest.raises(ValueError, match="missing"):
-        GPAlign(**spec(design))._compile(data)
-    keep = np.r_[0:5, 20 : len(slow.times)]
-    views["slow"] = TimeSeries(slow.values[keep], slow.times[keep])
-    with pytest.raises(ValueError, match="missing"):
-        GPAlign(**spec(design)).fit(data)
-    views["slow"] = slow
-    del data["s0"]["run"]
-    data["s0"]["other"] = views
-    with pytest.raises(ValueError, match="same runs"):
-        GPAlign(**spec(design))._compile(data)
-
-
 @pytest.mark.parametrize("latent", ["shared", "idiosyncratic", "partial"])
 def test_recovery_and_reporting(latent):
     design = gaussian_design(dt=2.0)

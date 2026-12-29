@@ -501,10 +501,43 @@ The constructor describes the model and `fit(data)` takes the
 recordings, as in scikit-learn. The model compiles on the first fit and
 is reused for later data with the same participants, feature layout
 and clocks; a different layout compiles again. Use the Whittle input,
-kernel and prior conventions above. Provide every modality for each
-participant in every run. Check that recordings actually overlap on a
-common clock. Different rates are fine under the Whittle sampling rules.
-This version requires complete series, without masks or gaps.
+kernel and prior conventions above. Check that recordings actually overlap
+on a common clock. Different rates are fine under the Whittle sampling rules.
+
+**Incomplete recordings.** Leave out what was not recorded:
+
+```python
+blinks = TimeSeries(values, times, mask)  # missing samples
+data = {
+    "sub-01": {"run-01": {"eeg": eeg1, "pupil": pupil1, "fmri": fmri1}},
+    "sub-02": {"run-01": {"eeg": eeg2, "pupil": blinks, "fmri": fmri2}},
+    "sub-03": {"run-01": {"eeg": eeg3, "fmri": fmri3}},  # no eye tracking
+}
+```
+
+- **A modality or a run.** Each participant needs two or more modalities
+  recorded together in at least one run, and each run needs every modality from
+  somebody. `fit.summary()` lists how many participants have each modality.
+  In simulations with 12 people, 4 of them without pupil, keeping their EEG and
+  fMRI lowered the error of the fMRI's average delay by 12% compared with
+  dropping them.
+- **Missing samples.** The mask is `True` where a sample was observed. Samples
+  that are masked, or whose times are left out, do not enter the fit. The
+  default intervals then come from participant scores, as with
+  `uncertainty="robust"`, if two or more people have each modality. This was
+  checked in simulations with idiosyncratic latents only.
+- **When to fill gaps instead.** For blinks and a few lost volumes, a straight
+  line across each gap was as accurate in simulations and 4 to 5 times faster.
+  With 20% of the volumes missing in bursts of up to 5, it made the fMRI's
+  average delay 0.05 to 0.23 s too early, and leaving them out kept it within
+  0.05 s.
+- **One long gap** is harder. With a fifth of the recording missing in one block
+  and a slow latent (10 s), the fMRI's average delay came out 0.12 s too early
+  with the gap left out and 0.18 s with it filled. If all modalities stop at the
+  same time, split the recording into two runs there.
+
+`"within_subject"` and `"across_subject"` maps, `private=` and
+`response_delay="partial"` need complete recordings.
 
 Three options say what people have in common. Each has a default that
 assumes the least.
