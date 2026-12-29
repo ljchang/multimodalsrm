@@ -477,17 +477,19 @@ class WhittleResult:
 def _signature(data):
     """What a compiled model is tied to, and a digest of the observations.
 
-    The layout lists participants, runs, modalities, feature counts and sample
-    times. The digest changes when any value or mask does, including data
-    edited in place.
+    The layout lists participants, runs, modalities, feature counts, sample
+    times and any missing samples. The digest changes when any value or mask
+    does, including data edited in place.
     """
     layout, content = [], hashlib.blake2b(digest_size=16)
     for s, runs in normalize_data(data).items():
         for run, views in runs.items():
             for m, y in views.items():
-                layout.append((s, run, m, y.values.shape[1], y.times.tobytes()))
+                mask = np.ascontiguousarray(y.mask).tobytes()
+                gaps = None if np.all(y.mask) else hashlib.blake2b(mask, digest_size=16).digest()
+                layout.append((s, run, m, y.values.shape[1], y.times.tobytes(), gaps))
                 content.update(np.ascontiguousarray(y.values).tobytes())
-                content.update(np.ascontiguousarray(y.mask).tobytes())
+                content.update(mask)
     return layout, content.digest()
 
 

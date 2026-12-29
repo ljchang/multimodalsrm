@@ -398,12 +398,8 @@ class CoherentWhittle:
         if latent != "shared":
             if not coherent:
                 raise ValueError("idiosyncratic latents require the coherent likelihood")
-            if self.M < 2 or any(
-                len(np.unique(st.key_group)) != self.people * self.M for st in self.struct.values()
-            ):
-                raise ValueError(
-                    "idiosyncratic latents require all participants and at least two modalities in every run"
-                )
+            if self.M < 2:
+                raise ValueError("idiosyncratic latents require at least two modalities")
             if latent == "partial" and self.people < 2:
                 raise ValueError("joint latents require at least two participants")
         self.data = self._data(self.struct)
