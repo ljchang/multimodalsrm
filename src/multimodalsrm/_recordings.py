@@ -123,7 +123,7 @@ def check_recordings(data, responses):
             group = set().union(*(linked[m] for m in views))
             for m in group:
                 linked[m] = group
-        if not together:
+        if not together and len(responses) > 1:
             raise ValueError(
                 f"{person} needs two or more modalities recorded together in at least one run"
             )

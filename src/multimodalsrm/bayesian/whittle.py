@@ -554,7 +554,7 @@ class _WhittleFit:
             for q in r.free_parameters
         }
         self.estimated = [m for m, r in p.responses.items() if r.free_parameters]
-        if not self.estimated:
+        if not self.estimated and len(p.modalities) > 1:
             raise ValueError("no response has free parameters to estimate")
         fixed = [m for m in p.modalities if m not in self.estimated]
         if reference is not None and reference not in p.modalities:
