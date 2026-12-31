@@ -464,6 +464,18 @@ Name each modality's response, for two or more modalities:
 | `"pupil"` | Pupil dilation (`Response.pupil()`), starting from Hoeks and Levelt (1993): a gamma shape peaking at 0.93 s | shape and scale |
 | `"eda"` | Skin conductance (`Response.eda()`), starting from the time constants of Benedek and Kaernbach (2010), 0.75 and 2 s, with an onset of 1.5 s | onset and decay |
 
+**One modality.** A single modality can be aligned across people when they
+share a time course, for example fMRI of people watching the same film:
+
+```python
+fit = GPAlign(n_factors=3, latent="shared", responses={"fmri": "identity"}).fit(data)
+maps = fit.maps["sub-01"]["fmri"]  # that person's features by factors
+```
+
+Use `latent="partial"` when part of each person's time course is their own.
+There is no delay to learn, so the response must be fixed and
+`fit.peak_delay` and `fit.mean_delay` are empty.
+
 **Average and peak delay.** `fit.mean_delay` holds the average delay of each
 response, its centre of mass over time (`mean_delay(kernel)`), and
 `fit.peak_delay` the time of its peak. Both are relative to the reference and

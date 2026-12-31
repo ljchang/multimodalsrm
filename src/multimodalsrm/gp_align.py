@@ -301,6 +301,11 @@ class GPAlign(_WhittleFit):
     come from participant scores, as with uncertainty="robust". private= and
     response_delay="partial" need complete recordings.
 
+    One modality alone can be given with latent="shared" or "partial" and a
+    fixed response such as "identity". There is then no delay to learn: the
+    fit aligns people through the time course they share, each with maps of
+    their own, and peak_delay and mean_delay are empty.
+
     A response is a name or a Response. "identity" is fixed with no delay.
     "hrf", "pupil" and "eda" learn a haemodynamic, pupil dilation or skin
     conductance response from a published starting shape. Without priors,
@@ -428,7 +433,19 @@ class GPAlign(_WhittleFit):
         self.cross_modal_coupling = cross_modal_coupling
         self.response_delay = response_delay
         if len(responses) < 2:
-            raise ValueError("need simultaneous recordings of at least two modalities")
+            # One modality has no delay to learn. What is left is the alignment
+            # of people through a time course they share.
+            if latent == "idiosyncratic":
+                raise ValueError(
+                    "need simultaneous recordings of at least two modalities, "
+                    'or latent="shared" or "partial" to align people on one'
+                )
+            if any(r.free_parameters for r in responses.values()):
+                raise ValueError("one modality alone needs a fixed response such as 'identity'")
+            if cross_modal_coupling != "none" or response_delay != "shared" or private:
+                raise ValueError(
+                    "cross_modal_coupling, response_delay and private need two or more modalities"
+                )
         if within_modality_alignment is not None and cross_modal_coupling != "across_subject":
             raise ValueError(
                 'within_modality_alignment requires cross_modal_coupling="across_subject"'
@@ -555,8 +572,6 @@ class GPAlign(_WhittleFit):
     def _validate(data, responses, complete=None):
         """Check the recordings. ``complete`` names what needs them without gaps, if anything."""
         data = normalize_data(data)
-        if len(responses) < 2:
-            raise ValueError("need simultaneous recordings of at least two modalities")
         if complete is None:
             check_recordings(data, responses)
         else:
@@ -693,7 +708,8 @@ class GPAlign(_WhittleFit):
                 priors=self._spec["priors"],
                 length_scale=self._options["length_scale"],
             )._compile(self._data)
-            for mode in ("shared", "idiosyncratic")
+            # One modality gives people nothing in common without a shared time course.
+            for mode in ("shared", "idiosyncratic")[: len(self._spec["responses"])]
         ]
 
     def _nested_start(self, endpoint, u, logit):
@@ -883,6 +899,9 @@ class GPAlign(_WhittleFit):
             return self._fit_within(data, uncertainty)
         p, d = self._ready(data)
         lik = self.likelihood
+        if not self.estimated:
+            # One modality with a fixed response: no delay to give an error to.
+            hessian = robust = False
         data = self._validated(data)
         recordings = coverage(data)
         fewest = min(row["people"] for row in recordings.values())

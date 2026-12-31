@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`GPAlign` accepts one modality.** With `latent="shared"` or `"partial"` and
+  a fixed response such as `"identity"`, a single modality is aligned across
+  people through the time course they share, each person with maps of their
+  own. There is no delay to learn, so `peak_delay` and `mean_delay` are empty
+  and no uncertainty is computed. `latent="idiosyncratic"`, a learned response,
+  `cross_modal_coupling`, `response_delay="partial"` and `private=` still need
+  two or more modalities and say so.
+
 ## [0.4.8] — 2026-12-29
 
 ### Added

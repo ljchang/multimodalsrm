@@ -398,7 +398,7 @@ class CoherentWhittle:
         if latent != "shared":
             if not coherent:
                 raise ValueError("idiosyncratic latents require the coherent likelihood")
-            if self.M < 2:
+            if self.M < 2 and latent == "idiosyncratic":
                 raise ValueError("idiosyncratic latents require at least two modalities")
             if latent == "partial" and self.people < 2:
                 raise ValueError("joint latents require at least two participants")
