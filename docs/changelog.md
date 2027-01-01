@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.9] — 2027-01-01
+
 ### Added
 
 - **`GPAlign` accepts one modality.** With `latent="shared"` or `"partial"` and
@@ -1076,7 +1078,8 @@ Test evidence belongs to the integration record and corresponding CI run; this
 changelog makes no calibration or recovery claim. Learned FIR responses remain
 deferred.
 
-[Unreleased]: https://github.com/ljchang/multimodalsrm/compare/v0.4.8...HEAD
+[Unreleased]: https://github.com/ljchang/multimodalsrm/compare/v0.4.9...HEAD
+[0.4.9]: https://github.com/ljchang/multimodalsrm/compare/v0.4.8...v0.4.9
 [0.4.8]: https://github.com/ljchang/multimodalsrm/compare/v0.4.7...v0.4.8
 [0.4.7]: https://github.com/ljchang/multimodalsrm/compare/v0.4.6...v0.4.7
 [0.4.6]: https://github.com/ljchang/multimodalsrm/compare/v0.4.5...v0.4.6
