@@ -601,6 +601,13 @@ within its interval. `fit.search["relearned"]` tells whether the delays settled.
 With eight or more people with each modality its default intervals come from leaving out one
 person at a time.
 
+`"across_subject"` does the same with the pooled maps. The screen, its rank
+and its p-value use the starting responses. The maps are then learned again at
+the fitted responses, with that rank, until the peak delays settle, and
+`fit.search["relearned"]` has the passes and the peak delay after each. Without
+this step a delay stayed part of the way back to the starting response when
+features differed in timing: about a fifth of the way in resting EEG and fMRI.
+
 `latent="shared"` and `"partial"` go with `cross_modal_coupling="none"`.
 `latent="idiosyncratic"` goes with any coupling. The one further
 combination is `latent="shared"` with `"across_subject"`, for shared time

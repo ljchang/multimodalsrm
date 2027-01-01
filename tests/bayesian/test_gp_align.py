@@ -1826,6 +1826,52 @@ def test_across_subject_delay_does_not_depend_on_the_starting_response():
     assert screen["rank"] == 1 and "p_value" in screen and "p_value" not in screen["fitted"]
 
 
+def test_across_subject_maps_are_learned_again_at_the_fitted_response():
+    # Half the slow features answer a second early and half a second late. A
+    # map learned through a response favours the features whose timing fits
+    # it. Held at the starting response, the maps kept this delay a sixth of
+    # the way back to the start: 5.13 s and 5.64 s from onsets 3 s apart.
+    from multimodalsrm.bayesian.whittle import _matern32, _respond
+
+    early, late = (DilatedDoubleGamma(lag=lag) for lag in (-1.0, 1.0))
+    rng = np.random.default_rng(0)
+    grid = np.arange(-40.0, 334.0, 0.05)
+    maps = {m: rng.normal(size=(8, 1)) * np.sqrt(0.3) for m in ("fast", "slow")}
+    data = {}
+    for person in range(12):
+        latent = _matern32(rng, grid, 3.0, 1)
+        runs = {}
+        for m, step in (("fast", 0.1), ("slow", 2.1)):
+            times = np.arange(round(294 / step)) * step
+            if m == "fast":
+                signal = np.interp(times, grid, latent[:, 0])[:, None]
+                signal = signal / signal.std() @ maps[m].T
+            else:
+                a, b = (_respond(k, latent, grid, times) for k in (early, late))
+                signal = np.hstack([a / a.std() @ maps[m][:4].T, b / b.std() @ maps[m][4:].T])
+            noise = np.sqrt(0.7) * rng.normal(size=(len(times), 8))
+            runs[m] = TimeSeries(signal + noise, times)
+        data[f"s{person:02d}"] = {"run": runs}
+
+    fits = [
+        GPAlign(
+            n_factors=1,
+            responses={
+                "fast": "identity",
+                "slow": replace(Response.hrf(), kernel=DilatedDoubleGamma(lag=lag)),
+            },
+            cross_modal_coupling="across_subject",
+        ).fit(data, uncertainty="none")
+        for lag in (-1.5, 1.5)
+    ]
+    started_early, started_late = (f.peak_delay["slow"].value for f in fits)
+    assert abs(started_early - started_late) < 0.02
+    for fit in fits:
+        relearned = fit.search["relearned"]
+        assert relearned["settled"] and relearned["passes"] >= 2
+        assert relearned["peak_delay"]["slow"][-1] == pytest.approx(fit.peak_delay["slow"].value)
+
+
 def test_within_subject_directions_keep_the_views_relative_signs():
     """With three views each view's directions once took an arbitrary sign, and fits could stay there."""
     from multimodalsrm._spatial_factors import _directions
