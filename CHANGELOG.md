@@ -17,6 +17,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `cross_modal_coupling`, `response_delay="partial"` and `private=` still need
   two or more modalities and say so.
 
+### Fixed
+
+- **`"across_subject"` delays no longer lean toward the starting response.**
+  The pooled maps were learned at the starting responses and then held. A map
+  learned through a response favours the features whose timing fits it, so
+  where features differed in timing the fitted delay stayed part of the way
+  back to the start. In resting EEG and fMRI (NATVIEW, 21 people) the peak
+  delay ran from 4.63 s to 5.64 s over starting onsets 4 s apart, and moving
+  one modality by 2.1 s moved the delay by 1.5 to 1.7 s. The maps are now learned
+  again at the fitted responses until the peak delays settle, as
+  `"within_subject"` does. The same recordings give 5.08 to 5.10 s from every
+  start, and the 2.1 s move is recovered as 2.2 s. The screen, its rank and
+  its p-value still use the starting responses. `fit.search["relearned"]` has
+  the number of passes, whether the delays settled, and the peak delay after
+  each pass. Fits along one strong map change little: the checkerboard delay
+  moved from 5.43 s to 5.44 s.
+
 ## [0.4.8] — 2026-12-29
 
 ### Added
