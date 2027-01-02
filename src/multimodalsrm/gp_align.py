@@ -342,7 +342,7 @@ class GPAlign(_WhittleFit):
         Each person's maps come from their own cross-spectrum applied to
         templates estimated on the other people. The screen uses the
         starting responses. The maps are then learned again at the fitted
-        responses until the peak delays settle. fit.search["relearned"]
+        delays until the peak delays settle. fit.search["relearned"]
         tells whether they did.
       Either coupling fixes the selected directions and fits each person's
       amplitude along them in every modality, so n_factors is an upper
@@ -1074,57 +1074,70 @@ class GPAlign(_WhittleFit):
         return fit
 
     def _relearn_pooled(self, data, plain, d, alignment, best, runs, rank):
-        """Learn the across-subject maps again at the fitted responses until the delays stay.
+        """Learn the across-subject maps again at the fitted delays until the delays stay.
 
         The screen filters each view through the other views' starting
         responses, and the delay is fitted along those maps. Maps learned with
         a response keep the activity that fits its delay. With one strong map
         this does not matter. Where features differ in timing, the fitted
         delay stays part of the way back to the starting response: about a
-        sixth in the test, about a fifth in resting EEG and fMRI. Each pass learns the maps at the current responses,
-        with the screened rank, and refits from the current fit. The screen's
-        rank and p-value stay those of the starting responses.
+        sixth in the test, about a fifth in resting EEG and fMRI. Each pass
+        moves the starting responses to the fitted peak delays, learns the
+        maps there with the screened rank, and refits from the current fit.
+        The delays alone move, as in ``_relearn``: maps that follow the fitted
+        shape too can go back and forth, and in resting EEG and fMRI a learned
+        undershoot ran to its bound. The screen's rank and p-value stay those
+        of the starting responses.
         """
         lik, p = self.likelihood, self.problem
-        step = max(
+        tolerance = SETTLED * max(
             float(np.diff(v.times).mean())
             for runs_ in data.values()
             for views in runs_.values()
             for v in views.values()
         )
+        start = {m: peak_delay(p.responses[m].initial_kernel()) for m in p.modalities}
 
-        def responses(fit):
+        def delays(fit):
             x = lik.physical(fit["u"])[: lik.n]
-            kernels = {m: self._kernel(m, x) for m in p.modalities}
-            return kernels, np.array([float(peak_delay(kernels[m])) for m in self.estimated])
+            return {m: float(peak_delay(self._kernel(m, x))) for m in p.modalities}
 
-        kernels, peaks = responses(best)
-        trace, settled = [peaks], False
-        for _ in range(PASSES):
-            trial, _, _ = lik.spatial_data(data, plain, alignment, kernels, rank)
+        def gaps(peaks):
+            by = {m: peaks[m] - start[m] for m in peaks}
+            return {m: by[m] - by[self.reference] - shifts[m] for m in self.estimated}
+
+        shifts = dict.fromkeys(p.modalities, 0.0)
+        size, last = dict.fromkeys(self.estimated, 1.0), dict.fromkeys(self.estimated, 0.0)
+        peaks = delays(best)
+        trace, passes = [peaks], 0
+        while True:
+            gap = gaps(peaks)
+            settled = max(map(abs, gap.values())) <= tolerance
+            if settled or passes >= PASSES:
+                break
+            for m in self.estimated:
+                # Turned back: the delays that agree lie in between.
+                size[m] *= 0.5 if gap[m] * last[m] < 0 else 1.0
+                shifts[m] += size[m] * gap[m]
+            last, passes = gap, passes + 1
+            trial, _, _ = lik.spatial_data(data, plain, alignment, shifts, rank)
             fit = self._solve(lik, trial, best["u"])
             runs.append(fit)
             if fit["failed"]:
                 break
             d, best = trial, fit
-            kernels, peaks = responses(best)
+            peaks = delays(best)
             trace.append(peaks)
-            if np.abs(trace[-1] - trace[-2]).max() <= SETTLED * step:
-                settled = True
-                break
-        last = trace[-1] - trace[-2] if len(trace) > 1 else np.full(len(peaks), np.nan)
         relearned = dict(
             passes=len(trace) - 1,
             settled=settled,
-            gap={m: float(last[i]) for i, m in enumerate(self.estimated)},
-            peak_delay={m: [float(t[i]) for t in trace] for i, m in enumerate(self.estimated)},
+            gap=gap,
+            peak_delay={m: [t[m] for t in trace] for m in self.estimated},
         )
         if not settled:
             warnings.warn(
                 "The peak delays still change when the across-subject maps are learned again "
-                "at them (last change "
-                + ", ".join(f"{m} {v:+.2g} s" for m, v in relearned["gap"].items())
-                + ").",
+                "at them (by " + ", ".join(f"{m} {v:+.2g} s" for m, v in gap.items()) + ").",
                 stacklevel=3,
             )
         return d, best, relearned

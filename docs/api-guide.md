@@ -602,9 +602,12 @@ With eight or more people with each modality its default intervals come from lea
 person at a time.
 
 `"across_subject"` does the same with the pooled maps. The screen, its rank
-and its p-value use the starting responses. The maps are then learned again at
-the fitted responses, with that rank, until the peak delays settle, and
-`fit.search["relearned"]` has the passes and the peak delay after each. Without
+and its p-value use the starting responses. Each pass then moves the starting
+responses to the fitted peak delays and learns the maps again there, with that
+rank, until the fit returns the delays that its maps were learned at.
+`fit.search["relearned"]` has the passes, whether the delays settled, and the
+peak delay after each pass. Only the delays move: the maps keep the shape of
+the starting responses, as they do for `"within_subject"`. Without
 this step a delay stayed part of the way back to the starting response when
 features differed in timing: about a fifth of the way in resting EEG and fMRI.
 
