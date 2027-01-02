@@ -141,9 +141,13 @@ def _paired(views, limit, rng, bins):
     return axes, scores, _block_eigenvalues(samples, starts)[:, 0]
 
 
-def _filters(runs, problem, kernels=None):
-    """filters[a][b]: view b's transfer function for view a, on their common frequencies per run."""
+def _filters(runs, problem, kernels=None, shifts=None):
+    """filters[a][b]: view b's transfer function for view a, on their common frequencies per run.
+
+    shifts moves each view's response later by that many seconds.
+    """
     names = problem.modalities
+    shifts = shifts or {}
     if kernels is None:
         kernels = {m: problem.responses[m].initial_kernel() for m in names}
     filters = [{} for _ in names]
@@ -160,6 +164,7 @@ def _filters(runs, problem, kernels=None):
             omega = 2 * np.pi * np.arange(1, bins) / duration[0]
             for i, j in ((a, b), (b, a)):
                 h = transfer_function(kernels[names[j]], omega)
+                h = h * np.exp(-1j * omega * shifts.get(names[j], 0.0))
                 filters[i][j].append(h * np.exp(-1j * omega * run[names[i]].times[0]))
     return filters
 
@@ -339,7 +344,7 @@ def _all_runs(data, names):
     return {run: {m: views[m] for m in names} for run, views in out.items()}
 
 
-def _pooled_moments(data, problem, kernels, alignment=None):
+def _pooled_moments(data, problem, kernels, alignment=None, shifts=None):
     """Each person's covariances, and their map between every pair of views at unit norm.
 
     Unit norm frees each pair from its features' units, its responses' gains
@@ -349,7 +354,7 @@ def _pooled_moments(data, problem, kernels, alignment=None):
     """
     runs = _all_runs(data, problem.modalities)
     names = problem.modalities
-    filters = _filters(runs, problem, kernels)
+    filters = _filters(runs, problem, kernels, shifts)
     pairs = list(combinations(range(len(names)), 2))
     count = {m: next(iter(runs.values()))[m].values.shape[1] for m in names}
     if any(
@@ -399,18 +404,18 @@ def _pooled_moments(data, problem, kernels, alignment=None):
     return people, covs, {pair: np.stack(block) for pair, block in maps.items()}
 
 
-def _pooled_directions(data, problem, private, limit, alignment=None, kernels=None, rank=None):
-    """Screen for common directions, or recompute them at given responses.
+def _pooled_directions(data, problem, private, limit, alignment=None, shifts=None, rank=None):
+    """Screen for common directions, or recompute them at moved responses.
 
-    Without kernels the starting responses filter the views and the screen
-    chooses the rank. With kernels the directions are recomputed at those
-    responses for the given rank and nothing is tested, because responses
-    fitted to the same recordings are not prespecified templates.
+    Without shifts the starting responses filter the views and the screen
+    chooses the rank. With shifts, each view's starting response is moved
+    later by that many seconds and the directions are recomputed for the
+    given rank. Nothing is tested then, because delays fitted to the same
+    recordings are not prespecified.
     """
-    screened = kernels is None
-    if screened:
-        kernels = {m: problem.responses[m].initial_kernel() for m in problem.modalities}
-    people, covs, maps = _pooled_moments(data, problem, kernels, alignment)
+    screened = shifts is None
+    kernels = {m: problem.responses[m].initial_kernel() for m in problem.modalities}
+    people, covs, maps = _pooled_moments(data, problem, kernels, alignment, shifts)
     diagnostics = {}
     if screened:
         screen = _pooled_rank(maps, limit)
@@ -575,16 +580,16 @@ class SpatialWhittle(CoherentWhittle):
         screen["templates"] = {m: k.metadata for m, k in kernels.items()}
         return screen
 
-    def spatial_data(self, data, d, alignment=None, kernels=None, rank=None):
+    def spatial_data(self, data, d, alignment=None, shifts=None, rank=None):
         """Attach the fixed directions to the likelihood data.
 
-        kernels and rank recompute the across-subject directions at fitted
-        responses without repeating the screen.
+        shifts and rank recompute the across-subject directions with the
+        starting responses moved by those delays, without repeating the screen.
         """
         p = self.problem
         if self.coupling == "across_subject":
             paired, private, diagnostics = _pooled_directions(
-                data, p, self.private, self.K, alignment, kernels, rank
+                data, p, self.private, self.K, alignment, shifts, rank
             )
         else:
             paired, private, rank = _directions(data, p, self.private, self.K)

@@ -1872,6 +1872,31 @@ def test_across_subject_maps_are_learned_again_at_the_fitted_response():
         assert relearned["peak_delay"]["slow"][-1] == pytest.approx(fit.peak_delay["slow"].value)
 
 
+def test_pooled_maps_at_a_moved_delay_match_a_response_that_starts_there():
+    # The loop moves the starting responses to the fitted peak delays and keeps
+    # their shape. Maps that followed a learned shape as well went back and
+    # forth in one recording and ran an undershoot to its bound in another.
+    from multimodalsrm._spatial_factors import _pooled_directions
+
+    data = _buried_pair(4)
+
+    def problem(lag):
+        slow = replace(Response.hrf(), kernel=DilatedDoubleGamma(lag=lag))
+        model = GPAlign(
+            n_factors=1,
+            responses={"fast": "identity", "slow": slow},
+            cross_modal_coupling="across_subject",
+        )
+        return model._compile(data).problem
+
+    moved, _, _ = _pooled_directions(data, problem(0.0), {}, 1, None, {"slow": 1.5}, 1)
+    started, _, _ = _pooled_directions(data, problem(1.5), {}, 1, None, {}, 1)
+    still, _, _ = _pooled_directions(data, problem(0.0), {}, 1, None, {}, 1)
+    for key in moved:
+        np.testing.assert_allclose(moved[key], started[key], atol=1e-10)
+    assert any(not np.allclose(moved[key], still[key], atol=1e-3) for key in moved)
+
+
 def test_within_subject_directions_keep_the_views_relative_signs():
     """With three views each view's directions once took an arbitrary sign, and fits could stay there."""
     from multimodalsrm._spatial_factors import _directions

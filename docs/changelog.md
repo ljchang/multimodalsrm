@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`"across_subject"` maps follow the fitted delays and no longer the fitted
+  shape.** Since 0.4.9 the pooled maps were learned again at the whole fitted
+  response. With a response whose shape is learned, such as
+  `Response.hrf(free_ratio=True)`, the maps and the shape could then feed each
+  other. In resting EEG and fMRI (NATVIEW, 21 people) the undershoot ratio ran
+  to its bound and the peak delay moved from 5.2 s to 4.3 s; in one film
+  recording the passes alternated between 4.1 s and 6.6 s for 20 passes and
+  the fit still recorded the delays as settled. Each pass now moves the
+  starting responses to the fitted peak delays and keeps their shape, as
+  `"within_subject"` does, with half the step after a turn back. The delays
+  count as settled when the fit returns the delays that its maps were learned
+  at. The same recordings give 5.23 s to 5.24 s from three starting onsets,
+  the film recording settles in two passes at 5.39 s, and every end point has
+  a lower objective than in 0.4.9. Fits with the default fixed undershoot
+  change little: the resting peak delay stays at 5.03 s and a 2.1 s move of
+  the fMRI is recovered as 2.1 s.
+
 ## [0.4.9] — 2027-01-01
 
 ### Added
