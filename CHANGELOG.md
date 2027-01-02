@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.10] — 2027-01-01
+
 ### Fixed
 
 - **`"across_subject"` maps follow the fitted delays and no longer the fitted
@@ -1095,7 +1097,8 @@ Test evidence belongs to the integration record and corresponding CI run; this
 changelog makes no calibration or recovery claim. Learned FIR responses remain
 deferred.
 
-[Unreleased]: https://github.com/ljchang/multimodalsrm/compare/v0.4.9...HEAD
+[Unreleased]: https://github.com/ljchang/multimodalsrm/compare/v0.4.10...HEAD
+[0.4.10]: https://github.com/ljchang/multimodalsrm/compare/v0.4.9...v0.4.10
 [0.4.9]: https://github.com/ljchang/multimodalsrm/compare/v0.4.8...v0.4.9
 [0.4.8]: https://github.com/ljchang/multimodalsrm/compare/v0.4.7...v0.4.8
 [0.4.7]: https://github.com/ljchang/multimodalsrm/compare/v0.4.6...v0.4.7
